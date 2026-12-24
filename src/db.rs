@@ -260,11 +260,34 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Find a project by root path. Beyond exact string matches, existing paths
+    /// are compared via `canonicalize` so `/Users/x/Projects/foo` and
+    /// `/Users/x/projects/foo` (case-insensitive FS), or symlinked paths, resolve
+    /// to the same project.
     pub fn find_project_by_root(&self, root: &str) -> Result<Option<Project>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, root_path, aliases_json, created_at FROM projects WHERE root_path = ?1",
         )?;
-        Ok(stmt.query_row(params![root], Self::row_to_project).optional()?)
+        if let Some(p) = stmt
+            .query_row(params![root], Self::row_to_project)
+            .optional()?
+        {
+            return Ok(Some(p));
+        }
+        let Ok(want) = std::fs::canonicalize(root) else {
+            return Ok(None);
+        };
+        for p in self.list_projects()? {
+            let Some(existing) = &p.root_path else {
+                continue;
+            };
+            if let Ok(c) = std::fs::canonicalize(existing) {
+                if c == want {
+                    return Ok(Some(p));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Find a project by exact id, name (case-insensitive) or alias (case-insensitive).

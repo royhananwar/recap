@@ -141,7 +141,9 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
 
     // ---- Completed ----
     let mut completed = Vec::new();
-    if !commits.is_empty() || ((!texts.is_empty() || !writes.is_empty()) && errors.is_empty()) {
+    // Edit-only sessions have no completion signal (no commit, no final
+    // assistant text), so they are reported as in-progress instead.
+    if !commits.is_empty() || (!texts.is_empty() && errors.is_empty()) {
         if !commits.is_empty() {
             let subjects: Vec<String> = commits
                 .iter()
@@ -180,16 +182,6 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
                     || Some(&e.id) == first_prompt_id.as_ref()
             });
             completed.push(make_bullet(&truncate_chars(&text, 200), sid, ev));
-        } else if !writes.is_empty() {
-            let files = unique_files(&writes);
-            let n = if files.is_empty() {
-                writes.len()
-            } else {
-                files.len()
-            };
-            let text = format!("{} — modified {} files", goal, n);
-            let ev = evidence(events, |e| e.kind == "file_write" || e.kind == "prompt");
-            completed.push(make_bullet(&text, sid, ev));
         }
     }
 
@@ -616,17 +608,12 @@ mod tests {
     }
 
     #[test]
-    fn edit_only_is_completed_and_in_progress() {
+    fn edit_only_is_in_progress_only() {
         let input = edit_only_session();
         let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
         let p = &report.projects[0];
         assert_eq!(p.project, "beta");
-        assert_eq!(p.completed.len(), 1);
-        assert_eq!(p.completed[0].text, "Tweak styles — modified 2 files");
-        assert_eq!(
-            p.completed[0].event_ids,
-            vec!["evt_p3", "evt_w3", "evt_w4"]
-        );
+        assert!(p.completed.is_empty());
         assert_eq!(p.in_progress.len(), 1);
         assert_eq!(p.in_progress[0].text, "In progress: Tweak styles");
         assert_eq!(
@@ -708,7 +695,9 @@ mod tests {
         let p = &report.projects[0];
         assert_eq!(p.project, "Unassigned");
         // Goal falls back to the first prompt title since summary.goal is empty.
-        assert!(p.completed[0].text.starts_with("Fix build"));
+        // A prompt + file edit with no completion signal is in-progress work.
+        assert!(p.completed.is_empty());
+        assert!(p.in_progress[0].text.starts_with("In progress: Fix build"));
     }
 
     #[test]

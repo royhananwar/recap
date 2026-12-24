@@ -623,14 +623,15 @@ fn collect_v2_session(
 }
 
 fn load_v2_parts(conn: &Connection, message_id: &str) -> Result<Vec<PartRow>> {
+    // The real `session_part` table has no `id` column (PK is message_id + ordinal).
     let mut stmt = conn.prepare(
-        "SELECT id, type, call_id, time_created, data FROM session_part \
+        "SELECT ordinal, type, call_id, time_created, data FROM session_part \
          WHERE message_id = ?1 \
-         ORDER BY COALESCE(ordinal, 0) ASC, time_created ASC, id ASC",
+         ORDER BY COALESCE(ordinal, 0) ASC, time_created ASC",
     )?;
     let rows = stmt.query_map(params![message_id], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
@@ -639,8 +640,15 @@ fn load_v2_parts(conn: &Connection, message_id: &str) -> Result<Vec<PartRow>> {
     })?;
     let mut parts = Vec::new();
     for row in rows {
-        let (id, part_type, call_id, time_created, raw_data) = row?;
+        let (ordinal, part_type, call_id, time_created, raw_data) = row?;
         let data = parse_data(raw_data.as_deref());
+        let id = data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| call_id.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| format!("ord{}", ordinal.unwrap_or(0)));
         let part_type = part_type.unwrap_or_default();
         let effective = if part_type.is_empty() {
             data.get("type")

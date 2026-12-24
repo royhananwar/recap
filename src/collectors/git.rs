@@ -33,6 +33,7 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
         .map(|r| normalize_path(r))
         .filter(|r| r.is_dir() && r.join(".git").exists())
         .collect();
+    let mut seen_commits: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // `git log` filters by committer date, so widen the server-side bounds by a
     // day on each side and apply the exact author-date window filter ourselves.
@@ -44,8 +45,13 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
         "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f".to_string();
 
     for root in unique_roots {
-        let repo_root = root.to_string_lossy().into_owned();
-        let remote_url = detect_remote(&root);
+        // Linked worktrees belong to the main repository's project; commits are
+        // read from the passed root (so its checked-out branch is included) but
+        // attributed to the canonical repository root.
+        let canonical = canonical_repo_root(&root).unwrap_or_else(|| root.clone());
+        let repo_root = canonical.to_string_lossy().into_owned();
+        let remote_url = detect_remote(&canonical);
+        let root_key = root.to_string_lossy().into_owned();
 
         match run_git(
             &root,
@@ -60,6 +66,9 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
                         continue;
                     };
                     if author_dt < req.start || author_dt >= req.end {
+                        continue;
+                    }
+                    if !seen_commits.insert(commit.hash.clone()) {
                         continue;
                     }
 
@@ -117,7 +126,7 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
                         .collect();
                     let id = format!(
                         "evt_{}",
-                        &sha256_hex(&format!("git|status|{repo_root}|{window_end}"))[..16]
+                        &sha256_hex(&format!("git|status|{root_key}|{window_end}"))[..16]
                     );
                     let payload = serde_json::json!({
                         "files": files,
@@ -294,6 +303,34 @@ pub fn git_root_for(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Canonical repository root for `path`: resolves linked git worktrees to the
+/// main worktree root (`--git-common-dir`'s parent). Falls back to the plain
+/// `git_root_for` result when git cannot be queried.
+pub fn canonical_repo_root(path: &Path) -> Option<PathBuf> {
+    let top = git_root_for(path)?;
+    match run_git(&top, &["rev-parse", "--git-common-dir"]) {
+        Ok(common) => {
+            let common = common.trim();
+            if common.is_empty() {
+                return Some(top);
+            }
+            let p = Path::new(common);
+            let abs = if p.is_absolute() {
+                normalize_path(p)
+            } else {
+                normalize_path(&top.join(p))
+            };
+            if abs.file_name().map(|n| n == ".git").unwrap_or(false) {
+                if let Some(main_root) = abs.parent() {
+                    return Some(main_root.to_path_buf());
+                }
+            }
+            Some(top)
+        }
+        Err(_) => Some(top),
+    }
+}
+
 fn walk_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut BTreeSet<PathBuf>) {
     if dir.join(".git").exists() {
         out.insert(normalize_path(dir));
@@ -405,6 +442,36 @@ mod tests {
         assert_eq!(git_root_for(&nested), Some(normalize_path(&repo)));
         assert_eq!(git_root_for(&repo.join("src/main.rs")), Some(normalize_path(&repo)));
         assert_eq!(git_root_for(tmp.path()), None);
+    }
+
+    #[test]
+    fn canonical_root_collapses_linked_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        init_repo(&main_repo);
+        commit_files(
+            &main_repo,
+            &[("README.md", "hi\n")],
+            "init",
+            "2026-12-25T01:00:00Z",
+        );
+        let wt = tmp.path().join("wt-feature");
+        run_ok(git_cmd(&main_repo).args([
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            wt.to_str().unwrap(),
+        ]));
+        assert!(wt.join(".git").is_file(), "linked worktree has a .git file");
+        let canonical_wt = canonical_repo_root(&wt).unwrap().canonicalize().unwrap();
+        let canonical_main = normalize_path(&main_repo).canonicalize().unwrap();
+        assert_eq!(canonical_wt, canonical_main);
+        assert_eq!(
+            canonical_repo_root(&main_repo).unwrap().canonicalize().unwrap(),
+            canonical_main
+        );
+        assert_eq!(canonical_repo_root(tmp.path()), None);
     }
 
     #[test]

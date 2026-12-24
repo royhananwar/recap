@@ -6,7 +6,7 @@
 //! Confidence is `top / (top + runner_up)`; an event is assigned only when the
 //! confidence reaches [`ASSIGN_THRESHOLD`].
 
-use crate::collectors::git::{discover_repos, git_root_for};
+use crate::collectors::git::{canonical_repo_root, discover_repos, git_root_for};
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Event, Project};
@@ -52,6 +52,9 @@ pub fn confidence(top: f64, runner_up: f64) -> f64 {
 /// under the configured scan roots. Returns every project in the database.
 pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Project>> {
     let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    // Working-directory signals only. File paths are too noisy to seed plain
+    // (non-git) projects from (they point into ~/.cargo, ~/.nvm, temp dirs, ...).
+    let mut dir_candidates: BTreeSet<PathBuf> = BTreeSet::new();
     for event in events {
         let payload: serde_json::Value =
             serde_json::from_str(&event.payload_json).unwrap_or(serde_json::Value::Null);
@@ -63,7 +66,11 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
                 }
                 let path = Path::new(raw);
                 if path.is_absolute() {
-                    candidates.insert(normalize_path(path));
+                    let normalized = normalize_path(path);
+                    candidates.insert(normalized.clone());
+                    if matches!(key, "cwd" | "directory" | "project_dir") {
+                        dir_candidates.insert(normalized);
+                    }
                 }
             }
         }
@@ -79,12 +86,21 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
     // renames and aliases survive re-seeding.
     for path in &candidates {
         if let Some(root) = git_root_for(path) {
+            // Linked worktrees collapse into the main repository's project.
+            let root = canonical_repo_root(&root).unwrap_or(root);
             let root = normalize_path(&root);
             db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
         }
     }
 
-    let home = normalize_path(&home_dir());
+    // Compare paths after `canonicalize` so case-insensitive filesystems
+    // (`~/projects` vs `~/Projects`) and symlinks compare equal.
+    let canon = |p: &Path| -> PathBuf {
+        std::fs::canonicalize(p)
+            .map(|c| normalize_path(&c))
+            .unwrap_or_else(|_| normalize_path(p))
+    };
+    let home = canon(&home_dir());
     let mut existing_roots: Vec<PathBuf> = db
         .list_projects()?
         .iter()
@@ -93,23 +109,44 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
                 .as_deref()
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
-                .map(|r| normalize_path(Path::new(r)))
+                .map(|r| canon(Path::new(r)))
         })
         .collect();
 
-    // Pass 2: plain (non-git) project folders.
-    for path in &candidates {
-        let dir = if path.is_dir() {
-            path.clone()
-        } else if path.is_file() {
-            match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => normalize_path(parent),
-                _ => continue,
+    let tmp_dir = canon(&std::env::temp_dir());
+    let is_noise_dir = |dir: &Path| -> bool {
+        // Hidden folders and Library/Downloads under the home directory.
+        if let Ok(rel) = dir.strip_prefix(&home) {
+            if let Some(first) = rel.components().next() {
+                let first = first.as_os_str().to_string_lossy().to_lowercase();
+                if first == "library" || first == "downloads" {
+                    return true;
+                }
             }
-        } else {
+            if rel
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            {
+                return true;
+            }
+        }
+        // Temporary directories (macOS /var/folders is a symlink to /private/var/folders).
+        let s = dir.to_string_lossy();
+        s.starts_with("/private/var/folders")
+            || s.starts_with("/var/folders")
+            || is_path_under(dir, &tmp_dir)
+    };
+
+    // Pass 2: plain (non-git) project folders referenced as a working directory.
+    for path in &dir_candidates {
+        if !path.is_dir() {
             continue;
-        };
+        }
+        let dir = canon(path);
         if dir == Path::new("/") || dir == home || !dir.is_absolute() {
+            continue;
+        }
+        if is_noise_dir(&dir) {
             continue;
         }
         if git_root_for(&dir).is_some() {
@@ -123,7 +160,7 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
         if overlaps {
             continue;
         }
-        let root_str = dir.to_string_lossy().into_owned();
+        let root_str = path.to_string_lossy().into_owned();
         db.upsert_project_by_root(&root_str, &basename(&dir))?;
         existing_roots.push(dir);
     }
@@ -564,8 +601,26 @@ mod tests {
 
     #[test]
     fn seeds_plain_non_git_project_folder_without_children() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plain = tmp.path().join("plain");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        // Plain (non-git) work folders live under the home directory in real
+        // usage; temp dirs are intentionally ignored as noise, so this test
+        // creates a uniquely named folder under $HOME and cleans it up.
+        let unique = format!(
+            "recap-test-plain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let holder = home_dir().join(unique);
+        let plain = holder.join("plain");
+        let _cleanup = Cleanup(holder);
         let src = plain.join("src");
         fs::create_dir_all(&src).unwrap();
         let file = src.join("main.rs");
