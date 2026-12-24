@@ -1,6 +1,432 @@
-use anyhow::Result;
-use crate::cli::Cli;
+//! CLI command implementations and shared pipeline helpers.
 
-pub async fn run(_cli: Cli) -> Result<()> {
-    anyhow::bail!("not implemented yet")
+pub mod config_cmd;
+pub mod day;
+pub mod doctor;
+pub mod projects;
+pub mod reindex;
+pub mod timeline;
+
+use crate::cli::{Cli, Command, ProjectCommand};
+use crate::collectors::{self, CollectOutcome, CollectRequest};
+use crate::config::{self, Config};
+use crate::db::Db;
+use crate::models::{DailyReport, Event};
+use crate::pipeline::project::{git_roots_of_projects, infer_projects, seed_projects};
+use crate::pipeline::sessionize::sessionize;
+use crate::report::daily::{build_daily_report, render_plain};
+use crate::summarize::{build_summarizer, SessionInput, Summarizer};
+use crate::util::{
+    format_rfc3339, local_day_start_utc, normalize_path, parse_date, parse_tz,
+};
+use anyhow::Result;
+use chrono::{DateTime, NaiveDate, Utc};
+use chrono_tz::Tz;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+
+/// Global options shared by all command handlers.
+#[derive(Debug, Clone, Default)]
+pub struct QueryOpts {
+    pub raw: bool,
+    pub json: bool,
+    pub project: Option<String>,
+    pub no_llm: bool,
+    pub since: Option<String>,
+    pub until: Option<String>,
+}
+
+/// Half-open UTC window `[start_utc, end_utc)` covering one local calendar day.
+#[derive(Debug, Clone)]
+pub struct DayWindow {
+    pub date: NaiveDate,
+    pub start_utc: DateTime<Utc>,
+    pub end_utc: DateTime<Utc>,
+    pub tz_name: String,
+    pub tz: Tz,
+}
+
+/// Local calendar day of `date` in the configured timezone, expressed in UTC.
+pub fn local_day_window(date: NaiveDate, cfg: &Config) -> Result<DayWindow> {
+    let tz_name = cfg.resolved_timezone_name();
+    let tz = parse_tz(&tz_name).map_err(|e| anyhow::anyhow!(e))?;
+    let start_utc = local_day_start_utc(date, tz);
+    let next = date
+        .succ_opt()
+        .ok_or_else(|| anyhow::anyhow!("date out of range: {date}"))?;
+    let end_utc = local_day_start_utc(next, tz);
+    Ok(DayWindow {
+        date,
+        start_utc,
+        end_utc,
+        tz_name,
+        tz,
+    })
+}
+
+/// Resolve `--since`/`--until` into an inclusive date range.
+///
+/// Defaults: `until = today`; `since = until - (default_days - 1)`.
+pub fn validate_range(
+    since: Option<&str>,
+    until: Option<&str>,
+    default_days: i64,
+    today: NaiveDate,
+) -> Result<(NaiveDate, NaiveDate)> {
+    let until_date = match until {
+        Some(raw) => parse_date(raw)
+            .ok_or_else(|| anyhow::anyhow!("invalid --until date '{raw}' (expected YYYY-MM-DD)"))?,
+        None => today,
+    };
+    let since_date = match since {
+        Some(raw) => parse_date(raw)
+            .ok_or_else(|| anyhow::anyhow!("invalid --since date '{raw}' (expected YYYY-MM-DD)"))?,
+        None => {
+            let span = default_days.max(1) - 1;
+            until_date
+                .checked_sub_signed(chrono::Duration::days(span))
+                .ok_or_else(|| anyhow::anyhow!("date range underflow for --until {until_date}"))?
+        }
+    };
+    if since_date > until_date {
+        anyhow::bail!("--since {since_date} is after --until {until_date}");
+    }
+    Ok((since_date, until_date))
+}
+
+/// Today's date in the configured timezone.
+pub fn today_local(cfg: &Config) -> Result<NaiveDate> {
+    let tz = cfg.resolved_timezone()?;
+    Ok(Utc::now().with_timezone(&tz).date_naive())
+}
+
+async fn run_fallible_collector(
+    source: &str,
+    cfg: &Config,
+    req: &CollectRequest,
+    collect: fn(&Config, &CollectRequest) -> Result<CollectOutcome>,
+    db: &mut Db,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let cfg = cfg.clone();
+    let req = req.clone();
+    match tokio::task::spawn_blocking(move || collect(&cfg, &req)).await {
+        Ok(Ok(outcome)) => {
+            if !outcome.events.is_empty() {
+                db.upsert_events(&outcome.events)?;
+            }
+            db.set_collector_state(source, outcome.cursor.as_deref())?;
+            warnings.extend(outcome.warnings);
+        }
+        Ok(Err(err)) => warnings.push(format!("{source}: {err:#}")),
+        Err(err) => warnings.push(format!("{source}: collector task failed: {err}")),
+    }
+    Ok(())
+}
+
+/// Run all enabled collectors for `[start, end)`, seed projects, infer project
+/// assignments and set collector state. Returns warnings; per-source failures
+/// are isolated so one broken source never aborts the rest.
+pub async fn collect_window(
+    cfg: &Config,
+    db: &mut Db,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let req = CollectRequest { start, end };
+    let mut warnings: Vec<String> = Vec::new();
+
+    if cfg.collectors.claude_code.enabled {
+        run_fallible_collector(
+            "claude_code",
+            cfg,
+            &req,
+            collectors::claude_code::collect,
+            db,
+            &mut warnings,
+        )
+        .await?;
+    }
+    if cfg.collectors.opencode.enabled {
+        run_fallible_collector(
+            "opencode",
+            cfg,
+            &req,
+            collectors::opencode::collect,
+            db,
+            &mut warnings,
+        )
+        .await?;
+    }
+
+    let start_s = format_rfc3339(start);
+    let end_s = format_rfc3339(end);
+
+    // Seed projects from everything collected so far (plus scan roots).
+    let window_events = db.events_between(&start_s, &end_s)?;
+    let projects = seed_projects(db, &window_events, cfg)?;
+
+    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in git_roots_of_projects(&projects) {
+        roots.insert(normalize_path(&root));
+    }
+    for root in collectors::git::discover_repos(&cfg.git_scan_roots()) {
+        roots.insert(normalize_path(&root));
+    }
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .filter(|root| root.join(".git").exists())
+        .collect();
+
+    if cfg.collectors.git.enabled && !roots.is_empty() {
+        let cfg2 = cfg.clone();
+        let req2 = req.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            collectors::git::collect(&cfg2, &req2, &roots)
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                warnings.push(format!("git: collector task failed: {err}"));
+                CollectOutcome::default()
+            }
+        };
+        if !outcome.events.is_empty() {
+            db.upsert_events(&outcome.events)?;
+        }
+        db.set_collector_state("git", outcome.cursor.as_deref())?;
+        warnings.extend(outcome.warnings);
+    }
+
+    // `infer_projects` persists assignments to the DB itself; reload later to see them.
+    let mut events = db.events_between(&start_s, &end_s)?;
+    let _ = infer_projects(db, &mut events)?;
+
+    Ok(warnings)
+}
+
+/// Collect, sessionize, summarize and persist one day, then build its report.
+///
+/// Returns `(report, window_events, warnings)`. When `project_filter` is set,
+/// only that project's section remains in the returned report and its markdown.
+pub async fn build_day_report(
+    cfg: &Config,
+    db: &mut Db,
+    win: &DayWindow,
+    summarizer: &dyn Summarizer,
+    project_filter: Option<&str>,
+) -> Result<(DailyReport, Vec<Event>, Vec<String>)> {
+    let warnings = collect_window(cfg, db, win.start_utc, win.end_utc).await?;
+
+    let start_s = format_rfc3339(win.start_utc);
+    let end_s = format_rfc3339(win.end_utc);
+    let events = db.events_between(&start_s, &end_s)?;
+
+    let project_names: HashMap<String, String> = db
+        .list_projects()?
+        .into_iter()
+        .map(|p| (p.id, p.name))
+        .collect();
+    let by_id: HashMap<String, Event> = events
+        .iter()
+        .map(|ev| (ev.id.clone(), ev.clone()))
+        .collect();
+
+    let mut sessions = sessionize(&events, cfg.general.session_gap_minutes);
+    for session in &mut sessions {
+        let session_events: Vec<Event> = session
+            .event_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect();
+        let input = SessionInput {
+            session: session.clone(),
+            events: session_events,
+        };
+        let mut summary = summarizer.summarize_session(input).await?;
+        if let Some(name) = session
+            .project_id
+            .as_ref()
+            .and_then(|id| project_names.get(id))
+        {
+            summary.project = name.clone();
+        } else if summary.project.trim().is_empty() {
+            summary.project = "Unassigned".to_string();
+        }
+        session.summary = Some(summary);
+    }
+
+    let inputs: Vec<SessionInput> = sessions
+        .iter()
+        .map(|session| {
+            let session_events: Vec<Event> = session
+                .event_ids
+                .iter()
+                .filter_map(|id| by_id.get(id).cloned())
+                .collect();
+            SessionInput {
+                session: session.clone(),
+                events: session_events,
+            }
+        })
+        .collect();
+
+    db.replace_sessions_for_range(&start_s, &end_s, &sessions)?;
+
+    let date_str = win.date.format("%Y-%m-%d").to_string();
+    let mut report = build_daily_report(&date_str, &win.tz_name, &inputs);
+
+    if let Some(filter) = project_filter {
+        let project = db.find_project(filter)?.ok_or_else(|| {
+            anyhow::anyhow!("project '{filter}' not found (try `recap projects`)")
+        })?;
+        report
+            .projects
+            .retain(|p| p.project.eq_ignore_ascii_case(&project.name));
+        report.markdown = render_plain(&report);
+    }
+
+    db.upsert_summary(
+        &format!("daily_{date_str}"),
+        "daily",
+        &start_s,
+        &end_s,
+        &report.markdown,
+        Some("deterministic"),
+    )?;
+
+    Ok((report, events, warnings))
+}
+
+/// Dispatch a parsed CLI invocation.
+pub async fn run(cli: Cli) -> Result<()> {
+    let (cfg, cfg_path, cfg_created) = config::load()?;
+    let opts = QueryOpts {
+        raw: cli.raw,
+        json: cli.json,
+        project: cli.project.clone(),
+        no_llm: cli.no_llm,
+        since: cli.since.clone(),
+        until: cli.until.clone(),
+    };
+    // `--no-llm` is accepted and effectively always on: this build only ships
+    // the deterministic summarizer, so the flag never errors.
+    let _ = opts.no_llm;
+
+    match cli.command {
+        Some(Command::Config) => config_cmd::run(&cfg, &cfg_path),
+        Some(Command::Week) => anyhow::bail!(
+            "recap week is planned for a later milestone (see the Recap PRD)."
+        ),
+        Some(Command::Standup) => anyhow::bail!(
+            "recap standup is planned for a later milestone (see the Recap PRD)."
+        ),
+        Some(Command::Export { .. }) => anyhow::bail!(
+            "recap export is planned for a later milestone (see the Recap PRD)."
+        ),
+        Some(Command::Doctor) => {
+            let db = Db::open(&config::db_path())?;
+            doctor::run(&cfg, &cfg_path, cfg_created, &db)
+        }
+        Some(Command::Projects) => {
+            let db = Db::open(&config::db_path())?;
+            projects::list_projects(&db, opts.json)
+        }
+        Some(Command::Project { command }) => {
+            let db = Db::open(&config::db_path())?;
+            match command {
+                ProjectCommand::Alias { project, alias } => {
+                    projects::alias(&db, &cfg, &project, &alias)
+                }
+                ProjectCommand::Rename { project, name } => projects::rename(&db, &project, &name),
+            }
+        }
+        other => {
+            let mut db = Db::open(&config::db_path())?;
+            let summarizer = build_summarizer(&cfg);
+            match other {
+                None | Some(Command::Today) => {
+                    let today = today_local(&cfg)?;
+                    day::run(&cfg, &mut db, summarizer.as_ref(), today, &opts).await
+                }
+                Some(Command::Day { date }) => {
+                    let parsed = parse_date(&date).ok_or_else(|| {
+                        anyhow::anyhow!("invalid date '{date}' (expected YYYY-MM-DD)")
+                    })?;
+                    day::run(&cfg, &mut db, summarizer.as_ref(), parsed, &opts).await
+                }
+                Some(Command::Timeline) => {
+                    let today = today_local(&cfg)?;
+                    timeline::run(&cfg, &mut db, &opts, today).await
+                }
+                Some(Command::Reindex) => {
+                    let today = today_local(&cfg)?;
+                    reindex::run(&cfg, &mut db, summarizer.as_ref(), &opts, today).await
+                }
+                Some(Command::Config)
+                | Some(Command::Doctor)
+                | Some(Command::Projects)
+                | Some(Command::Project { .. })
+                | Some(Command::Week)
+                | Some(Command::Standup)
+                | Some(Command::Export { .. }) => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn validate_range_defaults_to_last_n_days() {
+        let today = date(2026, 12, 25);
+        let (since, until) = validate_range(None, None, 30, today).unwrap();
+        assert_eq!(until, today);
+        assert_eq!(since, date(2026, 11, 26));
+
+        let (since, until) = validate_range(None, None, 1, today).unwrap();
+        assert_eq!((since, until), (today, today));
+    }
+
+    #[test]
+    fn validate_range_overrides_one_side() {
+        let today = date(2026, 12, 25);
+        let (since, until) = validate_range(Some("2026-12-01"), None, 30, today).unwrap();
+        assert_eq!((since, until), (date(2026, 12, 1), today));
+
+        let (since, until) = validate_range(None, Some("2026-12-10"), 30, today).unwrap();
+        assert_eq!((since, until), (date(2026, 11, 11), date(2026, 12, 10)));
+    }
+
+    #[test]
+    fn validate_range_rejects_inverted_and_invalid() {
+        let today = date(2026, 12, 25);
+        let err = validate_range(Some("2026-12-20"), Some("2026-12-10"), 30, today).unwrap_err();
+        assert!(err.to_string().contains("after"),
+            "unexpected message: {err}");
+
+        let err = validate_range(Some("not-a-date"), None, 30, today).unwrap_err();
+        assert!(err.to_string().contains("--since"), "unexpected message: {err}");
+        let err = validate_range(None, Some("2026-13-40"), 30, today).unwrap_err();
+        assert!(err.to_string().contains("--until"), "unexpected message: {err}");
+    }
+
+    #[test]
+    fn local_day_window_uses_configured_timezone() {
+        let mut cfg = Config::default();
+        cfg.general.timezone = Some("Asia/Jakarta".to_string());
+        let win = local_day_window(date(2026, 12, 25), &cfg).unwrap();
+        assert_eq!(win.tz_name, "Asia/Jakarta");
+        assert_eq!(format_rfc3339(win.start_utc), "2026-12-24T17:00:00Z");
+        assert_eq!(format_rfc3339(win.end_utc), "2026-12-25T17:00:00Z");
+        assert_eq!(win.tz, parse_tz("Asia/Jakarta").unwrap());
+        assert_eq!(win.date, date(2026, 12, 25));
+    }
 }
