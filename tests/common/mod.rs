@@ -1,0 +1,441 @@
+//! Shared fixture and isolation helpers for the `recap` integration tests.
+//!
+//! Every test gets a fresh temp directory and an environment that never touches
+//! real user data:
+//! - `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR` point inside the temp dir.
+//! - `CLAUDE_CONFIG_DIR`, `OPENCODE_DB`, `XDG_DATA_HOME`, `HOME` are isolated.
+//! - Git never reads global/system config.
+//! - Config pins `timezone = "UTC"` and `collectors.git.scan_roots = []`.
+//!
+//! Fixture timestamps are built inside *today's* UTC day, and the report
+//! window is the whole UTC day, so tests never depend on wall-clock time.
+
+#![allow(dead_code)]
+
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
+use rusqlite::{params, Connection};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use tempfile::TempDir;
+
+/// A fake OpenAI-style key that matches the project's redaction patterns.
+pub const FAKE_SECRET: &str = "sk-abcdefghijklmnopqrstuvwxyz123456";
+
+/// Minimal OpenCode v2 schema, mirrored from the collector's queries.
+/// NOTE: the real `session_part` table has no `id` column (PK is message_id + ordinal).
+const OPENCODE_V2_DDL: &str = r#"
+CREATE TABLE project (
+    id TEXT PRIMARY KEY,
+    worktree TEXT
+);
+CREATE TABLE session_v2 (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    directory TEXT,
+    title TEXT,
+    time_created INTEGER,
+    time_updated INTEGER
+);
+CREATE TABLE session_message (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    type TEXT,
+    seq INTEGER,
+    time_created INTEGER,
+    time_updated INTEGER,
+    data TEXT
+);
+CREATE TABLE session_part (
+    message_id TEXT NOT NULL,
+    session_id TEXT,
+    ordinal INTEGER NOT NULL,
+    type TEXT,
+    call_id TEXT,
+    time_created INTEGER,
+    time_updated INTEGER,
+    data TEXT,
+    PRIMARY KEY (message_id, ordinal)
+);
+"#;
+
+/// Today's date in UTC (the configured timezone of the test config).
+pub fn today_utc() -> NaiveDate {
+    Utc::now().date_naive()
+}
+
+pub fn days_ago(days: i64) -> NaiveDate {
+    today_utc() - Duration::days(days)
+}
+
+/// Isolated test environment rooted at a fresh temp directory.
+pub struct TestEnv {
+    tmp: TempDir,
+    pub home: PathBuf,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub claude_dir: PathBuf,
+    pub opencode_db: PathBuf,
+    pub xdg_dir: PathBuf,
+}
+
+impl TestEnv {
+    pub fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let root = tmp.path().to_path_buf();
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let claude_dir = root.join("claude");
+        let xdg_dir = root.join("xdg");
+        let opencode_db = root.join("opencode.db");
+        for dir in [&home, &config_dir, &claude_dir, &xdg_dir] {
+            fs::create_dir_all(dir).expect("create fixture dir");
+        }
+        let config = r#"[general]
+timezone = "UTC"
+session_gap_minutes = 25
+
+[collectors.claude_code]
+enabled = true
+
+[collectors.opencode]
+enabled = true
+
+[collectors.git]
+enabled = true
+scan_roots = []
+
+[collectors.chrome]
+enabled = false
+"#;
+        fs::write(config_dir.join("config.toml"), config).expect("write config.toml");
+        Self {
+            tmp,
+            home,
+            config_dir,
+            data_dir,
+            claude_dir,
+            opencode_db,
+            xdg_dir,
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("recap.db")
+    }
+
+    /// Build an `assert_cmd::Command` for `recap` with the isolated environment.
+    pub fn cmd(&self, args: &[&str]) -> assert_cmd::Command {
+        let mut cmd = assert_cmd::Command::cargo_bin("recap").expect("recap binary should build");
+        cmd.args(args)
+            .env("RECAP_CONFIG_DIR", &self.config_dir)
+            .env("RECAP_DATA_DIR", &self.data_dir)
+            .env("CLAUDE_CONFIG_DIR", &self.claude_dir)
+            .env("OPENCODE_DB", &self.opencode_db)
+            .env("XDG_DATA_HOME", &self.xdg_dir)
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("TZ", "UTC")
+            .env("RECAP_LOG", "error")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+        cmd
+    }
+
+    // ------------------------------------------------------------- fixtures
+
+    /// Create a real git repo at `<tmp>/work/<name>` with one commit today at 09:00Z.
+    pub fn create_git_repo(&self, name: &str) -> PathBuf {
+        let repo = self.root().join("work").join(name);
+        fs::create_dir_all(repo.join("src")).expect("create repo src dir");
+        fs::write(repo.join("src/login.rs"), "pub fn login() {}\n").expect("write login.rs");
+        fs::write(repo.join("README.md"), "# demo\n").expect("write README");
+
+        run_git(&repo, &["init", "-b", "main"]).expect("git init");
+        run_git(&repo, &["add", "-A"]).expect("git add");
+
+        let date = format!("{}T09:00:00Z", today_utc().format("%Y-%m-%d"));
+        let output = StdCommand::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "feat: add billing retry",
+            ])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git should be installed");
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        repo
+    }
+
+    /// Write a Claude Code JSONL transcript under `<CLAUDE_CONFIG_DIR>/projects`.
+    /// Timeline: prompt 10:00, Edit tool_use 10:01, assistant text 10:02,
+    /// failing tool_result 10:03 (all UTC today).
+    pub fn add_claude_transcript(&self, repo: &Path, prompt: &str) -> PathBuf {
+        let dir = self.claude_dir.join("projects").join("-tmp-demo");
+        fs::create_dir_all(&dir).expect("create claude projects dir");
+        let path = dir.join("11111111-2222-3333-4444-555555555555.jsonl");
+        let today = today_utc().format("%Y-%m-%d").to_string();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let login_rs = repo.join("src").join("login.rs").to_string_lossy().into_owned();
+
+        let lines = vec![
+            serde_json::json!({
+                "type": "user",
+                "timestamp": format!("{today}T10:00:00.000Z"),
+                "uuid": "u1",
+                "sessionId": "sess-1",
+                "cwd": repo_str,
+                "gitBranch": "main",
+                "isMeta": false,
+                "message": {"role": "user", "content": prompt}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": format!("{today}T10:01:00.000Z"),
+                "uuid": "u2",
+                "sessionId": "sess-1",
+                "cwd": repo_str,
+                "gitBranch": "main",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_edit_1",
+                        "name": "Edit",
+                        "input": {"file_path": login_rs}
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": format!("{today}T10:02:00.000Z"),
+                "uuid": "u3",
+                "sessionId": "sess-1",
+                "cwd": repo_str,
+                "gitBranch": "main",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Updated redirect handling"}]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "timestamp": format!("{today}T10:03:00.000Z"),
+                "uuid": "u4",
+                "sessionId": "sess-1",
+                "cwd": repo_str,
+                "gitBranch": "main",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_edit_1",
+                        "is_error": true,
+                        "content": "permission denied"
+                    }]
+                }
+            })
+            .to_string(),
+        ];
+
+        fs::write(&path, lines.join("\n") + "\n").expect("write claude transcript");
+        path
+    }
+
+    /// Build an OpenCode v2 SQLite database at `OPENCODE_DB` for `repo`:
+    /// a project, one session, a user prompt, and an assistant message with a
+    /// `shell` tool part plus a text part (all UTC today, 12:10–12:13 so the
+    /// session stays separate from the Claude fixture's 10:00–10:03 session).
+    pub fn add_opencode_v2_db(&self, repo: &Path, prompt: &str, command: &str) {
+        let conn = Connection::open(&self.opencode_db).expect("open fixture opencode db");
+        conn.execute_batch(OPENCODE_V2_DDL)
+            .expect("create opencode v2 schema");
+
+        let today = today_utc();
+        let ms = |hour: u32, minute: u32| {
+            Utc.with_ymd_and_hms(today.year(), today.month(), today.day(), hour, minute, 0)
+                .single()
+                .expect("valid local UTC time")
+                .timestamp_millis()
+        };
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        conn.execute(
+            "INSERT INTO project (id, worktree) VALUES (?1, ?2)",
+            params!["prj_demo", repo_str],
+        )
+        .expect("insert project");
+
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, directory, title, time_created, time_updated) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "ses_oc_1",
+                "prj_demo",
+                repo_str,
+                "Billing retry",
+                ms(11, 30),
+                ms(12, 30)
+            ],
+        )
+        .expect("insert session_v2");
+
+        let user_data = serde_json::json!({
+            "text": prompt,
+            "time": {"created": ms(12, 10)}
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message \
+             (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params!["msg_u1", "ses_oc_1", "user", 0, ms(12, 10), user_data],
+        )
+        .expect("insert user message");
+
+        conn.execute(
+            "INSERT INTO session_message \
+             (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                "msg_a1",
+                "ses_oc_1",
+                "assistant",
+                1,
+                ms(12, 11),
+                serde_json::json!({ "content": [] }).to_string()
+            ],
+        )
+        .expect("insert assistant message");
+
+        let shell_data = serde_json::json!({
+            "type": "tool",
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": command}
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part \
+             (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![
+                "msg_a1",
+                "ses_oc_1",
+                0,
+                "tool",
+                "call_shell_1",
+                ms(12, 12),
+                shell_data
+            ],
+        )
+        .expect("insert shell part");
+
+        let text_data = serde_json::json!({
+            "type": "text",
+            "text": "Implemented retry with backoff"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_part \
+             (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![
+                "msg_a1",
+                "ses_oc_1",
+                1,
+                "text",
+                None::<String>,
+                ms(12, 13),
+                text_data
+            ],
+        )
+        .expect("insert text part");
+    }
+
+    // ------------------------------------------------------------- DB checks
+
+    /// Total number of rows in the `events` table.
+    pub fn event_count(&self) -> i64 {
+        let conn = Connection::open(self.db_path()).expect("open recap db");
+        conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .expect("count events")
+    }
+
+    /// Number of `events` rows with the given id (0 or 1).
+    pub fn event_count_for(&self, id: &str) -> i64 {
+        let conn = Connection::open(self.db_path()).expect("open recap db");
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .expect("count event by id")
+    }
+
+    /// Count rows in `events` whose title/payload mention `needle`.
+    pub fn event_rows_containing(&self, needle: &str) -> i64 {
+        let conn = Connection::open(self.db_path()).expect("open recap db");
+        let pattern = format!("%{needle}%");
+        conn.query_row(
+            "SELECT COUNT(*) FROM events \
+             WHERE COALESCE(title, '') LIKE ?1 OR payload_json LIKE ?1",
+            params![pattern],
+            |row| row.get(0),
+        )
+        .expect("search events for secret")
+    }
+}
+
+/// Run `git -C repo ...` without global/system config.
+fn run_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let output = StdCommand::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
