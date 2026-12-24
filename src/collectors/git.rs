@@ -1,15 +1,278 @@
 //! Git history collector.
-//! `git_root_for` and `discover_repos` are part of the foundation;
-//! `collect` is implemented by Task 4.
+//! `git_root_for` and `discover_repos` are shared discovery helpers;
+//! `collect` turns commit history and dirty working trees into events.
+//! It never fails as a whole — per-repo git errors become warnings.
 
 use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
-use crate::util::normalize_path;
+use crate::models::Event;
+use crate::util::{
+    clean_title, format_rfc3339, normalize_path, now_rfc3339, parse_rfc3339, redact_secrets,
+    sha256_hex, truncate_chars,
+};
+use chrono::Duration;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-pub fn collect(_cfg: &Config, _req: &CollectRequest, _roots: &[PathBuf]) -> CollectOutcome {
-    CollectOutcome::default()
+/// Collect `git_commit` events (plus one `git_status` per dirty repo) for the
+/// window `[req.start, req.end)` across the given repository roots.
+///
+/// Roots that are missing, not directories, or have no `.git` entry are
+/// skipped silently. Genuine git failures (spawn error, non-zero exit) are
+/// reported through `outcome.warnings`; this function never returns `Err`.
+pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> CollectOutcome {
+    let _ = cfg;
+    let mut outcome = CollectOutcome::default();
+    let window_end = format_rfc3339(req.end);
+    let now = now_rfc3339();
+
+    // Dedupe by normalized path; silently drop roots that are not repos.
+    let unique_roots: BTreeSet<PathBuf> = roots
+        .iter()
+        .map(|r| normalize_path(r))
+        .filter(|r| r.is_dir() && r.join(".git").exists())
+        .collect();
+
+    // `git log` filters by committer date, so widen the server-side bounds by a
+    // day on each side and apply the exact author-date window filter ourselves.
+    let since_arg = format!("--since={}", format_rfc3339(req.start - Duration::days(1)));
+    let until_arg = format!("--until={}", format_rfc3339(req.end + Duration::days(1)));
+    // Leading \x1e opens each record; trailing \x1f closes the body field so
+    // multiline bodies stay distinct from the `--name-only` file list.
+    let format_arg =
+        "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f".to_string();
+
+    for root in unique_roots {
+        let repo_root = root.to_string_lossy().into_owned();
+        let remote_url = detect_remote(&root);
+
+        match run_git(
+            &root,
+            &["log", &since_arg, &until_arg, &format_arg, "--name-only"],
+        ) {
+            Ok(stdout) => {
+                for record in stdout.split('\x1e') {
+                    let Some(commit) = parse_commit_record(record) else {
+                        continue;
+                    };
+                    let Some(author_dt) = parse_rfc3339(commit.author_date.trim()) else {
+                        continue;
+                    };
+                    if author_dt < req.start || author_dt >= req.end {
+                        continue;
+                    }
+
+                    let title = clean_title(&commit.subject, 120);
+                    let body = truncate_chars(&redact_secrets(commit.body.trim()), 1000);
+                    let branch = branch_from_decorations(&commit.decorations);
+                    let id = format!(
+                        "evt_{}",
+                        &sha256_hex(&format!("git|commit|{}", commit.hash))[..16]
+                    );
+                    let payload = serde_json::json!({
+                        "hash": commit.hash,
+                        "short_hash": commit.short_hash,
+                        "message": title,
+                        "body": body,
+                        "branch": branch,
+                        "files": commit.files,
+                        "repo_root": repo_root,
+                        "remote_url": remote_url,
+                        "author": commit.author,
+                    });
+                    outcome.events.push(Event {
+                        id,
+                        source: "git".to_string(),
+                        kind: "git_commit".to_string(),
+                        started_at: format_rfc3339(author_dt),
+                        ended_at: None,
+                        project_id: None,
+                        title: Some(title),
+                        payload_json: payload.to_string(),
+                        confidence: 0.0,
+                        created_at: now.clone(),
+                    });
+                }
+            }
+            Err(err) => outcome
+                .warnings
+                .push(format!("git collector: {repo_root}: {err}")),
+        }
+
+        match run_git(&root, &["status", "--porcelain"]) {
+            Ok(stdout) => {
+                let lines: Vec<&str> = stdout
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect();
+                if !lines.is_empty() {
+                    let files: Vec<String> = lines
+                        .iter()
+                        .map(|line| {
+                            let rest = line.get(3..).unwrap_or("").trim();
+                            // Renames are rendered as "old -> new"; keep the first path.
+                            rest.split(" -> ").next().unwrap_or(rest).trim().to_string()
+                        })
+                        .collect();
+                    let id = format!(
+                        "evt_{}",
+                        &sha256_hex(&format!("git|status|{repo_root}|{window_end}"))[..16]
+                    );
+                    let payload = serde_json::json!({
+                        "files": files,
+                        "repo_root": repo_root,
+                    });
+                    outcome.events.push(Event {
+                        id,
+                        source: "git".to_string(),
+                        kind: "git_status".to_string(),
+                        started_at: window_end.clone(),
+                        ended_at: None,
+                        project_id: None,
+                        title: Some(format!("Uncommitted changes in {} files", lines.len())),
+                        payload_json: payload.to_string(),
+                        confidence: 0.0,
+                        created_at: now.clone(),
+                    });
+                }
+            }
+            Err(err) => outcome
+                .warnings
+                .push(format!("git collector: {repo_root}: {err}")),
+        }
+    }
+
+    outcome
+        .events
+        .sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+    outcome.cursor = outcome.events.last().map(|e| e.started_at.clone());
+    outcome
+}
+
+struct ParsedCommit {
+    hash: String,
+    short_hash: String,
+    author_date: String,
+    decorations: String,
+    author: String,
+    subject: String,
+    body: String,
+    files: Vec<String>,
+}
+
+/// Parse one `git log` record produced by the collector's `--format` string.
+fn parse_commit_record(record: &str) -> Option<ParsedCommit> {
+    let record = record.trim_start_matches(['\r', '\n']);
+    if record.trim().is_empty() {
+        return None;
+    }
+    let mut fields = record.splitn(9, '\x1f');
+    let hash = fields.next()?.trim().to_string();
+    if hash.is_empty() {
+        return None;
+    }
+    let short_hash = fields.next()?.trim().to_string();
+    let author_date = fields.next()?.trim().to_string();
+    let _commit_date = fields.next()?;
+    let decorations = fields.next()?.to_string();
+    let author = fields.next()?.trim().to_string();
+    let subject = fields.next()?.to_string();
+    let body = fields.next()?.to_string();
+    let files_part = fields.next().unwrap_or("");
+
+    let files = files_part
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    Some(ParsedCommit {
+        hash,
+        short_hash,
+        author_date,
+        decorations,
+        author,
+        subject,
+        body,
+        files,
+    })
+}
+
+/// Extract the branch name from git's `%D` decoration list.
+fn branch_from_decorations(decorations: &str) -> String {
+    let parts: Vec<&str> = decorations
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    for part in &parts {
+        if let Some(rest) = part.strip_prefix("HEAD -> ") {
+            let branch = rest.trim();
+            if !branch.is_empty() {
+                return branch.to_string();
+            }
+        }
+    }
+    if let Some(first) = parts.first() {
+        let mut name = first.trim();
+        if let Some(rest) = name.strip_prefix("HEAD -> ") {
+            name = rest.trim();
+        }
+        if let Some(rest) = name.strip_prefix("tag: ") {
+            name = rest.trim();
+        }
+        if let Some(rest) = name.strip_prefix("origin/") {
+            name = rest.trim();
+        }
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    "HEAD".to_string()
+}
+
+/// Best-effort remote URL for a repo: `origin` URL, else first `remote -v` line.
+fn detect_remote(root: &Path) -> String {
+    if let Ok(out) = run_git(root, &["remote", "get-url", "origin"]) {
+        let url = out.trim();
+        if !url.is_empty() {
+            return url.to_string();
+        }
+    }
+    if let Ok(out) = run_git(root, &["remote", "-v"]) {
+        if let Some(line) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Run `git -C <root> <args...>` with separate argv entries (no shell).
+/// Returns trimmed stdout on success, or a human-readable error string.
+fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        // Do not let an ambient repository context override `-C`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let sub = args.first().copied().unwrap_or("command");
+        return Err(if detail.is_empty() {
+            format!("git {sub} exited with status {}", output.status)
+        } else {
+            format!("git {sub} failed: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Nearest ancestor of `path` (or `path` itself) that contains a `.git` entry.
@@ -69,6 +332,64 @@ pub fn discover_repos(scan_roots: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::parse_rfc3339;
+    use std::process::{Command, Output};
+
+    fn git_cmd(dir: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Recap Test",
+                "-c",
+                "user.email=recap-test@example.com",
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+        cmd
+    }
+
+    fn run_ok(cmd: &mut Command) -> Output {
+        let out = cmd.output().expect("git should be installed");
+        assert!(
+            out.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        run_ok(git_cmd(dir).args(["init", "-b", "main"]));
+    }
+
+    fn commit_files(repo: &Path, files: &[(&str, &str)], message: &str, date: &str) {
+        for (name, content) in files {
+            let path = repo.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, content).unwrap();
+        }
+        run_ok(git_cmd(repo).args(["add", "-A"]));
+        run_ok(
+            git_cmd(repo)
+                .args(["commit", "-m", message])
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date),
+        );
+    }
+
+    fn req(start: &str, end: &str) -> CollectRequest {
+        CollectRequest {
+            start: parse_rfc3339(start).unwrap(),
+            end: parse_rfc3339(end).unwrap(),
+        }
+    }
 
     fn touch_git(dir: &Path) {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -98,5 +419,304 @@ mod tests {
         std::fs::create_dir_all(a.join("src")).unwrap();
         let repos = discover_repos(&[tmp.path().to_path_buf()]);
         assert_eq!(repos, vec![normalize_path(&a), normalize_path(&b)]);
+    }
+
+    // ---- collect() tests ----
+
+    #[test]
+    fn window_filters_commits_and_maps_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(
+            &repo,
+            &[("old.txt", "old")],
+            "older work",
+            "2026-12-24T10:00:00Z",
+        );
+        commit_files(
+            &repo,
+            &[("src/a.txt", "a"), ("b.txt", "b")],
+            "second commit",
+            "2026-12-25T11:30:00Z",
+        );
+
+        let cfg = Config::default();
+        let outcome = collect(
+            &cfg,
+            &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
+            &[repo.clone()],
+        );
+
+        assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
+        assert_eq!(outcome.events.len(), 1, "events: {:?}", outcome.events);
+        let ev = &outcome.events[0];
+        assert_eq!(ev.source, "git");
+        assert_eq!(ev.kind, "git_commit");
+        assert_eq!(ev.started_at, "2026-12-25T11:30:00Z");
+        assert_eq!(ev.ended_at, None);
+        assert_eq!(ev.project_id, None);
+        assert_eq!(ev.confidence, 0.0);
+        assert!(!ev.created_at.is_empty());
+        assert_eq!(ev.title.as_deref(), Some("second commit"));
+
+        let payload = ev.payload();
+        let hash = payload["hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 40);
+        assert_eq!(payload["short_hash"].as_str().unwrap(), &hash[..7]);
+        assert_eq!(payload["message"].as_str().unwrap(), "second commit");
+        assert_eq!(payload["body"].as_str().unwrap(), "");
+        assert_eq!(payload["branch"].as_str().unwrap(), "main");
+        assert_eq!(
+            payload["files"],
+            serde_json::json!(["b.txt", "src/a.txt"])
+        );
+        assert_eq!(
+            payload["repo_root"].as_str().unwrap(),
+            normalize_path(&repo).to_string_lossy()
+        );
+        assert_eq!(payload["remote_url"].as_str().unwrap(), "");
+        assert_eq!(payload["author"].as_str().unwrap(), "Recap Test");
+
+        let expected_id = format!("evt_{}", &sha256_hex(&format!("git|commit|{hash}"))[..16]);
+        assert_eq!(ev.id, expected_id);
+        assert_eq!(outcome.cursor.as_deref(), Some("2026-12-25T11:30:00Z"));
+    }
+
+    #[test]
+    fn multiline_commit_body_is_not_confused_with_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        run_ok(git_cmd(&repo).args(["add", "-A"]));
+        run_ok(
+            git_cmd(&repo)
+                .args(["commit", "-m", "subject line", "-m", "first body\nsecond body"])
+                .env("GIT_AUTHOR_DATE", "2026-12-25T09:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2026-12-25T09:00:00Z"),
+        );
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
+            &[repo],
+        );
+        assert_eq!(outcome.events.len(), 1);
+        let payload = outcome.events[0].payload();
+        assert_eq!(payload["message"].as_str().unwrap(), "subject line");
+        assert_eq!(
+            payload["body"].as_str().unwrap(),
+            "first body\nsecond body"
+        );
+        assert_eq!(payload["files"], serde_json::json!(["a.txt"]));
+    }
+
+    #[test]
+    fn redacts_secrets_in_commit_message_and_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        run_ok(git_cmd(&repo).args(["add", "-A"]));
+        run_ok(
+            git_cmd(&repo)
+                .args([
+                    "commit",
+                    "-m",
+                    "use token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                    "-m",
+                    "export API_KEY=supersecretvalue123",
+                ])
+                .env("GIT_AUTHOR_DATE", "2026-12-25T09:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2026-12-25T09:00:00Z"),
+        );
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
+            &[repo],
+        );
+        assert_eq!(outcome.events.len(), 1);
+        let ev = &outcome.events[0];
+        let title = ev.title.as_deref().unwrap();
+        assert!(!title.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(title.contains("[REDACTED]"));
+        let payload = ev.payload();
+        let body = payload["body"].as_str().unwrap();
+        assert!(!body.contains("supersecretvalue123"));
+        assert!(body.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn dirty_tree_emits_one_stable_status_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-24T10:00:00Z");
+        std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
+
+        let cfg = Config::default();
+        let request = req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z");
+        let first = collect(&cfg, &request, &[repo.clone()]);
+        let second = collect(&cfg, &request, &[repo.clone()]);
+
+        assert!(first.warnings.is_empty());
+        let statuses: Vec<&Event> = first
+            .events
+            .iter()
+            .filter(|e| e.kind == "git_status")
+            .collect();
+        assert_eq!(statuses.len(), 1, "events: {:?}", first.events);
+        let status = statuses[0];
+        assert_eq!(status.source, "git");
+        assert_eq!(status.started_at, "2026-12-25T00:00:00Z");
+        assert_eq!(status.ended_at, None);
+        assert_eq!(
+            status.title.as_deref(),
+            Some("Uncommitted changes in 1 files")
+        );
+
+        let repo_root = normalize_path(&repo).to_string_lossy().into_owned();
+        let expected_id = format!(
+            "evt_{}",
+            &sha256_hex(&format!("git|status|{repo_root}|2026-12-25T00:00:00Z"))[..16]
+        );
+        assert_eq!(status.id, expected_id);
+        let payload = status.payload();
+        assert_eq!(payload["files"], serde_json::json!(["dirty.txt"]));
+        assert_eq!(payload["repo_root"].as_str().unwrap(), repo_root);
+
+        // Same window -> identical status event id (no per-day duplication).
+        let second_status = second
+            .events
+            .iter()
+            .find(|e| e.kind == "git_status")
+            .expect("second collect should emit git_status");
+        assert_eq!(second_status.id, status.id);
+
+        // Commit (Dec 24) comes before the status snapshot (window end).
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(first.events[0].kind, "git_commit");
+        assert_eq!(first.events[1].kind, "git_status");
+        assert_eq!(first.cursor.as_deref(), Some("2026-12-25T00:00:00Z"));
+    }
+
+    #[test]
+    fn clean_tree_emits_no_status_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-24T10:00:00Z");
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
+            &[repo],
+        );
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].kind, "git_commit");
+        assert!(outcome.events.iter().all(|e| e.kind != "git_status"));
+    }
+
+    #[test]
+    fn non_repo_and_missing_roots_are_skipped_silently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let missing = tmp.path().join("does-not-exist");
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
+            &[plain, missing],
+        );
+        assert!(outcome.events.is_empty());
+        assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
+        assert_eq!(outcome.cursor, None);
+    }
+
+    #[test]
+    fn empty_roots_yield_empty_outcome() {
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
+            &[],
+        );
+        assert!(outcome.events.is_empty());
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(outcome.cursor, None);
+    }
+
+    #[test]
+    fn multiple_roots_are_merged_chronologically_and_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha = tmp.path().join("alpha");
+        let beta = tmp.path().join("beta");
+        init_repo(&alpha);
+        init_repo(&beta);
+        commit_files(&alpha, &[("a.txt", "a")], "alpha work", "2026-12-24T09:00:00Z");
+        commit_files(&beta, &[("b.txt", "b")], "beta work", "2026-12-24T12:00:00Z");
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
+            &[
+                beta.clone(),
+                alpha.clone(),
+                alpha.join("."),
+                beta.clone(),
+            ],
+        );
+
+        assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
+        assert_eq!(outcome.events.len(), 2, "events: {:?}", outcome.events);
+        assert_eq!(outcome.events[0].title.as_deref(), Some("alpha work"));
+        assert_eq!(outcome.events[1].title.as_deref(), Some("beta work"));
+        assert!(outcome.events[0].started_at < outcome.events[1].started_at);
+        assert_eq!(outcome.cursor.as_deref(), Some("2026-12-24T12:00:00Z"));
+    }
+
+    #[test]
+    fn remote_url_is_recorded_when_origin_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        run_ok(git_cmd(&repo).args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/acme/recap.git",
+        ]));
+        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-24T10:00:00Z");
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
+            &[repo],
+        );
+        assert_eq!(outcome.events.len(), 1);
+        let payload = outcome.events[0].payload();
+        assert_eq!(
+            payload["remote_url"].as_str().unwrap(),
+            "https://example.com/acme/recap.git"
+        );
+    }
+
+    #[test]
+    fn branch_from_decorations_handles_common_forms() {
+        assert_eq!(branch_from_decorations("HEAD -> main, origin/main"), "main");
+        assert_eq!(
+            branch_from_decorations("HEAD -> feature/x, tag: v1, origin/feature/x"),
+            "feature/x"
+        );
+        assert_eq!(
+            branch_from_decorations("origin/develop, tag: v2"),
+            "develop"
+        );
+        assert_eq!(branch_from_decorations("tag: v1.0"), "v1.0");
+        assert_eq!(branch_from_decorations(""), "HEAD");
+        assert_eq!(branch_from_decorations("HEAD"), "HEAD");
     }
 }
