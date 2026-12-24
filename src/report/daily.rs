@@ -34,6 +34,7 @@ fn prompt_text(e: &Event) -> Option<String> {
     })
 }
 
+#[allow(dead_code)] // shared helper for future report formats
 fn event_file(e: &Event) -> Option<String> {
     e.payload_str("file_path")
         .map(|s| s.trim().to_string())
@@ -42,6 +43,7 @@ fn event_file(e: &Event) -> Option<String> {
 }
 
 /// Unique file paths for a slice of file events, preserving first-seen order.
+#[allow(dead_code)] // shared helper for future report formats
 fn unique_files(events: &[&Event]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();

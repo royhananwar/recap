@@ -17,6 +17,7 @@ pub struct SessionInput {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // used by the M5 report phrasing provider
 pub struct ReportInput {
     pub date: String,
     pub timezone: String,
@@ -27,6 +28,7 @@ pub struct ReportInput {
 }
 
 #[async_trait]
+#[allow(dead_code)] // summarize_report is consumed by the M5 phrasing provider
 pub trait Summarizer: Send + Sync {
     async fn summarize_session(&self, input: SessionInput) -> Result<SessionSummary>;
     async fn summarize_report(&self, input: ReportInput) -> Result<String>;

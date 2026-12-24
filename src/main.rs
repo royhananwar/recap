@@ -9,8 +9,6 @@ mod report;
 mod summarize;
 mod util;
 
-use anyhow::Result;
-
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("RECAP_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -31,6 +29,3 @@ async fn main() {
         std::process::exit(1);
     }
 }
-
-#[allow(dead_code)]
-fn _assert_result(_: Result<()>) {}

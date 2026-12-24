@@ -5,9 +5,8 @@ pub mod claude_code;
 pub mod git;
 pub mod opencode;
 
-use crate::config::Config;
+
 use crate::models::Event;
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 /// Half-open UTC window `[start, end)` to collect.
@@ -25,5 +24,3 @@ pub struct CollectOutcome {
     pub cursor: Option<String>,
     pub warnings: Vec<String>,
 }
-
-pub type CollectorFn = fn(&Config, &CollectRequest) -> Result<CollectOutcome>;

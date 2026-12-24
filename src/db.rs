@@ -92,6 +92,7 @@ impl Db {
         Ok(db)
     }
 
+    #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Db> {
         let conn = Connection::open_in_memory()?;
         let mut db = Db { conn };
@@ -123,6 +124,7 @@ impl Db {
 
     // ---------------------------------------------------------------- events
 
+    #[allow(dead_code)]
     pub fn upsert_event(&self, ev: &Event) -> Result<()> {
         self.conn.execute(
             r#"INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at)
@@ -200,6 +202,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    #[allow(dead_code)]
     pub fn get_event(&self, id: &str) -> Result<Option<Event>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at
@@ -223,6 +226,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn count_events_between(&self, start: &str, end: &str) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE started_at >= ?1 AND started_at < ?2",
@@ -519,6 +523,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn get_summary(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn

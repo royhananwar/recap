@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub struct DeterministicSummarizer {
+    #[allow(dead_code)] // kept for the M5 phrasing upgrade
     pub timezone: String,
 }
 
