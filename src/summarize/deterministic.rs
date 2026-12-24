@@ -1,33 +1,572 @@
-//! Deterministic summarizer (implemented by Task 6).
+//! Deterministic summarizer: rule-based session summaries, no network calls.
 
-use super::{ReportInput, SessionInput, Summarizer};
+use super::{DisabledSummarizer, ReportInput, SessionInput, Summarizer};
 use crate::config::Config;
 use crate::models::{Event, Session, SessionSummary};
+use crate::report::daily::build_daily_report;
+use crate::util::{basename, one_line, redact_secrets, truncate_chars};
 use anyhow::Result;
 use async_trait::async_trait;
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 pub struct DeterministicSummarizer {
     pub timezone: String,
 }
 
-pub fn summarize_session_rule(_session: &Session, _events: &[Event], _project_name: &str) -> SessionSummary {
-    SessionSummary::default()
+/// First non-empty line of `s`, trimmed.
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
-pub fn build(_cfg: &Config) -> Arc<dyn Summarizer> {
-    Arc::new(DeterministicSummarizer {
-        timezone: "UTC".to_string(),
+/// Single-line, redacted, truncated text.
+fn clean(s: &str, max: usize) -> String {
+    truncate_chars(&one_line(&redact_secrets(s)), max)
+}
+
+fn title_of(e: &Event) -> Option<String> {
+    e.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn prompt_text(e: &Event) -> Option<String> {
+    title_of(e).or_else(|| {
+        e.payload_str("text")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     })
+}
+
+fn assistant_text(e: &Event) -> Option<String> {
+    title_of(e).or_else(|| {
+        e.payload_str("text")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// File path from a file event's payload, falling back to its title.
+fn event_file(e: &Event) -> Option<String> {
+    e.payload_str("file_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| title_of(e))
+}
+
+fn base_name(path: &str) -> String {
+    let b = basename(Path::new(path));
+    if b.is_empty() {
+        path.to_string()
+    } else {
+        b
+    }
+}
+
+/// Unique file paths contributed by `events`, preserving first-seen order.
+fn unique_files(events: &[&Event]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        if let Some(f) = event_file(e) {
+            if seen.insert(f.clone()) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+pub fn summarize_session_rule(
+    session: &Session,
+    events: &[Event],
+    project_name: &str,
+) -> SessionSummary {
+    let _ = session;
+
+    let prompts: Vec<&Event> = events.iter().filter(|e| e.kind == "prompt").collect();
+    let commits: Vec<&Event> = events.iter().filter(|e| e.kind == "git_commit").collect();
+    let writes: Vec<&Event> = events.iter().filter(|e| e.kind == "file_write").collect();
+    let reads: Vec<&Event> = events.iter().filter(|e| e.kind == "file_read").collect();
+    let commands: Vec<&Event> = events.iter().filter(|e| e.kind == "command").collect();
+    let errors: Vec<&Event> = events.iter().filter(|e| e.kind == "tool_error").collect();
+    let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
+
+    // Goal: first prompt, else first commit subject, else first edited file, else generic.
+    let goal = if let Some(p) = prompts.iter().find_map(|e| prompt_text(e)) {
+        clean(&first_line(&p), 160)
+    } else if let Some(c) = commits.iter().find_map(|e| title_of(e)) {
+        clean(&c, 160)
+    } else if let Some(w) = writes.first() {
+        let name = event_file(w)
+            .map(|p| base_name(&p))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "file".to_string());
+        clean(&format!("Edit {}", name), 160)
+    } else {
+        format!("Work on {} events", events.len())
+    };
+
+    // Outcome: commits > assistant text > edits > generic.
+    let outcome = if !commits.is_empty() {
+        let subjects: Vec<String> = commits
+            .iter()
+            .filter_map(|e| title_of(e))
+            .map(|t| clean(&first_line(&t), 120))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let raw = if subjects.is_empty() {
+            format!("Committed {}", commits.len())
+        } else {
+            format!("Committed {}: {}", commits.len(), subjects.join("; "))
+        };
+        truncate_chars(&redact_secrets(&raw), 160)
+    } else if let Some(t) = texts.iter().rev().filter_map(|e| assistant_text(e)).next() {
+        clean(&first_line(&t), 160)
+    } else if !writes.is_empty() {
+        let files = unique_files(&writes);
+        let n = if files.is_empty() {
+            writes.len()
+        } else {
+            files.len()
+        };
+        let names: Vec<String> = files.iter().take(3).map(|p| base_name(p)).collect();
+        let raw = if names.is_empty() {
+            format!("Modified {} files", n)
+        } else {
+            format!("Modified {} files: {}", n, names.join(", "))
+        };
+        truncate_chars(&redact_secrets(&raw), 160)
+    } else {
+        format!("Worked on {}", redact_secrets(project_name))
+    };
+
+    // Files touched: writes first, then reads; unique full paths, capped at 20.
+    let mut seen_files = HashSet::new();
+    let mut files_touched = Vec::new();
+    for e in writes.iter().chain(reads.iter()) {
+        if let Some(f) = event_file(e) {
+            let f = redact_secrets(&f);
+            if seen_files.insert(f.clone()) {
+                files_touched.push(f);
+                if files_touched.len() >= 20 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Commands: unique, redacted, truncated to 100 chars, capped at 10.
+    let mut seen_cmds = HashSet::new();
+    let mut commands_run = Vec::new();
+    for e in &commands {
+        let raw = e
+            .payload_str("command")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| title_of(e));
+        if let Some(c) = raw {
+            let c = truncate_chars(&redact_secrets(&one_line(&c)), 100);
+            if !c.is_empty() && seen_cmds.insert(c.clone()) {
+                commands_run.push(c);
+                if commands_run.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Open questions: prompts containing '?', first line ≤120, capped at 3.
+    let mut seen_q = HashSet::new();
+    let mut open_questions = Vec::new();
+    for e in &prompts {
+        let text = prompt_text(e);
+        let is_question = text.as_deref().map(|t| t.contains('?')).unwrap_or(false)
+            || e.payload_str("text")
+                .map(|t| t.contains('?'))
+                .unwrap_or(false);
+        if is_question {
+            if let Some(t) = text {
+                let q = clean(&first_line(&t), 120);
+                if !q.is_empty() && seen_q.insert(q.clone()) {
+                    open_questions.push(q);
+                    if open_questions.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Blockers: first lines of tool_error titles, ≤120, capped at 3.
+    let mut seen_b = HashSet::new();
+    let mut blockers = Vec::new();
+    for e in &errors {
+        let raw = title_of(e).or_else(|| {
+            e.payload_str("error")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(t) = raw {
+            let b = clean(&first_line(&t), 120);
+            if !b.is_empty() && seen_b.insert(b.clone()) {
+                blockers.push(b);
+                if blockers.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let confidence = if events.is_empty() {
+        1.0
+    } else {
+        events
+            .iter()
+            .filter(|e| e.project_id.is_some())
+            .count() as f64
+            / events.len() as f64
+    };
+
+    SessionSummary {
+        goal,
+        outcome,
+        project: redact_secrets(project_name),
+        files_touched,
+        commands_run,
+        open_questions,
+        blockers,
+        confidence,
+    }
+}
+
+/// Build the configured summarizer: `disabled` → timeline-only, everything else
+/// (including `local`) → deterministic in this build. Never makes network calls.
+pub fn build(cfg: &Config) -> Arc<dyn Summarizer> {
+    if cfg.summarizer.provider.eq_ignore_ascii_case("disabled") {
+        Arc::new(DisabledSummarizer)
+    } else {
+        Arc::new(DeterministicSummarizer {
+            timezone: cfg.resolved_timezone_name(),
+        })
+    }
 }
 
 #[async_trait]
 impl Summarizer for DeterministicSummarizer {
     async fn summarize_session(&self, input: SessionInput) -> Result<SessionSummary> {
-        Ok(summarize_session_rule(&input.session, &input.events, "Unassigned"))
+        let project = input
+            .session
+            .summary
+            .as_ref()
+            .map(|s| s.project.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "Unassigned".to_string());
+        Ok(summarize_session_rule(
+            &input.session,
+            &input.events,
+            &project,
+        ))
     }
 
-    async fn summarize_report(&self, _input: ReportInput) -> Result<String> {
-        Ok(String::new())
+    async fn summarize_report(&self, input: ReportInput) -> Result<String> {
+        let report = build_daily_report(&input.date, &input.timezone, &input.sessions);
+        Ok(report.markdown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_event(id: &str, kind: &str, title: Option<&str>, payload: serde_json::Value, project: Option<&str>) -> Event {
+        Event {
+            id: id.to_string(),
+            source: "test".to_string(),
+            kind: kind.to_string(),
+            started_at: "2026-12-25T09:00:00Z".to_string(),
+            ended_at: None,
+            project_id: project.map(|s| s.to_string()),
+            title: title.map(|s| s.to_string()),
+            payload_json: payload.to_string(),
+            confidence: 0.0,
+            created_at: "2026-12-25T09:00:00Z".to_string(),
+        }
+    }
+
+    fn mk_session(id: &str, project_id: Option<&str>) -> Session {
+        Session {
+            id: id.to_string(),
+            started_at: "2026-12-25T09:00:00Z".to_string(),
+            ended_at: "2026-12-25T10:00:00Z".to_string(),
+            project_id: project_id.map(|s| s.to_string()),
+            summary: None,
+            created_at: "2026-12-25T09:00:00Z".to_string(),
+            event_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn commit_led_summary() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Fix the login redirect bug"), json!({}), Some("proj_a")),
+            mk_event(
+                "evt_2",
+                "file_write",
+                Some("/repo/src/login.rs"),
+                json!({"file_path": "/repo/src/login.rs"}),
+                Some("proj_a"),
+            ),
+            mk_event(
+                "evt_3",
+                "command",
+                Some("cargo test"),
+                json!({"command": "cargo test"}),
+                Some("proj_a"),
+            ),
+            mk_event("evt_4", "git_commit", Some("fix: login redirect"), json!({}), Some("proj_a")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("proj_a")), &events, "recap");
+
+        assert_eq!(s.goal, "Fix the login redirect bug");
+        assert_eq!(s.outcome, "Committed 1: fix: login redirect");
+        assert_eq!(s.project, "recap");
+        assert_eq!(s.files_touched, vec!["/repo/src/login.rs"]);
+        assert_eq!(s.commands_run, vec!["cargo test"]);
+        assert!(s.open_questions.is_empty());
+        assert!(s.blockers.is_empty());
+        assert_eq!(s.confidence, 1.0);
+    }
+
+    #[test]
+    fn commit_goal_fallback_and_multiple_subjects() {
+        let events = vec![
+            mk_event("evt_1", "git_commit", Some("feat: one"), json!({}), None),
+            mk_event("evt_2", "git_commit", Some("feat: two"), json!({}), None),
+            mk_event("evt_3", "git_commit", Some("feat: three"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", None), &events, "proj");
+        assert_eq!(s.goal, "feat: one");
+        assert_eq!(s.outcome, "Committed 3: feat: one; feat: two; feat: three");
+        assert!((s.confidence - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn assistant_led_summary() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Refactor parser"), json!({}), Some("p")),
+            mk_event("evt_2", "assistant_text", Some("first thought"), json!({}), Some("p")),
+            mk_event(
+                "evt_3",
+                "assistant_text",
+                Some("Refactored the parser\nand added tests"),
+                json!({"text": "Refactored the parser\nand added tests"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_4",
+                "file_write",
+                Some("/repo/src/parser.rs"),
+                json!({"file_path": "/repo/src/parser.rs"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Refactor parser");
+        assert_eq!(s.outcome, "Refactored the parser");
+        assert_eq!(s.files_touched, vec!["/repo/src/parser.rs"]);
+    }
+
+    #[test]
+    fn edit_only_summary() {
+        let events = vec![
+            mk_event("evt_1", "file_write", Some("/repo/src/a.rs"), json!({"file_path": "/repo/src/a.rs"}), Some("p")),
+            mk_event("evt_2", "file_write", Some("/repo/src/b.rs"), json!({"file_path": "/repo/src/b.rs"}), Some("p")),
+            mk_event("evt_3", "file_read", Some("/repo/src/c.rs"), json!({"file_path": "/repo/src/c.rs"}), Some("p")),
+            mk_event("evt_4", "file_read", Some("/repo/src/a.rs"), json!({"file_path": "/repo/src/a.rs"}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Edit a.rs");
+        assert_eq!(s.outcome, "Modified 2 files: a.rs, b.rs");
+        // Writes first, reads after; duplicates removed.
+        assert_eq!(s.files_touched, vec!["/repo/src/a.rs", "/repo/src/b.rs", "/repo/src/c.rs"]);
+    }
+
+    #[test]
+    fn error_and_question_summary() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Why does auth fail?"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "tool_error",
+                Some("Error: permission denied\nstack trace here"),
+                json!({}),
+                Some("p"),
+            ),
+            mk_event("evt_3", "tool_error", Some("Error: permission denied"), json!({}), Some("p")),
+            mk_event("evt_4", "prompt", Some("Try again?"), json!({}), None),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Why does auth fail?");
+        assert_eq!(s.outcome, "Worked on proj");
+        assert_eq!(s.open_questions, vec!["Why does auth fail?", "Try again?"]);
+        assert_eq!(s.blockers, vec!["Error: permission denied"]);
+        assert_eq!(s.confidence, 0.75);
+    }
+
+    #[test]
+    fn no_prompt_fallback_goal() {
+        let events = vec![
+            mk_event("evt_1", "file_read", Some("/repo/src/a.rs"), json!({"file_path": "/repo/src/a.rs"}), None),
+            mk_event("evt_2", "command", Some("ls -la"), json!({"command": "ls -la"}), None),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", None), &events, "proj");
+        assert_eq!(s.goal, "Work on 2 events");
+        assert_eq!(s.outcome, "Worked on proj");
+        assert_eq!(s.files_touched, vec!["/repo/src/a.rs"]);
+        assert_eq!(s.commands_run, vec!["ls -la"]);
+        assert_eq!(s.confidence, 0.0);
+    }
+
+    #[test]
+    fn empty_events_confidence_is_one() {
+        let s = summarize_session_rule(&mk_session("ses_x", None), &[], "proj");
+        assert_eq!(s.goal, "Work on 0 events");
+        assert_eq!(s.outcome, "Worked on proj");
+        assert_eq!(s.confidence, 1.0);
+        assert!(s.files_touched.is_empty());
+    }
+
+    #[test]
+    fn confidence_is_assigned_fraction() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Do it"), json!({}), Some("p")),
+            mk_event("evt_2", "file_write", Some("/x"), json!({}), None),
+            mk_event("evt_3", "command", Some("x"), json!({}), None),
+            mk_event("evt_4", "prompt", Some("More"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.confidence, 0.5);
+    }
+
+    #[test]
+    fn limits_and_dedup_for_files_commands() {
+        let mut events = Vec::new();
+        for i in 0..25 {
+            let path = format!("/repo/f{i}.rs");
+            events.push(mk_event(
+                &format!("evt_w{i}"),
+                "file_write",
+                Some(path.as_str()),
+                json!({"file_path": path}),
+                Some("p"),
+            ));
+        }
+        // Duplicate write should not add another touched file.
+        events.push(mk_event("evt_dup", "file_write", Some("/repo/f0.rs"), json!({"file_path": "/repo/f0.rs"}), Some("p")));
+        for i in 0..12 {
+            let cmd = format!("echo {i}");
+            events.push(mk_event(&format!("evt_c{i}"), "command", Some(cmd.as_str()), json!({"command": cmd}), Some("p")));
+        }
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.files_touched.len(), 20);
+        assert_eq!(s.commands_run.len(), 10);
+        assert_eq!(s.commands_run[0], "echo 0");
+        assert_eq!(s.commands_run[9], "echo 9");
+    }
+
+    #[test]
+    fn redacts_secrets_in_summary_fields() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Use API_KEY=supersecretvalue123 to call it"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "command",
+                Some("curl -H 'Authorization: Bearer abcdefghijklmnop.qrstuv'"),
+                json!({"command": "curl -H 'Authorization: Bearer abcdefghijklmnop.qrstuv'"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_3",
+                "tool_error",
+                Some("failed token=abcdefghijklmnop"),
+                json!({}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        let all = format!("{:?} {:?} {:?} {:?}", s.goal, s.outcome, s.commands_run, s.blockers);
+        assert!(!all.contains("supersecretvalue123"), "{all}");
+        assert!(!all.contains("abcdefghijklmnop.qrstuv"), "{all}");
+        assert!(!all.contains("token=abcdefghijklmnop"), "{all}");
+        assert!(all.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn outcome_truncated_to_160_chars() {
+        let long_subject = "x".repeat(300);
+        let events = vec![mk_event("evt_1", "git_commit", Some(long_subject.as_str()), json!({}), Some("p"))];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.outcome.chars().count() <= 160, "len {}", s.outcome.chars().count());
+        assert!(s.goal.chars().count() <= 160);
+    }
+
+    #[tokio::test]
+    async fn summarizer_uses_session_project_or_unassigned() {
+        let summarizer = DeterministicSummarizer {
+            timezone: "UTC".to_string(),
+        };
+        let mut session = mk_session("ses_1", Some("proj_1"));
+        session.summary = Some(SessionSummary {
+            project: "recap".to_string(),
+            ..Default::default()
+        });
+        let input = SessionInput {
+            session,
+            events: vec![mk_event("evt_1", "prompt", Some("Do work"), json!({}), Some("proj_1"))],
+        };
+        let s = summarizer.summarize_session(input).await.unwrap();
+        assert_eq!(s.project, "recap");
+
+        let no_summary = SessionInput {
+            session: mk_session("ses_2", None),
+            events: vec![mk_event("evt_2", "prompt", Some("Do more"), json!({}), None)],
+        };
+        let s2 = summarizer.summarize_session(no_summary).await.unwrap();
+        assert_eq!(s2.project, "Unassigned");
+    }
+
+    #[tokio::test]
+    async fn summarizer_report_returns_rendered_markdown() {
+        let summarizer = DeterministicSummarizer {
+            timezone: "UTC".to_string(),
+        };
+        let mut session = mk_session("ses_abcdef012345", Some("proj_1"));
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Ship it"), json!({}), Some("proj_1")),
+            mk_event("evt_2", "assistant_text", Some("Shipped the release"), json!({}), Some("proj_1")),
+        ];
+        session.summary = Some(summarize_session_rule(&session, &events, "recap"));
+        let input = ReportInput {
+            date: "2026-12-25".to_string(),
+            timezone: "UTC".to_string(),
+            period_start: "2026-12-25T00:00:00Z".to_string(),
+            period_end: "2026-12-26T00:00:00Z".to_string(),
+            projects: Vec::new(),
+            sessions: vec![SessionInput { session, events }],
+        };
+        let md = summarizer.summarize_report(input).await.unwrap();
+        assert!(md.starts_with("# Recap — 2026-12-25 (UTC)\n"), "{md}");
+        assert!(md.contains("## recap"), "{md}");
+        assert!(md.contains("- Ship it — Shipped the release [abcdef01]"), "{md}");
+        assert!(md.ends_with('\n'));
     }
 }

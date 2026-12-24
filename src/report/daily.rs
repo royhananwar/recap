@@ -1,23 +1,964 @@
-//! Daily report builder + renderers (implemented by Task 6).
+//! Daily report builder + plain/raw renderers.
 
-use crate::models::{DailyReport, Event};
+use crate::models::{DailyReport, Event, ProjectReport, ReportBullet};
 use crate::summarize::SessionInput;
-use std::collections::HashMap;
+use crate::util::{
+    local_hhmm, now_rfc3339, one_line, parse_tz, redact_secrets, short_id, truncate_chars,
+};
+use chrono_tz::Tz;
+use std::collections::{HashMap, HashSet};
 
-pub fn build_daily_report(_date: &str, timezone: &str, _sessions: &[SessionInput]) -> DailyReport {
-    DailyReport {
-        date: String::new(),
+const UNASSIGNED: &str = "Unassigned";
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn title_of(e: &Event) -> Option<String> {
+    e.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn prompt_text(e: &Event) -> Option<String> {
+    title_of(e).or_else(|| {
+        e.payload_str("text")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn event_file(e: &Event) -> Option<String> {
+    e.payload_str("file_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| title_of(e))
+}
+
+/// Unique file paths for a slice of file events, preserving first-seen order.
+fn unique_files(events: &[&Event]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        if let Some(f) = event_file(e) {
+            if seen.insert(f.clone()) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Event ids of events matching `include`, in chronological order, deduplicated.
+fn evidence(events: &[Event], mut include: impl FnMut(&Event) -> bool) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        if include(e) && seen.insert(e.id.clone()) {
+            out.push(e.id.clone());
+        }
+    }
+    out
+}
+
+fn make_bullet(text: &str, session_id: &str, event_ids: Vec<String>) -> ReportBullet {
+    ReportBullet {
+        text: one_line(&redact_secrets(text)),
+        session_ids: vec![session_id.to_string()],
+        event_ids,
+    }
+}
+
+fn project_name_for(input: &SessionInput) -> String {
+    if input.session.project_id.is_none() {
+        return UNASSIGNED.to_string();
+    }
+    input
+        .session
+        .summary
+        .as_ref()
+        .map(|s| s.project.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| UNASSIGNED.to_string())
+}
+
+struct SessionBullets {
+    completed: Vec<ReportBullet>,
+    in_progress: Vec<ReportBullet>,
+    loose_ends: Vec<ReportBullet>,
+}
+
+/// Build completed / in-progress / loose-end bullets for one session.
+fn session_bullets(input: &SessionInput) -> SessionBullets {
+    let session = &input.session;
+    let events = &input.events;
+    let sid = session.id.as_str();
+
+    let commits: Vec<&Event> = events.iter().filter(|e| e.kind == "git_commit").collect();
+    let statuses: Vec<&Event> = events.iter().filter(|e| e.kind == "git_status").collect();
+    let writes: Vec<&Event> = events.iter().filter(|e| e.kind == "file_write").collect();
+    let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
+    let errors: Vec<&Event> = events.iter().filter(|e| e.kind == "tool_error").collect();
+    let prompts: Vec<&Event> = events.iter().filter(|e| e.kind == "prompt").collect();
+
+    let summary = session.summary.clone().unwrap_or_default();
+
+    let goal = {
+        let from_summary = summary.goal.trim();
+        let raw = if !from_summary.is_empty() {
+            from_summary.to_string()
+        } else if let Some(t) = prompts.iter().find_map(|e| prompt_text(e)) {
+            truncate_chars(
+                &one_line(&redact_secrets(&first_line(&t))),
+                160,
+            )
+        } else {
+            "Worked on session".to_string()
+        };
+        one_line(&redact_secrets(&raw))
+    };
+    let outcome = summary.outcome.trim().to_string();
+    let blockers: Vec<String> = summary
+        .blockers
+        .iter()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect();
+    let open_questions: Vec<String> = summary
+        .open_questions
+        .iter()
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty())
+        .collect();
+
+    let first_prompt_id = prompts.first().map(|e| e.id.clone());
+
+    // ---- Completed ----
+    let mut completed = Vec::new();
+    if !commits.is_empty() || ((!texts.is_empty() || !writes.is_empty()) && errors.is_empty()) {
+        if !commits.is_empty() {
+            let subjects: Vec<String> = commits
+                .iter()
+                .filter_map(|e| title_of(e))
+                .map(|t| one_line(&redact_secrets(&first_line(&t))))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let raw = if subjects.is_empty() {
+                format!("{} — committed {}", goal, commits.len())
+            } else {
+                format!(
+                    "{} — committed {}: {}",
+                    goal,
+                    commits.len(),
+                    subjects.join("; ")
+                )
+            };
+            let text = truncate_chars(&redact_secrets(&raw), 180);
+            let ev = evidence(events, |e| {
+                e.kind == "git_commit" || Some(&e.id) == first_prompt_id.as_ref()
+            });
+            completed.push(make_bullet(&text, sid, ev));
+        } else if !texts.is_empty() {
+            let outcome_first = first_line(&outcome);
+            let text = if outcome.is_empty()
+                || outcome_first.is_empty()
+                || one_line(&outcome) == one_line(&goal)
+            {
+                goal.clone()
+            } else {
+                format!("{} — {}", goal, truncate_chars(&outcome_first, 140))
+            };
+            let ev = evidence(events, |e| {
+                e.kind == "assistant_text"
+                    || e.kind == "file_write"
+                    || Some(&e.id) == first_prompt_id.as_ref()
+            });
+            completed.push(make_bullet(&truncate_chars(&text, 200), sid, ev));
+        } else if !writes.is_empty() {
+            let files = unique_files(&writes);
+            let n = if files.is_empty() {
+                writes.len()
+            } else {
+                files.len()
+            };
+            let text = format!("{} — modified {} files", goal, n);
+            let ev = evidence(events, |e| e.kind == "file_write" || e.kind == "prompt");
+            completed.push(make_bullet(&text, sid, ev));
+        }
+    }
+
+    // ---- In progress ----
+    let mut in_progress = Vec::new();
+    let pure_edits = commits.is_empty() && texts.is_empty() && !writes.is_empty();
+    if !statuses.is_empty() || !errors.is_empty() || pure_edits {
+        if let Some(st) = statuses.last() {
+            let files_len = st
+                .payload()
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len());
+            let text = match files_len {
+                Some(n) if n > 0 => format!("Uncommitted changes in {} files", n),
+                _ => match title_of(st) {
+                    Some(t) => t,
+                    None => "Uncommitted changes".to_string(),
+                },
+            };
+            let ev = evidence(events, |e| e.kind == "git_status");
+            in_progress.push(make_bullet(&text, sid, ev));
+        } else if !errors.is_empty() {
+            let reason = blockers
+                .first()
+                .cloned()
+                .or_else(|| {
+                    errors
+                        .first()
+                        .and_then(|e| title_of(e))
+                        .map(|t| first_line(&t))
+                })
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "tool error".to_string());
+            let text = truncate_chars(
+                &format!("Blocked: {}", one_line(&redact_secrets(&reason))),
+                160,
+            );
+            let ev = evidence(events, |e| e.kind == "tool_error");
+            in_progress.push(make_bullet(&text, sid, ev));
+        } else if pure_edits {
+            let text = format!("In progress: {}", goal);
+            let ev = evidence(events, |e| e.kind == "prompt" || e.kind == "file_write");
+            in_progress.push(make_bullet(&text, sid, ev));
+        }
+    }
+
+    // ---- Loose ends ----
+    let mut loose_ends = Vec::new();
+    for b in blockers.iter().take(3) {
+        let b = one_line(&redact_secrets(b));
+        if b.is_empty() {
+            continue;
+        }
+        let text = truncate_chars(&format!("Blocked: {}", b), 160);
+        let ev = evidence(events, |e| {
+            e.kind == "tool_error" || Some(&e.id) == first_prompt_id.as_ref()
+        });
+        loose_ends.push(make_bullet(&text, sid, ev));
+    }
+    let question_prompt_ids: HashSet<String> = prompts
+        .iter()
+        .filter(|e| {
+            prompt_text(e)
+                .map(|t| t.contains('?'))
+                .unwrap_or(false)
+        })
+        .map(|e| e.id.clone())
+        .collect();
+    for q in open_questions.iter().take(3) {
+        let q = one_line(&redact_secrets(q));
+        if q.is_empty() {
+            continue;
+        }
+        let text = truncate_chars(&format!("Open: {}", q), 160);
+        let ev = if question_prompt_ids.is_empty() {
+            evidence(events, |e| e.kind == "prompt")
+        } else {
+            evidence(events, |e| question_prompt_ids.contains(&e.id))
+        };
+        loose_ends.push(make_bullet(&text, sid, ev));
+    }
+
+    SessionBullets {
+        completed,
+        in_progress,
+        loose_ends,
+    }
+}
+
+pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput]) -> DailyReport {
+    let mut groups: HashMap<String, Vec<&SessionInput>> = HashMap::new();
+    for input in sessions {
+        groups
+            .entry(project_name_for(input))
+            .or_default()
+            .push(input);
+    }
+
+    let mut built: Vec<(ProjectReport, usize)> = Vec::new();
+    for (project, group) in groups {
+        let count = group.len();
+        let mut pr = ProjectReport {
+            project,
+            completed: Vec::new(),
+            in_progress: Vec::new(),
+            loose_ends: Vec::new(),
+        };
+        for input in group {
+            let b = session_bullets(input);
+            pr.completed.extend(b.completed);
+            pr.in_progress.extend(b.in_progress);
+            pr.loose_ends.extend(b.loose_ends);
+        }
+        built.push((pr, count));
+    }
+
+    // Order: projects with a completed bullet first, then session count desc,
+    // then "Unassigned" last among ties, then name asc.
+    built.sort_by(|(a, ac), (b, bc)| {
+        let a_has = !a.completed.is_empty();
+        let b_has = !b.completed.is_empty();
+        b_has.cmp(&a_has)
+            .then_with(|| bc.cmp(ac))
+            .then_with(|| {
+                (a.project == UNASSIGNED).cmp(&(b.project == UNASSIGNED))
+            })
+            .then_with(|| a.project.cmp(&b.project))
+    });
+
+    let projects: Vec<ProjectReport> = built.into_iter().map(|(p, _)| p).collect();
+    let mut report = DailyReport {
+        date: date.to_string(),
         timezone: timezone.to_string(),
-        generated_at: String::new(),
-        projects: Vec::new(),
+        generated_at: now_rfc3339(),
+        projects,
         markdown: String::new(),
+    };
+    report.markdown = render_plain(&report);
+    report
+}
+
+fn bullet_line(b: &ReportBullet) -> String {
+    if b.session_ids.is_empty() {
+        format!("- {}", b.text)
+    } else {
+        let ids: Vec<String> = b
+            .session_ids
+            .iter()
+            .map(|id| format!("[{}]", short_id(id)))
+            .collect();
+        format!("- {} {}", b.text, ids.join(" "))
     }
 }
 
 pub fn render_plain(report: &DailyReport) -> String {
-    report.markdown.clone()
+    let mut out = format!("# Recap — {} ({})\n", report.date, report.timezone);
+    let has_activity = report.projects.iter().any(|p| {
+        !p.completed.is_empty() || !p.in_progress.is_empty() || !p.loose_ends.is_empty()
+    });
+    if !has_activity {
+        out.push_str("\nNo activity recorded for this day.\n");
+        return out;
+    }
+
+    for p in &report.projects {
+        if p.completed.is_empty() && p.in_progress.is_empty() && p.loose_ends.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {}\n", p.project));
+        let sections: [(&str, &Vec<ReportBullet>); 3] = [
+            ("Completed", &p.completed),
+            ("In progress", &p.in_progress),
+            ("Loose ends", &p.loose_ends),
+        ];
+        for (title, bullets) in sections {
+            if bullets.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("\n### {}\n", title));
+            for b in bullets {
+                out.push_str(&bullet_line(b));
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
-pub fn render_raw(_report: &DailyReport, _events: &HashMap<String, Event>, _timezone: &str) -> String {
-    String::new()
+pub fn render_raw(
+    report: &DailyReport,
+    events: &HashMap<String, Event>,
+    timezone: &str,
+) -> String {
+    let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
+    let plain = render_plain(report);
+
+    // Map each rendered bullet line to its evidence event ids.
+    let mut evidence_by_line: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &report.projects {
+        for b in p
+            .completed
+            .iter()
+            .chain(p.in_progress.iter())
+            .chain(p.loose_ends.iter())
+        {
+            evidence_by_line
+                .entry(bullet_line(b))
+                .or_insert_with(|| b.event_ids.clone());
+        }
+    }
+
+    let mut out = String::new();
+    for line in plain.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !line.starts_with("- ") {
+            continue;
+        }
+        if let Some(ids) = evidence_by_line.get(line) {
+            for id in ids {
+                if let Some(ev) = events.get(id) {
+                    let title = ev
+                        .title
+                        .as_deref()
+                        .map(|t| one_line(&redact_secrets(t)))
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| "(no title)".to_string());
+                    out.push_str(&format!(
+                        "  - [{}] {} {}: {}\n",
+                        ev.id,
+                        local_hhmm(&ev.started_at, tz),
+                        ev.kind,
+                        title
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Session, SessionSummary};
+    use serde_json::json;
+
+    fn mk_event(
+        id: &str,
+        kind: &str,
+        title: &str,
+        started_at: &str,
+        payload: serde_json::Value,
+        project: Option<&str>,
+    ) -> Event {
+        Event {
+            id: id.to_string(),
+            source: "test".to_string(),
+            kind: kind.to_string(),
+            started_at: started_at.to_string(),
+            ended_at: None,
+            project_id: project.map(|s| s.to_string()),
+            title: if title.is_empty() {
+                None
+            } else {
+                Some(title.to_string())
+            },
+            payload_json: payload.to_string(),
+            confidence: 0.0,
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+        }
+    }
+
+    fn mk_session(id: &str, project_id: Option<&str>, summary: SessionSummary) -> Session {
+        Session {
+            id: id.to_string(),
+            started_at: "2026-12-25T02:00:00Z".to_string(),
+            ended_at: "2026-12-25T03:00:00Z".to_string(),
+            project_id: project_id.map(|s| s.to_string()),
+            summary: Some(summary),
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            event_ids: Vec::new(),
+        }
+    }
+
+    fn summary(project: &str, goal: &str, outcome: &str) -> SessionSummary {
+        SessionSummary {
+            goal: goal.to_string(),
+            outcome: outcome.to_string(),
+            project: project.to_string(),
+            confidence: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn commit_session() -> SessionInput {
+        let events = vec![
+            mk_event("evt_p1", "prompt", "Fix the login bug", "2026-12-25T02:00:00Z", json!({}), Some("proj_a")),
+            mk_event("evt_w1", "file_write", "/repo/src/login.rs", "2026-12-25T02:10:00Z", json!({"file_path": "/repo/src/login.rs"}), Some("proj_a")),
+            mk_event("evt_c1", "git_commit", "fix: login redirect", "2026-12-25T02:30:00Z", json!({"hash": "abc"}), Some("proj_a")),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_aaaa11112222",
+                Some("proj_a"),
+                summary("acme", "Fix the login bug", "Committed 1: fix: login redirect"),
+            ),
+            events,
+        }
+    }
+
+    fn assistant_session() -> SessionInput {
+        let events = vec![
+            mk_event("evt_p2", "prompt", "Refactor parser", "2026-12-25T03:00:00Z", json!({}), Some("proj_a")),
+            mk_event("evt_t1", "assistant_text", "Refactored parser\nAdded tests", "2026-12-25T03:10:00Z", json!({"text": "Refactored parser\nAdded tests"}), Some("proj_a")),
+            mk_event("evt_w2", "file_write", "/repo/src/parser.rs", "2026-12-25T03:15:00Z", json!({"file_path": "/repo/src/parser.rs"}), Some("proj_a")),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_bbbb33334444",
+                Some("proj_a"),
+                summary("acme", "Refactor parser", "Refactored parser"),
+            ),
+            events,
+        }
+    }
+
+    fn edit_only_session() -> SessionInput {
+        let events = vec![
+            mk_event("evt_p3", "prompt", "Tweak styles", "2026-12-25T04:00:00Z", json!({}), Some("proj_b")),
+            mk_event("evt_w3", "file_write", "/repo/src/a.css", "2026-12-25T04:05:00Z", json!({"file_path": "/repo/src/a.css"}), Some("proj_b")),
+            mk_event("evt_w4", "file_write", "/repo/src/b.css", "2026-12-25T04:06:00Z", json!({"file_path": "/repo/src/b.css"}), Some("proj_b")),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_cccc55556666",
+                Some("proj_b"),
+                summary("beta", "Tweak styles", "Modified 2 files: a.css, b.css"),
+            ),
+            events,
+        }
+    }
+
+    fn error_question_session() -> SessionInput {
+        let mut s = summary("beta", "Why does auth fail?", "Worked on beta");
+        s.blockers = vec!["permission denied".to_string()];
+        s.open_questions = vec!["Why does auth fail?".to_string()];
+        let events = vec![
+            mk_event("evt_p4", "prompt", "Why does auth fail?", "2026-12-25T05:00:00Z", json!({}), Some("proj_b")),
+            mk_event("evt_e1", "tool_error", "permission denied", "2026-12-25T05:05:00Z", json!({}), Some("proj_b")),
+            mk_event("evt_w5", "file_write", "/repo/src/auth.rs", "2026-12-25T05:06:00Z", json!({"file_path": "/repo/src/auth.rs"}), Some("proj_b")),
+        ];
+        SessionInput {
+            session: mk_session("ses_dddd77778888", Some("proj_b"), s),
+            events,
+        }
+    }
+
+    fn status_session() -> SessionInput {
+        let events = vec![
+            mk_event("evt_p5", "prompt", "Add feature", "2026-12-25T06:00:00Z", json!({}), Some("proj_c")),
+            mk_event("evt_c2", "git_commit", "wip: partial", "2026-12-25T06:10:00Z", json!({}), Some("proj_c")),
+            mk_event("evt_s1", "git_status", "Uncommitted changes in 2 files", "2026-12-25T06:30:00Z", json!({"files": ["a.rs", "b.rs"]}), Some("proj_c")),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_eeee99990000",
+                Some("proj_c"),
+                summary("gamma", "Add feature", "Committed 1: wip: partial"),
+            ),
+            events,
+        }
+    }
+
+    #[test]
+    fn commit_led_completed_bullet_and_evidence() {
+        let input = commit_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        assert_eq!(report.projects.len(), 1);
+        let p = &report.projects[0];
+        assert_eq!(p.project, "acme");
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(
+            p.completed[0].text,
+            "Fix the login bug — committed 1: fix: login redirect"
+        );
+        assert_eq!(p.completed[0].session_ids, vec!["ses_aaaa11112222"]);
+        assert_eq!(p.completed[0].event_ids, vec!["evt_p1", "evt_c1"]);
+        assert!(p.in_progress.is_empty());
+        assert!(p.loose_ends.is_empty());
+        assert!(!report.markdown.is_empty());
+        assert!(!report.generated_at.is_empty());
+        assert_eq!(report.date, "2026-12-25");
+        assert_eq!(report.timezone, "UTC");
+    }
+
+    #[test]
+    fn assistant_led_completed_without_in_progress() {
+        let input = assistant_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "Refactor parser — Refactored parser");
+        assert_eq!(
+            p.completed[0].event_ids,
+            vec!["evt_p2", "evt_t1", "evt_w2"]
+        );
+        assert!(p.in_progress.is_empty());
+    }
+
+    #[test]
+    fn assistant_completed_avoids_duplicating_goal() {
+        let events = vec![
+            mk_event("evt_p", "prompt", "Ship it", "2026-12-25T02:00:00Z", json!({}), Some("p")),
+            mk_event("evt_t", "assistant_text", "ok", "2026-12-25T02:01:00Z", json!({}), Some("p")),
+        ];
+        let input = SessionInput {
+            session: mk_session("ses_1", Some("p"), summary("acme", "Ship it", "Ship it")),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        assert_eq!(report.projects[0].completed[0].text, "Ship it");
+    }
+
+    #[test]
+    fn edit_only_is_completed_and_in_progress() {
+        let input = edit_only_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        let p = &report.projects[0];
+        assert_eq!(p.project, "beta");
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "Tweak styles — modified 2 files");
+        assert_eq!(
+            p.completed[0].event_ids,
+            vec!["evt_p3", "evt_w3", "evt_w4"]
+        );
+        assert_eq!(p.in_progress.len(), 1);
+        assert_eq!(p.in_progress[0].text, "In progress: Tweak styles");
+        assert_eq!(
+            p.in_progress[0].event_ids,
+            vec!["evt_p3", "evt_w3", "evt_w4"]
+        );
+        assert!(p.loose_ends.is_empty());
+    }
+
+    #[test]
+    fn error_and_question_produce_blocked_and_open_bullets() {
+        let input = error_question_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        let p = &report.projects[0];
+        // No completed bullet because the session has errors.
+        assert!(p.completed.is_empty());
+        assert_eq!(p.in_progress.len(), 1);
+        assert_eq!(p.in_progress[0].text, "Blocked: permission denied");
+        assert_eq!(p.in_progress[0].event_ids, vec!["evt_e1"]);
+        assert_eq!(p.loose_ends.len(), 2);
+        assert_eq!(p.loose_ends[0].text, "Blocked: permission denied");
+        assert_eq!(
+            p.loose_ends[0].event_ids,
+            vec!["evt_p4", "evt_e1"]
+        );
+        assert_eq!(p.loose_ends[1].text, "Open: Why does auth fail?");
+        assert_eq!(p.loose_ends[1].event_ids, vec!["evt_p4"]);
+    }
+
+    #[test]
+    fn status_adds_in_progress_alongside_completed_commit() {
+        let input = status_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "Add feature — committed 1: wip: partial");
+        assert_eq!(p.in_progress.len(), 1);
+        assert_eq!(p.in_progress[0].text, "Uncommitted changes in 2 files");
+        assert_eq!(p.in_progress[0].event_ids, vec!["evt_s1"]);
+    }
+
+    #[test]
+    fn status_falls_back_to_title_without_payload_files() {
+        let events = vec![
+            mk_event("evt_p", "prompt", "Work", "2026-12-25T02:00:00Z", json!({}), Some("p")),
+            mk_event("evt_c", "git_commit", "feat: at least a commit", "2026-12-25T02:10:00Z", json!({}), Some("p")),
+            mk_event("evt_s", "git_status", "Uncommitted changes in 3 files", "2026-12-25T02:20:00Z", json!({}), Some("p")),
+        ];
+        let input = SessionInput {
+            session: mk_session("ses_1", Some("p"), summary("acme", "Work", "Committed 1: feat: at least a commit")),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        assert_eq!(
+            report.projects[0].in_progress[0].text,
+            "Uncommitted changes in 3 files"
+        );
+    }
+
+    #[test]
+    fn unassigned_grouping_and_goal_fallback() {
+        let events = vec![
+            mk_event("evt_p", "prompt", "Fix build", "2026-12-25T02:00:00Z", json!({}), None),
+            mk_event("evt_w", "file_write", "/tmp/x.rs", "2026-12-25T02:05:00Z", json!({}), None),
+        ];
+        let input = SessionInput {
+            session: mk_session(
+                "ses_1",
+                None,
+                SessionSummary {
+                    project: "acme".to_string(), // ignored: project_id is None
+                    ..Default::default()
+                },
+            ),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        assert_eq!(report.projects.len(), 1);
+        let p = &report.projects[0];
+        assert_eq!(p.project, "Unassigned");
+        // Goal falls back to the first prompt title since summary.goal is empty.
+        assert!(p.completed[0].text.starts_with("Fix build"));
+    }
+
+    #[test]
+    fn projects_order_completed_first_then_count_then_name() {
+        let mut no_complete = SessionInput {
+            session: mk_session("ses_n1", Some("p_none"), summary("alpha", "Only notes", "Worked on alpha")),
+            events: vec![],
+        };
+        no_complete.session.summary.as_mut().unwrap().blockers = vec!["stuck".to_string()];
+        let mut no_complete2 = no_complete.clone();
+        no_complete2.session.id = "ses_n2".to_string();
+
+        let one_commit = commit_session();
+        let two_commit_sessions = crate::summarize::SessionInput {
+            session: {
+                let mut s = commit_session().session;
+                s.id = "ses_aaaa99990000".to_string();
+                s
+            },
+            events: commit_session().events,
+        };
+
+        let sessions = vec![
+            no_complete,
+            no_complete2,
+            one_commit,
+            two_commit_sessions,
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let names: Vec<&str> = report.projects.iter().map(|p| p.project.as_str()).collect();
+        // acme has completed bullets (2 sessions) → first; alpha has no completed bullets → last.
+        assert_eq!(names, vec!["acme", "alpha"]);
+    }
+
+    #[test]
+    fn projects_order_ties_put_unassigned_last() {
+        let s1 = SessionInput {
+            session: mk_session("ses_1", Some("p1"), summary("zeta", "Do z", "Worked on zeta")),
+            events: vec![mk_event("evt_1", "prompt", "Do z", "2026-12-25T02:00:00Z", json!({}), Some("p1"))],
+        };
+        let s2 = SessionInput {
+            session: mk_session("ses_2", None, summary("ignored", "Do a", "Worked on a")),
+            events: vec![mk_event("evt_2", "prompt", "Do a", "2026-12-25T02:00:00Z", json!({}), None)],
+        };
+        let s3 = SessionInput {
+            session: mk_session("ses_3", Some("p3"), summary("alpha", "Do b", "Worked on b")),
+            events: vec![mk_event("evt_3", "prompt", "Do b", "2026-12-25T02:00:00Z", json!({}), Some("p3"))],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[s1, s2, s3]);
+        let names: Vec<&str> = report.projects.iter().map(|p| p.project.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "zeta", "Unassigned"]);
+
+        // Same session count, completed-first tiebreak.
+        let s4 = SessionInput {
+            session: mk_session("ses_4", Some("p4"), summary("beta", "Do c", "Worked on c")),
+            events: vec![],
+        };
+        let s5 = SessionInput {
+            session: mk_session("ses_5", Some("p5"), summary("delta", "Do d", "Worked on d")),
+            events: vec![],
+        };
+        let report2 = build_daily_report("2026-12-25", "UTC", &[s4, s5]);
+        assert_eq!(report2.projects.len(), 2);
+    }
+
+    #[test]
+    fn all_evidence_ids_exist_in_events() {
+        let inputs = vec![
+            commit_session(),
+            assistant_session(),
+            edit_only_session(),
+            error_question_session(),
+            status_session(),
+        ];
+        let mut all_events = HashMap::new();
+        for input in &inputs {
+            for e in &input.events {
+                all_events.insert(e.id.clone(), e.clone());
+            }
+        }
+        let report = build_daily_report("2026-12-25", "UTC", &inputs);
+        for p in &report.projects {
+            for b in p.completed.iter().chain(p.in_progress.iter()).chain(p.loose_ends.iter()) {
+                assert!(!b.session_ids.is_empty());
+                for id in &b.event_ids {
+                    assert!(all_events.contains_key(id), "missing event id {id}");
+                }
+            }
+        }
+        // Raw render shows all evidence lines.
+        let raw = render_raw(&report, &all_events, "UTC");
+        assert!(raw.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect"), "{raw}");
+        assert!(raw.contains("  - [evt_e1] 05:05 tool_error: permission denied"), "{raw}");
+    }
+
+    #[test]
+    fn render_plain_structure() {
+        let sessions = vec![commit_session(), error_question_session()];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let md = render_plain(&report);
+        assert_eq!(md, report.markdown);
+        assert!(md.starts_with("# Recap — 2026-12-25 (UTC)\n"), "{md}");
+        let expected = concat!(
+            "# Recap — 2026-12-25 (UTC)\n",
+            "\n",
+            "## acme\n",
+            "\n",
+            "### Completed\n",
+            "- Fix the login bug — committed 1: fix: login redirect [aaaa1111]\n",
+            "\n",
+            "## beta\n",
+            "\n",
+            "### In progress\n",
+            "- Blocked: permission denied [dddd7777]\n",
+            "\n",
+            "### Loose ends\n",
+            "- Blocked: permission denied [dddd7777]\n",
+            "- Open: Why does auth fail? [dddd7777]\n",
+        );
+        assert_eq!(md, expected);
+        assert!(md.ends_with('\n'));
+        // Omitted empty sections must not appear for acme.
+        let acme_block = md.split("## beta").next().unwrap();
+        assert!(!acme_block.contains("### In progress"));
+        assert!(!acme_block.contains("### Loose ends"));
+    }
+
+    #[test]
+    fn render_plain_no_activity() {
+        let report = build_daily_report("2026-12-25", "Asia/Jakarta", &[]);
+        assert!(report.projects.is_empty());
+        let md = render_plain(&report);
+        assert_eq!(
+            md,
+            "# Recap — 2026-12-25 (Asia/Jakarta)\n\nNo activity recorded for this day.\n"
+        );
+        assert_eq!(report.markdown, md);
+    }
+
+    #[test]
+    fn render_plain_empty_sections_are_no_activity() {
+        let report = DailyReport {
+            date: "2026-12-25".to_string(),
+            timezone: "UTC".to_string(),
+            generated_at: "2026-12-25T00:00:00Z".to_string(),
+            projects: vec![ProjectReport {
+                project: "acme".to_string(),
+                completed: Vec::new(),
+                in_progress: Vec::new(),
+                loose_ends: Vec::new(),
+            }],
+            markdown: String::new(),
+        };
+        assert_eq!(
+            render_plain(&report),
+            "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+        );
+    }
+
+    #[test]
+    fn render_plain_multiple_session_ids() {
+        let report = DailyReport {
+            date: "2026-12-25".to_string(),
+            timezone: "UTC".to_string(),
+            generated_at: "2026-12-25T00:00:00Z".to_string(),
+            projects: vec![ProjectReport {
+                project: "acme".to_string(),
+                completed: vec![ReportBullet {
+                    text: "Shared bullet".to_string(),
+                    session_ids: vec!["ses_aaaa11112222".to_string(), "ses_bbbb33334444".to_string()],
+                    event_ids: vec![],
+                }],
+                in_progress: Vec::new(),
+                loose_ends: Vec::new(),
+            }],
+            markdown: String::new(),
+        };
+        let md = render_plain(&report);
+        assert!(md.contains("- Shared bullet [aaaa1111] [bbbb3333]\n"), "{md}");
+    }
+
+    #[test]
+    fn render_raw_converts_timezones() {
+        let inputs = vec![commit_session()];
+        let mut events = HashMap::new();
+        for e in &inputs[0].events {
+            events.insert(e.id.clone(), e.clone());
+        }
+        let report = build_daily_report("2026-12-25", "UTC", &inputs);
+
+        let raw_utc = render_raw(&report, &events, "UTC");
+        assert!(raw_utc.contains("  - [evt_p1] 02:00 prompt: Fix the login bug\n"), "{raw_utc}");
+        assert!(raw_utc.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect\n"), "{raw_utc}");
+        // Writes are not evidence for a commit-led completed bullet.
+        assert!(!raw_utc.contains("evt_w1"), "{raw_utc}");
+
+        let raw_jkt = render_raw(&report, &events, "Asia/Jakarta");
+        assert!(raw_jkt.contains("  - [evt_p1] 09:00 prompt: Fix the login bug\n"), "{raw_jkt}");
+        assert!(raw_jkt.contains("  - [evt_c1] 09:30 git_commit: fix: login redirect\n"), "{raw_jkt}");
+
+        // Plain bullet lines are preserved before evidence lines.
+        let plain = render_plain(&report);
+        let first_bullet_line = plain
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap();
+        assert!(raw_utc.contains(first_bullet_line), "{raw_utc}");
+        assert!(raw_utc.ends_with('\n'));
+
+        // Missing events and invalid timezone are tolerated (UTC fallback).
+        let empty = HashMap::new();
+        let raw_missing = render_raw(&report, &empty, "Not/AZone");
+        assert!(!raw_missing.contains("  - [evt_"), "{raw_missing}");
+        assert!(raw_missing.contains(first_bullet_line));
+        assert!(raw_missing.ends_with('\n'));
+    }
+
+    #[test]
+    fn render_raw_skips_missing_and_handles_no_title() {
+        let mut events = HashMap::new();
+        events.insert(
+            "evt_p1".to_string(),
+            mk_event("evt_p1", "prompt", "", "2026-12-25T02:00:00Z", json!({}), Some("proj_a")),
+        );
+        events.insert(
+            "evt_c1".to_string(),
+            mk_event("evt_c1", "git_commit", "fix: login redirect", "2026-12-25T02:30:00Z", json!({}), Some("proj_a")),
+        );
+        let input = commit_session();
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let raw = render_raw(&report, &events, "UTC");
+        assert!(raw.contains("  - [evt_p1] 02:00 prompt: (no title)\n"), "{raw}");
+        assert!(raw.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect\n"), "{raw}");
+        // evt_w1 is not in the map so it is skipped entirely.
+        assert!(!raw.contains("evt_w1"), "{raw}");
+    }
+
+    #[test]
+    fn bullet_text_is_redacted() {
+        let events = vec![
+            mk_event("evt_p", "prompt", "Use token=abcdefghijklmnop", "2026-12-25T02:00:00Z", json!({}), Some("p")),
+            mk_event("evt_t", "assistant_text", "done", "2026-12-25T02:01:00Z", json!({}), Some("p")),
+        ];
+        let input = SessionInput {
+            session: mk_session("ses_1", Some("p"), summary("acme", "Use token=abcdefghijklmnop", "done")),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let text = &report.projects[0].completed[0].text;
+        assert!(!text.contains("abcdefghijklmnop"), "{text}");
+        assert!(text.contains("[REDACTED]"), "{text}");
+    }
 }
