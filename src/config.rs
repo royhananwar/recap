@@ -24,6 +24,12 @@ enabled = true
 enabled = true
 # path = "~/.local/share/opencode/opencode.db"
 
+[collectors.gitlab]
+# GitLab activity via the glab CLI (uses your existing glab login; opt-in network access).
+enabled = false
+# host = "gitlab.com"     # omit to use glab's default host
+# binary = "glab"
+
 [collectors.chrome]
 # Work-only Chrome collection arrives in M3. Settings are kept for forward compatibility.
 enabled = true
@@ -87,8 +93,30 @@ impl Default for GeneralConfig {
 pub struct CollectorsConfig {
     pub claude_code: ClaudeCodeConfig,
     pub opencode: OpencodeConfig,
+    pub gitlab: GitlabConfig,
     pub chrome: ChromeConfig,
     pub git: GitConfig,
+}
+
+/// GitLab activity via the `glab` CLI. Opt-in because it performs network calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GitlabConfig {
+    pub enabled: bool,
+    pub binary: String,
+    /// Hostname passed to `glab api --hostname`; `None` uses glab's default host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl Default for GitlabConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: "glab".to_string(),
+            host: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -361,6 +389,10 @@ mod tests {
         assert!(cfg.collectors.claude_code.enabled);
         assert_eq!(cfg.summarizer.provider, "deterministic");
         assert!(!cfg.collectors.chrome.work_hours_only);
+        // GitLab access is opt-in (it makes network calls).
+        assert!(!cfg.collectors.gitlab.enabled);
+        assert_eq!(cfg.collectors.gitlab.binary, "glab");
+        assert!(cfg.collectors.gitlab.host.is_none());
     }
 
     #[test]
