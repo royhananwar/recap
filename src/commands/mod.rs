@@ -332,10 +332,11 @@ pub async fn build_day_report(
         }
     } else {
         let mut built = build_daily_report(&date_str, &win.tz_name, &inputs);
-        // M5: the optional phrasing provider rewrites bullet text in place
-        // (never structure or evidence ids). Any failure keeps deterministic
-        // text, and the default deterministic provider is a no-op here.
-        let _ = summarizer.phrase_report(&mut built).await;
+        // M5: the LLM collates ALL session facts for the day and writes the
+        // human-language recap in one call (evidence refs preserved). The
+        // deterministic provider is a no-op; any failure keeps deterministic
+        // text. Sessions/file lists etc. stay deterministic for --raw/--json.
+        let _ = summarizer.compose_report(&mut built, &inputs).await;
         built
     };
 

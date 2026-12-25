@@ -776,28 +776,59 @@ fn standard_llm_handler() -> impl Fn(&str, &str) -> (u16, String) + Send + Sync 
                 .to_string(),
             )
         } else if path.ends_with("/chat/completions") {
+            // The model is handed the collated day digest (projects -> sessions ->
+            // commits/files/activity) and returns the human-language recap.
             let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let system = parsed["messages"]
+                .as_array()
+                .and_then(|m| m.iter().find(|x| x["role"] == "system"))
+                .and_then(|x| x["content"].as_str())
+                .unwrap_or("")
+                .to_string();
             let user = parsed["messages"]
                 .as_array()
                 .and_then(|m| m.iter().find(|x| x["role"] == "user"))
                 .and_then(|x| x["content"].as_str())
                 .unwrap_or("")
                 .to_string();
-            let content = if user.contains("\"bullets\"") {
-                let input: Value = serde_json::from_str(&user).unwrap_or(Value::Null);
-                let out: Vec<Value> = input["bullets"]
+            let content = if system.contains("daily recap from structured activity facts") {
+                let digest: Value = serde_json::from_str(&user).unwrap_or(Value::Null);
+                let projects: Vec<Value> = digest["projects"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default()
                     .iter()
-                    .map(|b| {
+                    .map(|p| {
+                        let name = p["project"].as_str().unwrap_or("unknown").to_string();
+                        let sessions: Vec<String> = p["sessions"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s["session"].as_str().unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let commit_total: i64 = p["sessions"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s["commit_count"].as_i64().unwrap_or(0))
+                            .sum();
+                        let count_note = format!(
+                            "Collated {name}: {commit_total} commit(s) across {} session(s)",
+                            sessions.len()
+                        );
                         json!({
-                            "i": b["i"],
-                            "text": format!("Polished {}", b["text"].as_str().unwrap_or(""))
+                            "project": name,
+                            "bullets": [
+                                {"text": count_note, "sessions": sessions.clone()},
+                                {"text": format!("Wrapped up {name} work"), "sessions": sessions.clone()}
+                            ]
                         })
                     })
                     .collect();
-                json!({ "bullets": out }).to_string()
+                json!({ "projects": projects }).to_string()
             } else {
                 json!({
                     "goal": "Shipped demo-repo work",
@@ -1002,52 +1033,59 @@ fn today_uses_mock_llm_and_preserves_evidence() {
     let stderr = stderr_of(&output);
     assert!(output.status.success(), "today failed:\n{stderr}");
 
-    // Session goals/outcomes and report bullets are phrased by the mock model.
+    // The LLM collates ALL facts for the day and writes the recap in one call;
+    // its bullets replace the deterministic ones, not rephrase them.
     assert!(
-        stdout.contains("Polished Shipped demo-repo work — committed 1: feat: add billing retry"),
-        "phrased commit bullet missing:\n{stdout}"
+        stdout.contains("Collated demo-repo: 1 commit(s) across 2 session(s)"),
+        "composed recap bullet missing:\n{stdout}"
     );
-    assert!(stdout.contains("Polished Blocked: permission denied"), "phrased loose end missing:\n{stdout}");
-    assert!(!stdout.contains("feat: add billing retry — committed 1"), "deterministic bullet should have been replaced:\n{stdout}");
+    assert!(stdout.contains("Wrapped up demo-repo work"), "second composed bullet missing:\n{stdout}");
+    assert!(
+        !stdout.contains("feat: add billing retry — committed 1"),
+        "deterministic bullet should have been replaced:\n{stdout}"
+    );
+    assert!(!stdout.contains("Blocked: permission denied"), "deterministic loose end should have been replaced:\n{stdout}");
 
-    // Evidence lines and session ids survive phrasing (raw view still traceable).
+    // Evidence lines and session ids survive composition (raw view traceable).
     assert!(
         stdout.lines().any(|l| l.trim_start().starts_with("- [evt_") && l.contains("git_commit")),
         "evidence lines missing:\n{stdout}"
     );
-    let blocked_line = stdout
+    let composed_line = stdout
         .lines()
-        .find(|l| l.contains("Polished Blocked"))
+        .find(|l| l.contains("Collated demo-repo"))
         .unwrap_or("");
     assert!(
-        blocked_line.rfind('[').map(|i| &blocked_line[i..]).map(|t| t.starts_with('[') && t.len() > 2).unwrap_or(false),
-        "session id tag missing:\n{stdout}"
+        composed_line.contains('[') && composed_line.contains(']'),
+        "session id tags missing on composed bullet: {composed_line}"
     );
 
-    // Request shape: 2 sessions + 1 report phrasing, with Go-required headers.
+    // Exactly one compose call, with Go-required headers and the collated digest.
     let chats: Vec<MockRequest> = mock
         .requests()
         .into_iter()
         .filter(|r| r.path.ends_with("/chat/completions"))
         .collect();
-    assert_eq!(chats.len(), 3, "expected 2 session + 1 report calls");
-    for req in &chats {
-        assert_eq!(
-            req.headers.get("authorization").map(String::as_str),
-            Some(format!("Bearer {key}").as_str()),
-            "bearer auth header"
-        );
-        let session = req.headers.get("x-opencode-session").expect("x-opencode-session header");
-        assert!(session.starts_with("ses_recap_"), "session header: {session}");
-        let ua = req.headers.get("user-agent").expect("user-agent header");
-        assert!(ua.starts_with("recap/"), "user-agent: {ua}");
-        assert!(req.body.contains("\"model\":\"deepseek-v4.1-flash\""), "model in body: {}", req.body);
-    }
-    assert!(chats.iter().any(|r| r.body.contains("bullets")), "report phrasing request missing");
-    // Request bodies only contain structured summary fields, never raw event payloads.
-    for req in &chats {
-        assert!(!req.body.contains("payload_json"), "raw payload leaked into request");
-    }
+    assert_eq!(chats.len(), 1, "expected a single recap composition call");
+    let req = &chats[0];
+    assert_eq!(
+        req.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {key}").as_str()),
+        "bearer auth header"
+    );
+    let session = req.headers.get("x-opencode-session").expect("x-opencode-session header");
+    assert!(session.starts_with("ses_recap_"), "session header: {session}");
+    let ua = req.headers.get("user-agent").expect("user-agent header");
+    assert!(ua.starts_with("recap/"), "user-agent: {ua}");
+    assert!(req.body.contains("\"model\":\"deepseek-v4.1-flash\""), "model in body");
+    // The digest carries the collated facts (commits, files, session ids) ...
+    assert!(req.body.contains("projects"), "digest projects missing");
+    assert!(req.body.contains("commit_count"), "digest commit_count missing");
+    assert!(req.body.contains("feat: add billing retry"), "commit subject missing from digest");
+    assert!(req.body.contains("files_touched"), "digest files missing");
+    assert!(req.body.contains("sessions"), "digest sessions missing");
+    // ... and never raw event payloads.
+    assert!(!req.body.contains("payload_json"), "raw payload leaked into request");
 }
 
 #[test]
@@ -1097,12 +1135,11 @@ fn llm_http_failure_falls_back_to_deterministic() {
         stderr.contains("warning: llm:") && stderr.contains("HTTP 500"),
         "expected one llm fallback warning, stderr:\n{stderr}"
     );
-    // One warning per failure category (session summaries, report bullets),
-    // not one per session.
-    assert_eq!(stderr.matches("warning: llm:").count(), 2, "stderr:\n{stderr}");
+    // A single recap-composition call is attempted; one fallback warning.
+    assert_eq!(stderr.matches("warning: llm:").count(), 1, "stderr:\n{stderr}");
     assert!(stdout.contains("feat: add billing retry — committed 1"), "deterministic bullet missing:\n{stdout}");
-    assert!(!stdout.contains("Polished"), "no phrased text expected:\n{stdout}");
-    assert_eq!(mock.chat_request_count(), 3, "2 sessions + 1 report attempt");
+    assert!(!stdout.contains("Collated"), "no LLM recap expected:\n{stdout}");
+    assert_eq!(mock.chat_request_count(), 1, "single recap composition attempt");
     assert!(!stderr.contains("oc_sk_test_fake_key_123"), "API key leaked into stderr");
 }
 
@@ -1126,37 +1163,26 @@ fn verbose_shows_llm_activity_on_stderr() {
     let stderr = stderr_of(&output);
     assert!(output.status.success(), "stderr:\n{stderr}");
 
-    // stdout stays the clean phrased report: no debug lines, no duplicated logs.
-    assert!(stdout.contains("Polished Shipped demo-repo work — committed 1: feat: add billing retry"));
+    // stdout stays the clean composed report: no debug lines.
+    assert!(stdout.contains("Collated demo-repo: 1 commit(s) across 2 session(s)"));
     assert!(!stdout.contains("llm: "), "verbose logs must go to stderr only:\n{stdout}");
 
-    // stderr: provider header, per-session phrasing lines with timings, report line.
+    // stderr: provider header + compose start/ok lines with timings.
     assert!(
         stderr.contains("llm: provider opencode-go · model deepseek-v4.1-flash · endpoint http://127.0.0.1:"),
         "stderr:\n{stderr}"
     );
     assert!(stderr.contains("· reasoning off"), "stderr:\n{stderr}");
-    assert_eq!(
-        stderr.matches("llm: session ").filter(|_| true).count(),
-        4,
-        "expected 2 start + 2 ok lines (one pair per session):\n{stderr}"
-    );
     assert!(
-        stderr.contains("phrasing: \"feat: add billing retry\""),
+        stderr.contains("llm: compose: 1 project(s), 2 session(s) of facts for the daily recap"),
         "stderr:\n{stderr}"
     );
+    assert!(stderr.contains("llm: compose ok in "), "stderr:\n{stderr}");
     assert!(
-        stderr.contains("phrasing: \"Fix the login redirect\""),
+        stderr.contains("(1 project(s), 2 bullet(s), human-language recap)"),
         "stderr:\n{stderr}"
     );
-    assert!(stderr.contains("ok in "), "elapsed time missing:\n{stderr}");
-    assert!(
-        stderr.contains("→ goal \"Shipped demo-repo work\""),
-        "stderr:\n{stderr}"
-    );
-    assert!(stderr.contains("llm: report phrasing 2 bullet(s)"), "stderr:\n{stderr}");
-    assert!(stderr.contains("llm: report ok in "), "stderr:\n{stderr}");
-    assert!(stderr.contains("(2/2 bullets rephrased)"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("llm: session "), "no per-session calls expected:\n{stderr}");
     // The verbose stream never contains the API key or fallback warnings on success.
     assert!(!stderr.contains(key), "API key leaked into verbose output");
     assert!(!stderr.contains("warning: llm:"), "no fallback expected:\n{stderr}");
@@ -1226,12 +1252,15 @@ fn verbose_shows_fallback_reason_and_timing() {
     assert!(output.status.success(), "stderr:\n{stderr}");
     assert!(stderr.contains("llm: provider opencode-go"), "stderr:\n{stderr}");
     assert!(
-        stderr.contains("request failed in ") && stderr.contains("HTTP 500: upstream down → deterministic fallback"),
-        "session failure line missing:\n{stderr}"
+        stderr.contains("llm: compose: 1 project(s), 2 session(s) of facts"),
+        "compose start line missing:\n{stderr}"
     );
-    assert!(stderr.contains("llm: report request failed in "), "report failure line missing:\n{stderr}");
-    // 2 sessions + 1 report each log their own fallback with timing.
-    assert_eq!(stderr.matches("→ deterministic fallback").count(), 3, "stderr:\n{stderr}");
-    // Fallback warnings still appear (once per category).
-    assert_eq!(stderr.matches("warning: llm:").count(), 2, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("llm: compose request failed in ")
+            && stderr.contains("HTTP 500: upstream down → deterministic report"),
+        "compose failure line missing:\n{stderr}"
+    );
+    assert_eq!(stderr.matches("→ deterministic report").count(), 1, "stderr:\n{stderr}");
+    assert_eq!(stderr.matches("warning: llm:").count(), 1, "stderr:\n{stderr}");
+    assert_eq!(mock.chat_request_count(), 1, "single compose attempt");
 }

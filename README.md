@@ -57,11 +57,11 @@ recap config                    # effective configuration
 
 Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--verbose` (`-v`), `--since <date>`, `--until <date>`.
 
-`--verbose` prints what the LLM phrasing provider is doing on stderr (stdout stays the clean report): the provider/model/endpoint header, each session phrasing request with its goal preview and elapsed time, the report phrasing call and how many bullets were rephrased, repair retries, and the exact fallback reason when a call fails. When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider).
+`--verbose` prints what the LLM recap provider is doing on stderr (stdout stays the clean report): the provider/model/endpoint header, how many projects/sessions of facts were collated for the recap, the compose call with elapsed time and how many bullets it produced, repair retries, and the exact fallback reason when a call fails. When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider).
 
 `[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
 
-**Optional LLM phrasing — OpenCode Go (M5):** summaries are deterministic by default. To have a model rephrase them into cleaner prose, paste an OpenCode Go API key once:
+**Optional LLM recap — OpenCode Go (M5):** summaries are deterministic by default. Add an OpenCode Go API key once and Recap hands the model the whole day's collated facts, so it writes the daily recap in human language itself:
 
 ```bash
 recap llm connect                 # paste your key (hidden input; piped input works too)
@@ -74,9 +74,9 @@ recap llm disconnect              # remove the stored key, back to deterministic
 
 - **Model:** `deepseek-v4.1-flash` by default (zero data retention, no training, Chat Completions). Change it by editing `[summarizer] model` in `~/.config/recap/config.toml`, or `recap llm connect --model <id>` on connect.
 - **Key storage:** macOS Keychain (service `recap-opencode-go`), or `OPENCODE_API_KEY` in the environment; a `0600` key file in `~/.config/recap/` is used when Keychain is unavailable (`RECAP_KEYCHAIN_DISABLE=1` disables Keychain). The key never appears in config.toml, logs, or output.
-- **How it's used:** the LLM only rewrites text — per-session `goal`/`outcome` and report bullet wording. Structure, file/command lists, blockers, open questions, confidence, and all evidence IDs stay deterministic. Requests are strict JSON, validated; invalid replies are retried once with a repair prompt, then fall back to deterministic text.
-- **What is sent:** only the structured summary (goal, outcome, project, up to 8 file paths, up to 5 commands, blockers, questions, bullet texts). No raw transcripts, prompts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` and `x-opencode-session` as OpenCode Go requires.
-- **Fallback:** any failure (no key, 401/403, 429 limits, timeout, bad JSON) prints one `warning: llm: …` line and uses deterministic text; commands never fail because of the LLM.
+- **How it's used:** the deterministic pipeline always runs first (sessions, summaries, evidence). With a provider enabled, Recap sends **one request** containing the day's collated facts per project — each session's `goal`/`outcome`, commit subjects, files touched, commands, GitLab activity, blockers, open questions and time range — and asks for the recap itself: 1–4 short standup-style bullets per project that group related commits/files into themes. The model returns JSON bullets with the session IDs they came from; Recap validates the citations, attaches the matching session + event evidence IDs, and replaces the deterministic bullets with the composed ones. Anything the model leaves out or gets wrong falls back to deterministic bullets.
+- **What is sent:** only those structured facts (per project: session ids, time ranges, goal/outcome text, up to 12 commit subjects, up to 10 file basenames, up to 5 commands, up to 8 GitLab activity titles, blockers, questions). No raw transcripts, prompts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` and `x-opencode-session` as OpenCode Go requires. Reasoning is disabled (`reasoning_effort: "none"`) so the model answers directly.
+- **Fallback:** any failure (no key, 401/403, 429 limits, timeout, bad JSON twice) prints one `warning: llm: …` line and keeps the deterministic report; commands never fail because of the LLM. `--no-llm` skips the call entirely.
 - **Config:** `[summarizer] provider = "opencode-go"` (or `"local"` for any OpenAI-compatible endpoint such as Ollama/LM Studio with `endpoint` + `model`), `endpoint`, `model`, optional `api_key_env`. `provider = "deterministic"` (default) never makes network calls.
 
 `recap week`, `recap standup`, and `recap export` are planned for later milestones (M4/M6) and currently exit with a notice.

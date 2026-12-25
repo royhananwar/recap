@@ -40,6 +40,18 @@ pub trait Summarizer: Send + Sync {
         Ok(false)
     }
 
+    /// Compose the human-language daily recap from all collected session facts
+    /// in one go. When the provider returns `Ok(true)`, `report` has been
+    /// rewritten in place from the model's collated summary; deterministic text
+    /// stays in place on `Ok(false)`/errors. Default: no-op.
+    async fn compose_report(
+        &self,
+        _report: &mut crate::models::DailyReport,
+        _inputs: &[SessionInput],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn summarize_report(&self, input: ReportInput) -> Result<String>;
 }
 

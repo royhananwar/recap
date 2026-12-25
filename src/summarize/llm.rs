@@ -8,7 +8,7 @@
 use super::deterministic::{summarize_session_rule, truncate_words};
 use super::{ReportInput, SessionInput, Summarizer};
 use crate::config::{config_dir, set_dir_permissions, set_file_permissions, Config};
-use crate::models::{DailyReport, ReportBullet, SessionSummary};
+use crate::models::{DailyReport, Event, ReportBullet, SessionSummary};
 use crate::util::{one_line, redact_secrets, sha256_hex, truncate_chars};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -525,13 +525,26 @@ pub async fn fetch_models(base: &str, api_key: Option<&str>) -> Result<Vec<Model
 // Prompts and reply parsing
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 const SESSION_SYSTEM_PROMPT: &str = r#"You rephrase work-session summaries for a developer's daily recap. Reply with ONLY a JSON object with exactly two string keys: "goal" and "outcome". Preserve the meaning, language, names, numbers, file names, commit hashes and ticket IDs. Do not invent facts. goal: at most 90 characters, one line. outcome: at most 160 characters, at most two sentences."#;
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 const SESSION_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid JSON object with string keys "goal" and "outcome". Reply again with ONLY that JSON object — no markdown fences, no commentary."#;
 
 const REPORT_SYSTEM_PROMPT: &str = r#"You polish bullet text for a developer's daily recap. You receive a JSON object {"bullets":[{"i":0,"text":"..."}]}. Reply with ONLY a JSON object of the same shape containing exactly one entry per input id (same ids, same count). Each text must be a concise single line (max 180 characters) that preserves the meaning, language, names, numbers, file names, commit hashes and ticket IDs; do not invent facts and do not add markdown."#;
 
 const REPORT_REPAIR_PROMPT: &str = r#"Your previous reply did not match the required JSON shape {"bullets":[{"i":0,"text":"..."}]} with exactly one entry for each input id. Reply again with ONLY that JSON object — no markdown fences, no commentary."#;
+
+const COMPOSE_SYSTEM_PROMPT: &str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]}.
+
+Write the recap as a teammate would say it in standup: for each project, 1 to 4 short bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE and SUMMARISE what was actually accomplished, what is still in progress and what is blocked. Group related commits, files and activity into themes instead of listing them one by one; you may mention a commit count, a key file, a command, an MR or issue when it helps. Use ONLY facts present in the input — never invent numbers, names, files, tickets or outcomes; keep names, numbers and ticket/MR IDs accurate. Mention every blocker and open question in a bullet. If a project's sessions are unrelated, one bullet per session or theme is fine.
+
+Reply with ONLY a JSON object: {"projects":[{"project":"<exact project name>","bullets":[{"text":"...","sessions":["<session id>", ...]}]}]} containing one entry for every input project, each bullet citing the session id(s) its facts came from (ids exactly as given in "session"). No markdown fences, no commentary."#;
+const COMPOSE_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid recap JSON object of the shape {"projects":[{"project":"<name>","bullets":[{"text":"...","sessions":["<session id>"]}]}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
+const COMPOSE_MAX_SESSIONS_PER_PROJECT: usize = 24;
+const COMPOSE_MAX_COMMITS: usize = 12;
+const COMPOSE_MAX_BULLETS_PER_PROJECT: usize = 6;
 
 #[derive(Debug, Clone, Serialize)]
 struct Message {
@@ -568,6 +581,7 @@ const GO_CHAT_MAX_TOKENS: u32 = 3000;
 /// Output budget for generic OpenAI-compatible (`local`) endpoints.
 const LOCAL_CHAT_MAX_TOKENS: u32 = 1500;
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 fn session_user_prompt(summary: &SessionSummary) -> String {
     let files: Vec<&String> = summary.files_touched.iter().take(8).collect();
     let commands: Vec<&String> = summary.commands_run.iter().take(5).collect();
@@ -583,6 +597,7 @@ fn session_user_prompt(summary: &SessionSummary) -> String {
     .to_string()
 }
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 fn session_request_messages(summary: &SessionSummary) -> Vec<Message> {
     vec![
         Message::new("system", SESSION_SYSTEM_PROMPT),
@@ -590,6 +605,7 @@ fn session_request_messages(summary: &SessionSummary) -> Vec<Message> {
     ]
 }
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 fn session_repair_request_messages(summary: &SessionSummary, previous_reply: &str) -> Vec<Message> {
     let mut messages = session_request_messages(summary);
     messages.push(Message::new(
@@ -642,11 +658,13 @@ fn json_object_slice(content: &str) -> Option<&str> {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 struct SessionReply {
     goal: String,
     outcome: String,
 }
 
+#[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 fn parse_session_rephrase(content: &str) -> Result<(String, String)> {
     let slice = json_object_slice(content).ok_or_else(|| anyhow!("reply is not a JSON object"))?;
     let reply: SessionReply = serde_json::from_str(slice)
@@ -707,6 +725,296 @@ fn parse_report_rephrase(content: &str, expected: usize) -> Result<Vec<String>> 
 // ---------------------------------------------------------------------------
 // LlmSummarizer
 // ---------------------------------------------------------------------------
+
+fn fact(s: &str, max: usize) -> String {
+    truncate_chars(&one_line(&redact_secrets(s)), max)
+}
+
+/// Events that ground a composed recap bullet for one session: prompts,
+/// commits, tool activity, errors and assistant text (no raw tool payloads).
+fn evidence_event_ids(input: &SessionInput) -> Vec<String> {
+    use crate::summarize::deterministic::{is_subagent_event, is_tool_activity};
+    input
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(e.kind.as_str(), "git_commit" | "git_status" | "tool_error" | "assistant_text")
+                || is_tool_activity(e)
+                || (e.kind == "prompt" && !is_subagent_event(e))
+        })
+        .map(|e| e.id.clone())
+        .collect()
+}
+
+/// Compact, redacted facts for one session, handed to the composing model.
+fn session_digest(input: &SessionInput, tz: chrono_tz::Tz) -> Value {
+    use crate::summarize::deterministic::is_tool_activity;
+    let sum = input.session.summary.clone().unwrap_or_default();
+    let commits_all: Vec<&Event> = input.events.iter().filter(|e| e.kind == "git_commit").collect();
+    let commits: Vec<String> = commits_all
+        .iter()
+        .filter_map(|e| e.title.as_deref())
+        .map(|t| fact(t, 90))
+        .filter(|t| !t.is_empty())
+        .take(COMPOSE_MAX_COMMITS)
+        .collect();
+    let activity: Vec<String> = input
+        .events
+        .iter()
+        .filter(|e| is_tool_activity(e))
+        .filter_map(|e| e.title.as_deref())
+        .map(|t| fact(t, 110))
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .collect();
+    let files: Vec<String> = sum
+        .files_touched
+        .iter()
+        .map(|p| crate::util::basename(std::path::Path::new(p)))
+        .filter(|f| !f.is_empty())
+        .take(10)
+        .collect();
+    let commands: Vec<String> = sum
+        .commands_run
+        .iter()
+        .map(|c| fact(c, 60))
+        .filter(|c| !c.is_empty())
+        .take(5)
+        .collect();
+    let blockers: Vec<String> = sum.blockers.iter().map(|b| fact(b, 110)).filter(|b| !b.is_empty()).take(3).collect();
+    let questions: Vec<String> = sum.open_questions.iter().map(|q| fact(q, 110)).filter(|q| !q.is_empty()).take(3).collect();
+    json!({
+        "session": crate::util::short_id(&input.session.id),
+        "time": format!(
+            "{}–{}",
+            crate::util::local_hhmm(&input.session.started_at, tz),
+            crate::util::local_hhmm(&input.session.ended_at, tz)
+        ),
+        "goal": fact(&sum.goal, 120),
+        "outcome": fact(&sum.outcome, 200),
+        "commit_count": commits_all.len(),
+        "commits": commits,
+        "files_touched": files,
+        "commands_run": commands,
+        "activity": activity,
+        "blockers": blockers,
+        "open_questions": questions,
+    })
+}
+
+struct DigestSession {
+    short: String,
+    full: String,
+    evidence: Vec<String>,
+}
+
+struct ProjectDigest {
+    name: String,
+    sessions: Vec<DigestSession>,
+}
+
+/// Collate every session of the report into the JSON facts digest the model
+/// composes from, keeping per-project session id (short/full) mappings for
+/// validating citations and attaching evidence ids afterwards.
+fn build_digest(report: &DailyReport, inputs: &[SessionInput]) -> (Value, Vec<ProjectDigest>) {
+    let tz = crate::util::parse_tz(&report.timezone).unwrap_or(chrono_tz::Tz::UTC);
+    let mut projects_json: Vec<Value> = Vec::new();
+    let mut projects: Vec<ProjectDigest> = Vec::new();
+    for p in &report.projects {
+        let mut ds: Vec<DigestSession> = Vec::new();
+        let mut sessions_json: Vec<Value> = Vec::new();
+        for input in inputs {
+            let name = input
+                .session
+                .summary
+                .as_ref()
+                .map(|s| s.project.trim().to_string())
+                .unwrap_or_default();
+            let name = if name.is_empty() && input.session.project_id.is_none() {
+                "Unassigned".to_string()
+            } else {
+                name
+            };
+            if !name.eq_ignore_ascii_case(&p.project) {
+                continue;
+            }
+            if ds.len() >= COMPOSE_MAX_SESSIONS_PER_PROJECT {
+                break;
+            }
+            ds.push(DigestSession {
+                short: crate::util::short_id(&input.session.id),
+                full: input.session.id.clone(),
+                evidence: evidence_event_ids(input),
+            });
+            sessions_json.push(session_digest(input, tz));
+        }
+        if ds.is_empty() {
+            continue;
+        }
+        projects_json.push(json!({ "project": p.project, "sessions": sessions_json }));
+        projects.push(ProjectDigest {
+            name: p.project.clone(),
+            sessions: ds,
+        });
+    }
+    let digest = json!({
+        "date": report.date,
+        "timezone": report.timezone,
+        "projects": projects_json,
+    });
+    (digest, projects)
+}
+
+fn compose_request_messages(digest: &Value) -> Vec<Message> {
+    vec![
+        Message::new("system", COMPOSE_SYSTEM_PROMPT),
+        Message::new("user", digest.to_string()),
+    ]
+}
+
+fn compose_repair_request_messages(digest: &Value, previous_reply: &str) -> Vec<Message> {
+    let mut messages = compose_request_messages(digest);
+    messages.push(Message::new(
+        "assistant",
+        truncate_chars(previous_reply, 4000),
+    ));
+    messages.push(Message::new("user", COMPOSE_REPAIR_PROMPT));
+    messages
+}
+
+#[derive(Deserialize)]
+struct NarrationReplyWire {
+    projects: Vec<NarrationProjectWire>,
+}
+
+#[derive(Deserialize)]
+struct NarrationProjectWire {
+    project: String,
+    #[serde(default)]
+    bullets: Vec<NarrationBulletWire>,
+}
+
+#[derive(Deserialize)]
+struct NarrationBulletWire {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    sessions: Vec<String>,
+}
+
+struct NarrationBullet {
+    text: String,
+    sessions: Vec<String>,
+}
+
+struct NarrationProject {
+    project: String,
+    bullets: Vec<NarrationBullet>,
+}
+
+/// Parse and validate the model's composed recap. Malformed JSON, a missing
+/// projects array or zero usable bullets is an error (triggering one repair
+/// retry, then deterministic fallback).
+fn parse_narration(content: &str) -> Result<Vec<NarrationProject>> {
+    let body = json_object_slice(content).ok_or_else(|| anyhow!("reply is not a JSON object"))?;
+    let wire: NarrationReplyWire =
+        serde_json::from_str(body).map_err(|e| anyhow!("reply is not a valid recap JSON object: {e}"))?;
+    let mut out: Vec<NarrationProject> = Vec::new();
+    let mut total_bullets = 0usize;
+    for p in wire.projects {
+        let name = one_line(&redact_secrets(&p.project));
+        if name.is_empty() {
+            continue;
+        }
+        let mut bullets: Vec<NarrationBullet> = Vec::new();
+        for b in p.bullets.into_iter().take(COMPOSE_MAX_BULLETS_PER_PROJECT) {
+            let text = one_line(&redact_secrets(&b.text));
+            if text.is_empty() || text.chars().count() > 400 {
+                continue;
+            }
+            let sessions: Vec<String> = b
+                .sessions
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            bullets.push(NarrationBullet { text, sessions });
+            total_bullets += 1;
+        }
+        if !bullets.is_empty() {
+            out.push(NarrationProject {
+                project: name,
+                bullets,
+            });
+        }
+    }
+    if out.is_empty() || total_bullets == 0 {
+        bail!("reply contained no usable recap bullets");
+    }
+    Ok(out)
+}
+
+/// Replace each project's deterministic bullets with the model's composed
+/// bullets. Session citations are validated against the digest's session ids
+/// for that project (unknown ids are dropped; if none remain, every session of
+/// the project is cited). Projects the model omitted keep deterministic text.
+/// Returns `(projects rewritten, bullets written)`.
+fn apply_narration(
+    report: &mut DailyReport,
+    projects: &[ProjectDigest],
+    narration: Vec<NarrationProject>,
+) -> (usize, usize) {
+    let mut rewritten = 0usize;
+    let mut bullet_total = 0usize;
+    for p in report.projects.iter_mut() {
+        let Some(digest_proj) = projects.iter().find(|d| d.name.eq_ignore_ascii_case(&p.project)) else {
+            continue;
+        };
+        let Some(narr) = narration.iter().find(|n| n.project.eq_ignore_ascii_case(&p.project)) else {
+            continue;
+        };
+        let mut bullets_out: Vec<ReportBullet> = Vec::new();
+        for b in &narr.bullets {
+            let mut refs: Vec<&DigestSession> = Vec::new();
+            for cited in &b.sessions {
+                if let Some(ds) = digest_proj.sessions.iter().find(|d| d.short == *cited) {
+                    if !refs.iter().any(|r| r.full == ds.full) {
+                        refs.push(ds);
+                    }
+                }
+            }
+            if refs.is_empty() {
+                refs = digest_proj.sessions.iter().collect();
+            }
+            let mut session_ids: Vec<String> = Vec::new();
+            let mut event_ids: Vec<String> = Vec::new();
+            for ds in refs {
+                if !session_ids.contains(&ds.full) {
+                    session_ids.push(ds.full.clone());
+                }
+                for ev in &ds.evidence {
+                    if !event_ids.contains(ev) {
+                        event_ids.push(ev.clone());
+                    }
+                }
+            }
+            bullets_out.push(ReportBullet {
+                text: truncate_words(&b.text, 180),
+                session_ids,
+                event_ids,
+            });
+        }
+        if bullets_out.is_empty() {
+            continue;
+        }
+        bullet_total += bullets_out.len();
+        p.completed = bullets_out;
+        p.in_progress.clear();
+        p.loose_ends.clear();
+        rewritten += 1;
+    }
+    (rewritten, bullet_total)
+}
 
 fn daily_session_id() -> String {
     let day = Utc::now().date_naive();
@@ -946,6 +1254,9 @@ impl LlmSummarizer {
 #[async_trait]
 impl Summarizer for LlmSummarizer {
     async fn summarize_session(&self, input: SessionInput) -> Result<SessionSummary> {
+        // Per-session summaries stay deterministic (the LLM's leverage is the
+        // collated, human-language daily recap in `compose_report` below, which
+        // sees all sessions of the day at once).
         let project = input
             .session
             .summary
@@ -953,76 +1264,97 @@ impl Summarizer for LlmSummarizer {
             .map(|s| s.project.trim().to_string())
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "Unassigned".to_string());
-        let mut det = summarize_session_rule(&input.session, &input.events, &project);
-        let sid = crate::util::short_id(&input.session.id);
+        Ok(summarize_session_rule(&input.session, &input.events, &project))
+    }
 
+    /// M5 core: hand the model every session's collated facts for the day and
+    /// let it write the recap in human language (one call), replacing the
+    /// deterministic bullets per project while keeping evidence ids attached.
+    /// Any failure (no key, HTTP error, unusable JSON twice) leaves the
+    /// deterministic report untouched.
+    async fn compose_report(&self, report: &mut DailyReport, inputs: &[SessionInput]) -> Result<bool> {
+        let (digest, projects) = build_digest(report, inputs);
+        if projects.is_empty() {
+            return Ok(false);
+        }
         self.vintro();
+        let session_total: usize = projects.iter().map(|p| p.sessions.len()).sum();
         self.vlog(&format!(
-            "session {sid} [{project}] phrasing: \"{}\"",
-            truncate_chars(&det.goal, 60)
+            "compose: {} project(s), {session_total} session(s) of facts for the daily recap",
+            projects.len()
         ));
-
         if let Some(reason) = self.missing_config_reason() {
             self.warn_once("config", &reason);
-            self.vlog(&format!("session {sid} skipped: {reason} → deterministic"));
-            return Ok(det);
+            self.vlog(&format!("compose skipped: {reason} → deterministic report"));
+            return Ok(false);
         }
-
         let started = Instant::now();
-        let messages = session_request_messages(&det);
+        let messages = compose_request_messages(&digest);
         let reply = match self.chat(&messages).await {
             Ok(r) => r,
             Err(e) => {
                 self.vlog(&format!(
-                    "session {sid} request failed in {:.2}s: {e} → deterministic fallback",
+                    "compose request failed in {:.2}s: {e} → deterministic report",
                     started.elapsed().as_secs_f64()
                 ));
-                self.warn_once("session", &e.to_string());
-                return Ok(det);
+                self.warn_once("compose", &e.to_string());
+                return Ok(false);
             }
         };
         let mut repaired = false;
-        let parsed = match parse_session_rephrase(&reply) {
-            Ok(pair) => Ok(pair),
+        let parsed = match parse_narration(&reply) {
+            Ok(v) => Ok(v),
             Err(_) => {
                 repaired = true;
-                self.vlog(&format!(
-                    "session {sid} reply was not valid JSON → repair retry"
-                ));
-                let repair = session_repair_request_messages(&det, &reply);
+                self.vlog("compose reply was not the expected recap JSON → repair retry");
+                let repair = compose_repair_request_messages(&digest, &reply);
                 match self.chat(&repair).await {
-                    Ok(reply2) => parse_session_rephrase(&reply2)
+                    Ok(reply2) => parse_narration(&reply2)
                         .map_err(|_| anyhow!("invalid JSON reply after retry")),
                     Err(e) => Err(e),
                 }
             }
         };
         match parsed {
-            Ok((goal, outcome)) => {
-                det.goal = goal;
-                det.outcome = outcome;
+            Ok(narration) => {
+                let (rewritten, bullet_total) = apply_narration(report, &projects, narration);
+                if rewritten == 0 {
+                    self.vlog(&format!(
+                        "compose reply matched no known project in {:.2}s → deterministic report",
+                        started.elapsed().as_secs_f64()
+                    ));
+                    self.warn_once("compose", "compose reply matched no known project");
+                    return Ok(false);
+                }
+                report.markdown = crate::report::daily::render_plain(report);
+                let kept = projects.len().saturating_sub(rewritten);
+                if kept > 0 {
+                    self.vlog(&format!(
+                        "compose kept deterministic bullets for {kept} project(s)"
+                    ));
+                }
                 let after = if repaired { " (after repair)" } else { "" };
                 self.vlog(&format!(
-                    "session {sid} ok{after} in {:.2}s → goal \"{}\"",
+                    "compose ok{after} in {:.2}s ({} project(s), {bullet_total} bullet(s), human-language recap)",
                     started.elapsed().as_secs_f64(),
-                    truncate_chars(&det.goal, 70)
+                    rewritten
                 ));
-                Ok(det)
+                Ok(true)
             }
             Err(e) => {
                 self.vlog(&format!(
-                    "session {sid} failed in {:.2}s: {e} → deterministic fallback",
+                    "compose failed in {:.2}s: {e} → deterministic report",
                     started.elapsed().as_secs_f64()
                 ));
-                self.warn_once("session", &e.to_string());
-                Ok(det)
+                self.warn_once("compose", &e.to_string());
+                Ok(false)
             }
         }
     }
     async fn summarize_report(&self, input: ReportInput) -> Result<String> {
         let mut report =
             crate::report::daily::build_daily_report(&input.date, &input.timezone, &input.sessions);
-        let _ = self.phrase_report(&mut report).await;
+        let _ = self.compose_report(&mut report, &input.sessions).await;
         Ok(report.markdown)
     }
 
@@ -1372,6 +1704,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn sample_session_input() -> SessionInput {
         let summary = SessionSummary {
             project: "billing-api".to_string(),
@@ -2034,147 +2367,6 @@ mod tests {
         assert!(parse_report_rephrase("{\"bullets\":[{\"i\":0}]}", 1).is_err());
     }
 
-    // ---- summarize_session behaviours -------------------------------------
-
-    #[tokio::test]
-    async fn session_rephrase_applies_and_request_shape() {
-        let server = MockServer::start(vec![chat_ok(
-            r#"{"goal":"Fix login timeout bug in auth","outcome":"Updated auth.rs and verified with cargo test."}"#,
-        )]);
-        let s = test_summarizer(&server, "test-model-1");
-        let out = s.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Fix login timeout bug in auth");
-        assert_eq!(out.outcome, "Updated auth.rs and verified with cargo test.");
-        assert_eq!(out.project, "billing-api");
-        assert_eq!(out.files_touched, vec!["/repo/src/auth.rs".to_string()]);
-        assert_eq!(out.commands_run, vec!["cargo test".to_string()]);
-        assert_eq!(out.blockers, vec!["tests failed".to_string()]);
-        assert!(out.open_questions.is_empty());
-        assert_eq!(out.confidence, 1.0);
-
-        let reqs = server.requests();
-        assert_eq!(reqs.len(), 1);
-        let req = &reqs[0];
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/openai/v1/chat/completions");
-        assert_eq!(
-            req.headers.get("authorization").map(String::as_str),
-            Some("Bearer test-key")
-        );
-        let session_header = req
-            .headers
-            .get("x-opencode-session")
-            .expect("x-opencode-session header");
-        assert!(session_header.starts_with("ses_recap_"), "{session_header}");
-        assert_eq!(session_header.len(), "ses_recap_".len() + 16);
-        let expected_ua = format!("recap/{}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            req.headers.get("user-agent").map(String::as_str),
-            Some(expected_ua.as_str())
-        );
-
-        let body: Value = serde_json::from_str(&req.body).unwrap();
-        assert_eq!(body["model"], "test-model-1");
-        assert_eq!(body["temperature"], 0.2);
-        // OpenCode Go: reasoning disabled so the reasoning model does not spend
-        // the whole budget on hidden thinking, with room for the reply JSON.
-        assert_eq!(body["max_tokens"], 3000);
-        assert_eq!(body["reasoning_effort"], "none");
-        assert_eq!(body["stream"], false);
-        let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["role"], "system");
-        assert!(messages[0]["content"].as_str().unwrap().contains("\"goal\""));
-        assert_eq!(messages[1]["role"], "user");
-        let user_content = messages[1]["content"].as_str().unwrap();
-        assert!(user_content.contains("Fix login timeout bug"), "{user_content}");
-        assert!(user_content.contains("Modified 1 files: auth.rs"), "{user_content}");
-        let payload: Value = serde_json::from_str(user_content).unwrap();
-        assert_eq!(payload["goal"], "Fix login timeout bug");
-        assert_eq!(payload["outcome"], "Modified 1 files: auth.rs");
-        assert_eq!(payload["project"], "billing-api");
-        assert_eq!(payload["files_touched"], json!(["/repo/src/auth.rs"]));
-        assert_eq!(payload["commands_run"], json!(["cargo test"]));
-        assert_eq!(payload["blockers"], json!(["tests failed"]));
-        assert_eq!(payload["open_questions"], json!([]));
-        assert!(!req.body.contains("payload_marker_xyz"));
-        assert!(!req.body.contains("raw prompt text marker"));
-    }
-
-    #[tokio::test]
-    async fn session_repair_retry_succeeds() {
-        let server = MockServer::start(vec![
-            chat_ok("not json at all"),
-            chat_ok("```json\n{\"goal\":\"Rephrased goal\",\"outcome\":\"Rephrased outcome.\"}\n```"),
-        ]);
-        let s = test_summarizer(&server, "test-model-1");
-        let out = s.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Rephrased goal");
-        assert_eq!(out.outcome, "Rephrased outcome.");
-
-        let reqs = server.requests();
-        assert_eq!(reqs.len(), 2);
-        let second: Value = serde_json::from_str(&reqs[1].body).unwrap();
-        let messages = second["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[2]["role"], "assistant");
-        assert_eq!(messages[2]["content"], "not json at all");
-        assert_eq!(messages[3]["role"], "user");
-        assert!(messages[3]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Reply again with ONLY that JSON object"));
-    }
-
-    #[tokio::test]
-    async fn session_invalid_twice_falls_back_to_deterministic() {
-        let server = MockServer::start(vec![
-            chat_ok("nope"),
-            chat_ok("{\"goal\":\"\",\"outcome\":\"x\"}"),
-        ]);
-        let s = test_summarizer(&server, "test-model-1");
-        let out = s.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Fix login timeout bug");
-        assert_eq!(out.outcome, "Modified 1 files: auth.rs");
-        assert_eq!(server.requests().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn session_http_500_falls_back_after_one_request() {
-        let server = MockServer::start(vec![json_response(500, r#"{"error":{"message":"boom"}}"#)]);
-        let s = test_summarizer(&server, "test-model-1");
-        let out = s.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Fix login timeout bug");
-        assert_eq!(out.outcome, "Modified 1 files: auth.rs");
-        assert_eq!(server.requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn missing_config_skips_network_for_go_and_local() {
-        let server = MockServer::start(Vec::new());
-        let go = LlmSummarizer::for_test("opencode-go", &server.url(), "m", None);
-        assert_eq!(
-            go.missing_config_reason().as_deref(),
-            Some("no API key configured (run `recap llm connect`)")
-        );
-        let out = go.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Fix login timeout bug");
-        let mut report =
-            crate::report::daily::build_daily_report("2026-12-25", "UTC", &[sample_session_input()]);
-        let before = report.markdown.clone();
-        assert!(!go.phrase_report(&mut report).await.unwrap());
-        assert_eq!(report.markdown, before);
-
-        let local = LlmSummarizer::for_test("local", "", "m", None);
-        assert_eq!(
-            local.missing_config_reason().as_deref(),
-            Some("no endpoint configured for the local summarizer")
-        );
-        let out = local.summarize_session(sample_session_input()).await.unwrap();
-        assert_eq!(out.goal, "Fix login timeout bug");
-        assert!(server.requests().is_empty());
-    }
-
     // ---- phrase_report behaviours -----------------------------------------
 
     #[tokio::test]
@@ -2378,20 +2570,269 @@ mod tests {
         assert_eq!(sent_bullets[39]["text"], "Deterministic bullet 39");
     }
 
+    // ---- compose_report behaviours (LLM collates all facts into a recap) ----
+
+    fn compose_inputs() -> Vec<SessionInput> {
+        let billing_summary = SessionSummary {
+            goal: "Fix login timeout".to_string(),
+            outcome: "Committed 2: Handle session expiry in auth; Add login retry".to_string(),
+            project: "billing-api".to_string(),
+            files_touched: vec![
+                "/repo/src/auth.rs".to_string(),
+                "/repo/src/session.rs".to_string(),
+            ],
+            commands_run: vec!["cargo test".to_string()],
+            open_questions: vec!["Should retries use backoff?".to_string()],
+            confidence: 1.0,
+            ..Default::default()
+        };
+        let billing = SessionInput {
+            session: session("ses_aaaaaaaa1111", billing_summary),
+            events: vec![
+                event(
+                    "evt_a1",
+                    "prompt",
+                    "Fix login timeout",
+                    json!({"payload_marker_report": "not sent", "text": "raw prompt marker"}),
+                ),
+                event("evt_a2", "git_commit", "Handle session expiry in auth", json!({})),
+                event("evt_a3", "git_commit", "Add login retry", json!({})),
+                event(
+                    "evt_a4",
+                    "file_write",
+                    "/repo/src/auth.rs",
+                    json!({"file_path": "/repo/src/auth.rs"}),
+                ),
+                event(
+                    "evt_a5",
+                    "gitlab_mr",
+                    "accepted MR !7: Fix login timeout",
+                    json!({"project_path": "acme/billing-api"}),
+                ),
+            ],
+        };
+        let web_summary = SessionSummary {
+            goal: "Refactor nav bar".to_string(),
+            outcome: "Modified 1 files: nav.rs".to_string(),
+            project: "web-app".to_string(),
+            files_touched: vec!["/repo/web/nav.rs".to_string()],
+            ..Default::default()
+        };
+        let web = SessionInput {
+            session: session("ses_bbbbbbbb2222", web_summary),
+            events: vec![
+                event("evt_b1", "prompt", "Refactor nav bar", json!({})),
+                event(
+                    "evt_b2",
+                    "file_write",
+                    "/repo/web/nav.rs",
+                    json!({"file_path": "/repo/web/nav.rs"}),
+                ),
+            ],
+        };
+        vec![billing, web]
+    }
+
+    fn narration_reply() -> String {
+        json!({
+            "projects": [
+                {
+                    "project": "billing-api",
+                    "bullets": [
+                        {"text": "Fixed the login timeout: shipped session expiry + retry (2 commits) and merged MR !7.", "sessions": ["aaaaaaaa", "bbbbbbbb"]},
+                        {"text": "Open question: should retries use backoff?", "sessions": ["aaaaaaaa"]}
+                    ]
+                },
+                {
+                    "project": "web-app",
+                    "bullets": [
+                        {"text": "Started refactoring the nav bar in nav.rs.", "sessions": ["bbbbbbbb"]}
+                    ]
+                }
+            ]
+        })
+        .to_string()
+    }
+
     #[tokio::test]
-    async fn summarize_report_applies_phrasing_to_markdown() {
-        let inputs = report_session_inputs();
-        let tmp_report =
-            crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
-        let count = bullets_in_order(&tmp_report).len();
-        let reply = json!({
-            "bullets": (0..count)
-                .map(|i| json!({"i": i, "text": format!("Rephrased report line {i}")}))
-                .collect::<Vec<_>>()
+    async fn compose_applies_narration_and_preserves_evidence() {
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let server = MockServer::start(vec![chat_ok(&narration_reply())]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+
+        assert!(s.compose_report(&mut report, &inputs).await.unwrap());
+        assert_eq!(server.requests().len(), 1);
+
+        // Request: one call with ALL sessions collated as facts, no raw payloads.
+        let req = &server.requests()[0];
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["model"], "deepseek-v4.1-flash");
+        let user_content = body["messages"][1]["content"].as_str().unwrap();
+        let digest: Value = serde_json::from_str(user_content).unwrap();
+        assert_eq!(digest["projects"].as_array().unwrap().len(), 2);
+        let billing = &digest["projects"][0];
+        assert_eq!(billing["project"], "billing-api");
+        let sess = &billing["sessions"][0];
+        assert_eq!(sess["session"], "aaaaaaaa");
+        assert_eq!(sess["commit_count"], 2);
+        assert_eq!(
+            sess["commits"],
+            json!(["Handle session expiry in auth", "Add login retry"])
+        );
+        assert_eq!(sess["files_touched"], json!(["auth.rs", "session.rs"]));
+        assert_eq!(sess["commands_run"], json!(["cargo test"]));
+        assert_eq!(sess["activity"], json!(["accepted MR !7: Fix login timeout"]));
+        assert_eq!(sess["open_questions"], json!(["Should retries use backoff?"]));
+        assert!(sess["time"].as_str().unwrap().contains('–'));
+        assert!(!req.body.contains("payload_marker_report"));
+        assert!(!req.body.contains("raw prompt marker"));
+        // Both projects are in the single request.
+        assert_eq!(digest["projects"][1]["project"], "web-app");
+
+        // Report rewritten from composed bullets; evidence ids attached per cited session.
+        let p = &report.projects[0];
+        assert_eq!(p.project, "billing-api");
+        assert_eq!(p.in_progress.len() + p.loose_ends.len(), 0);
+        assert_eq!(
+            p.completed[0].text,
+            "Fixed the login timeout: shipped session expiry + retry (2 commits) and merged MR !7."
+        );
+        // Unknown citation (bbbbbbbb is not a billing-api session) was dropped;
+        // the valid citation aaaaaaaa remains.
+        assert_eq!(p.completed[0].session_ids, vec!["ses_aaaaaaaa1111"]);
+        for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5"] {
+            assert!(p.completed[0].event_ids.contains(&id.to_string()), "missing evidence {id}");
+        }
+        assert!(!p.completed[0].event_ids.contains(&"evt_a4".to_string()));
+        assert_eq!(p.completed[1].text, "Open question: should retries use backoff?");
+        assert_eq!(p.completed[1].session_ids, vec!["ses_aaaaaaaa1111"]);
+
+        let web = &report.projects[1];
+        assert_eq!(web.project, "web-app");
+        assert_eq!(web.completed[0].text, "Started refactoring the nav bar in nav.rs.");
+        assert_eq!(web.completed[0].session_ids, vec!["ses_bbbbbbbb2222"]);
+        assert_eq!(web.completed[0].event_ids, vec!["evt_b1"]);
+        assert!(web.in_progress.is_empty());
+
+        // Markdown is re-rendered with the human recap and session tags.
+        assert!(report.markdown.contains("Fixed the login timeout: shipped session expiry"), "{}", report.markdown);
+        assert!(report.markdown.contains("[aaaaaaaa]"), "{}", report.markdown);
+        assert!(report.markdown.contains("## web-app"), "{}", report.markdown);
+        assert!(!report.markdown.contains("committed 2:"), "{}", report.markdown);
+    }
+
+    #[tokio::test]
+    async fn compose_invalid_reply_repairs_once_and_keeps_omitted_projects() {
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let web_before = report.projects[1].clone();
+        // First reply is not usable; the repair reply covers only billing-api
+        // with an unknown session id (→ all sessions of the project are cited).
+        let partial = json!({
+            "projects": [{
+                "project": "billing-api",
+                "bullets": [{"text": "Fixed login timeout and merged MR !7.", "sessions": ["zzzz"]}]
+            }]
         })
         .to_string();
-        let server = MockServer::start(vec![chat_ok(&reply)]);
-        let s = test_summarizer(&server, "test-model-1");
+        let server = MockServer::start(vec![chat_ok("not json at all"), chat_ok(&partial)]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+
+        assert!(s.compose_report(&mut report, &inputs).await.unwrap());
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let retry_body: Value = serde_json::from_str(&requests[1].body).unwrap();
+        let retry_msgs = retry_body["messages"].as_array().unwrap();
+        assert_eq!(retry_msgs.len(), 4);
+        assert_eq!(retry_msgs[2]["role"], "assistant");
+        assert!(retry_msgs[3]["content"].as_str().unwrap().contains("not a valid recap JSON"));
+
+        // billing-api replaced; omitted web-app keeps its deterministic bullets.
+        let billing = &report.projects[0];
+        assert_eq!(billing.completed.len(), 1);
+        assert_eq!(billing.completed[0].text, "Fixed login timeout and merged MR !7.");
+        assert_eq!(billing.completed[0].session_ids, vec!["ses_aaaaaaaa1111"]);
+        let web = &report.projects[1];
+        assert_eq!(web.completed, web_before.completed);
+        assert_eq!(web.in_progress, web_before.in_progress);
+        assert!(report.markdown.contains("Fixed login timeout and merged MR !7."));
+        assert!(report.markdown.contains("In progress: Refactor nav bar"), "{}", report.markdown);
+    }
+
+    #[tokio::test]
+    async fn compose_invalid_twice_keeps_deterministic_report() {
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let before = report.clone();
+        let server = MockServer::start(vec![chat_ok(r#"{"projects": []}"#), chat_ok("still not json")]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+
+        assert!(!s.compose_report(&mut report, &inputs).await.unwrap());
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(report.projects, before.projects);
+        assert_eq!(report.markdown, before.markdown);
+    }
+
+    #[tokio::test]
+    async fn compose_http_error_falls_back_without_retry() {
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let before = report.clone();
+        let server = MockServer::start(vec![json_response(500, r#"{"error":{"message":"boom"}}"#)]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+
+        assert!(!s.compose_report(&mut report, &inputs).await.unwrap());
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(report.markdown, before.markdown);
+    }
+
+    #[tokio::test]
+    async fn compose_unknown_project_only_is_rejected() {
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let before = report.clone();
+        let ghost = json!({"projects": [{"project": "ghost", "bullets": [{"text": "Nothing real.", "sessions": []}]}]}).to_string();
+        let server = MockServer::start(vec![chat_ok(&ghost)]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+
+        assert!(!s.compose_report(&mut report, &inputs).await.unwrap());
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(report.projects, before.projects);
+    }
+
+    #[tokio::test]
+    async fn compose_missing_config_skips_network_for_go_and_local() {
+        let server = MockServer::start(Vec::new());
+        let go = LlmSummarizer::for_test("opencode-go", &server.url(), "m", None);
+        assert_eq!(
+            go.missing_config_reason().as_deref(),
+            Some("no API key configured (run `recap llm connect`)")
+        );
+        let local = LlmSummarizer::for_test("local", "", "m", None);
+        assert_eq!(
+            local.missing_config_reason().as_deref(),
+            Some("no endpoint configured for the local summarizer")
+        );
+        // Session summaries no longer call the network at all.
+        let out = go.summarize_session(sample_session_input()).await.unwrap();
+        assert_eq!(out.goal, "Fix login timeout bug");
+        assert_eq!(out.outcome, "Modified 1 files: auth.rs");
+        // Report composition degrades without a request.
+        let inputs = compose_inputs();
+        let mut report = crate::report::daily::build_daily_report("2026-12-25", "UTC", &inputs);
+        let before = report.clone();
+        assert!(!go.compose_report(&mut report, &inputs).await.unwrap());
+        assert!(!local.compose_report(&mut report, &inputs).await.unwrap());
+        assert!(server.requests().is_empty());
+        assert_eq!(report.markdown, before.markdown);
+    }
+
+    #[tokio::test]
+    async fn summarize_report_uses_composed_recap() {
+        let inputs = compose_inputs();
+        let server = MockServer::start(vec![chat_ok(&narration_reply())]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
         let md = s
             .summarize_report(ReportInput {
                 date: "2026-12-25".to_string(),
@@ -2403,11 +2844,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(md.contains("Rephrased report line 0"), "{md}");
-        assert!(md.contains("## billing-api"), "{md}");
+        assert!(md.contains("Fixed the login timeout: shipped session expiry"), "{md}");
         assert!(md.contains("## web-app"), "{md}");
         assert!(md.contains("[aaaaaaaa]"), "{md}");
-        assert!(!md.contains("Fix login timeout — committed"), "{md}");
+        assert!(!md.contains("committed 2:"), "{md}");
         assert_eq!(server.requests().len(), 1);
     }
 }
