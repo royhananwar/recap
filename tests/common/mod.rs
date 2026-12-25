@@ -162,6 +162,11 @@ enabled = false
 
     /// Create a real git repo at `<tmp>/work/<name>` with one commit today at 09:00Z.
     pub fn create_git_repo(&self, name: &str) -> PathBuf {
+        self.create_git_repo_on(name, today_utc(), "feat: add billing retry")
+    }
+
+    /// Create a real git repo at `<tmp>/work/<name>` with one commit at 09:00Z on `date`.
+    pub fn create_git_repo_on(&self, name: &str, date: NaiveDate, message: &str) -> PathBuf {
         let repo = self.root().join("work").join(name);
         fs::create_dir_all(repo.join("src")).expect("create repo src dir");
         fs::write(repo.join("src/login.rs"), "pub fn login() {}\n").expect("write login.rs");
@@ -170,7 +175,7 @@ enabled = false
         run_git(&repo, &["init", "-b", "main"]).expect("git init");
         run_git(&repo, &["add", "-A"]).expect("git add");
 
-        let date = format!("{}T09:00:00Z", today_utc().format("%Y-%m-%d"));
+        let date = format!("{}T09:00:00Z", date.format("%Y-%m-%d"));
         let output = StdCommand::new("git")
             .current_dir(&repo)
             .args([
@@ -180,7 +185,7 @@ enabled = false
                 "user.email=test@example.com",
                 "commit",
                 "-m",
-                "feat: add billing retry",
+                message,
             ])
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date)
@@ -203,19 +208,45 @@ enabled = false
     /// Timeline: prompt 10:00, Edit tool_use 10:01, assistant text 10:02,
     /// failing tool_result 10:03 (all UTC today).
     pub fn add_claude_transcript(&self, repo: &Path, prompt: &str) -> PathBuf {
+        self.add_claude_transcript_at(
+            repo,
+            prompt,
+            today_utc(),
+            "11111111-2222-3333-4444-555555555555",
+            10,
+            true,
+        )
+    }
+
+    /// Write a Claude Code transcript for `repo` on `date`, starting at
+    /// `start_hour`:00 UTC: prompt, Edit tool_use (+1 min), assistant text
+    /// (+2 min), and — when `blocked` is true — a failing tool_result
+    /// (`permission denied`) at +3 min. `file_stem` must be unique per
+    /// transcript so session ids and event ids do not collide.
+    pub fn add_claude_transcript_at(
+        &self,
+        repo: &Path,
+        prompt: &str,
+        date: NaiveDate,
+        file_stem: &str,
+        start_hour: u32,
+        blocked: bool,
+    ) -> PathBuf {
         let dir = self.claude_dir.join("projects").join("-tmp-demo");
         fs::create_dir_all(&dir).expect("create claude projects dir");
-        let path = dir.join("11111111-2222-3333-4444-555555555555.jsonl");
-        let today = today_utc().format("%Y-%m-%d").to_string();
+        let path = dir.join(format!("{file_stem}.jsonl"));
+        let day = date.format("%Y-%m-%d").to_string();
         let repo_str = repo.to_string_lossy().into_owned();
         let login_rs = repo.join("src").join("login.rs").to_string_lossy().into_owned();
+        let session_id = file_stem.to_string();
+        let ts = |minute: u32| format!("{day}T{start_hour:02}:{minute:02}:00.000Z");
 
-        let lines = vec![
+        let mut lines = vec![
             serde_json::json!({
                 "type": "user",
-                "timestamp": format!("{today}T10:00:00.000Z"),
-                "uuid": "u1",
-                "sessionId": "sess-1",
+                "timestamp": ts(0),
+                "uuid": format!("{file_stem}-u1"),
+                "sessionId": session_id,
                 "cwd": repo_str,
                 "gitBranch": "main",
                 "isMeta": false,
@@ -224,9 +255,9 @@ enabled = false
             .to_string(),
             serde_json::json!({
                 "type": "assistant",
-                "timestamp": format!("{today}T10:01:00.000Z"),
-                "uuid": "u2",
-                "sessionId": "sess-1",
+                "timestamp": ts(1),
+                "uuid": format!("{file_stem}-u2"),
+                "sessionId": session_id,
                 "cwd": repo_str,
                 "gitBranch": "main",
                 "message": {
@@ -242,9 +273,9 @@ enabled = false
             .to_string(),
             serde_json::json!({
                 "type": "assistant",
-                "timestamp": format!("{today}T10:02:00.000Z"),
-                "uuid": "u3",
-                "sessionId": "sess-1",
+                "timestamp": ts(2),
+                "uuid": format!("{file_stem}-u3"),
+                "sessionId": session_id,
                 "cwd": repo_str,
                 "gitBranch": "main",
                 "message": {
@@ -253,25 +284,29 @@ enabled = false
                 }
             })
             .to_string(),
-            serde_json::json!({
-                "type": "user",
-                "timestamp": format!("{today}T10:03:00.000Z"),
-                "uuid": "u4",
-                "sessionId": "sess-1",
-                "cwd": repo_str,
-                "gitBranch": "main",
-                "message": {
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": "call_edit_1",
-                        "is_error": true,
-                        "content": "permission denied"
-                    }]
-                }
-            })
-            .to_string(),
         ];
+        if blocked {
+            lines.push(
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": ts(3),
+                    "uuid": format!("{file_stem}-u4"),
+                    "sessionId": session_id,
+                    "cwd": repo_str,
+                    "gitBranch": "main",
+                    "message": {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "call_edit_1",
+                            "is_error": true,
+                            "content": "permission denied"
+                        }]
+                    }
+                })
+                .to_string(),
+            );
+        }
 
         fs::write(&path, lines.join("\n") + "\n").expect("write claude transcript");
         path
@@ -390,6 +425,134 @@ enabled = false
         .expect("insert text part");
     }
 
+    /// Add an OpenCode v2 session whose working directory is `ambient_dir`
+    /// (outside the repo) but which edits files inside `repo` (13:00–13:04 UTC
+    /// today). The prompt, shell command and assistant text carry no project
+    /// signal; the two file writes resolve to the repo's project, so
+    /// session-level inheritance must fold the ambient events into it.
+    pub fn add_opencode_v2_ambient_db(
+        &self,
+        repo: &Path,
+        ambient_dir: &Path,
+        prompt: &str,
+        command: &str,
+    ) {
+        let conn = Connection::open(&self.opencode_db).expect("open fixture opencode db");
+        conn.execute_batch(OPENCODE_V2_DDL)
+            .expect("create opencode v2 schema");
+
+        let today = today_utc();
+        let ms = |hour: u32, minute: u32| {
+            Utc.with_ymd_and_hms(today.year(), today.month(), today.day(), hour, minute, 0)
+                .single()
+                .expect("valid local UTC time")
+                .timestamp_millis()
+        };
+        let repo_str = repo.to_string_lossy().into_owned();
+        let ambient_str = ambient_dir.to_string_lossy().into_owned();
+
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, directory, title, time_created, time_updated) \
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
+            params![
+                "ses_oc_ambient",
+                ambient_str,
+                "Ambient billing work",
+                ms(13, 0),
+                ms(13, 10)
+            ],
+        )
+        .expect("insert ambient session_v2");
+
+        let user_data = serde_json::json!({
+            "text": prompt,
+            "time": {"created": ms(13, 0)}
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO session_message \
+             (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params!["msg_amb_u1", "ses_oc_ambient", "user", 0, ms(13, 0), user_data],
+        )
+        .expect("insert ambient user message");
+
+        conn.execute(
+            "INSERT INTO session_message \
+             (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                "msg_amb_a1",
+                "ses_oc_ambient",
+                "assistant",
+                1,
+                ms(13, 1),
+                serde_json::json!({ "content": [] }).to_string()
+            ],
+        )
+        .expect("insert ambient assistant message");
+
+        let write_part = |path: &str| {
+            serde_json::json!({
+                "type": "tool",
+                "name": "write",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": path}
+                }
+            })
+            .to_string()
+        };
+        let shell_part = serde_json::json!({
+            "type": "tool",
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": command}
+            }
+        })
+        .to_string();
+        let text_part = serde_json::json!({
+            "type": "text",
+            "text": "Implemented retry with backoff"
+        })
+        .to_string();
+
+        let parts: [(&str, &str, i64, String); 4] = [
+            (
+                "tool",
+                "call_write_1",
+                ms(13, 1),
+                write_part(&repo.join("src").join("redirect.rs").to_string_lossy()),
+            ),
+            (
+                "tool",
+                "call_write_2",
+                ms(13, 2),
+                write_part(&repo.join("README.md").to_string_lossy()),
+            ),
+            ("tool", "call_shell_1", ms(13, 3), shell_part),
+            ("text", "", ms(13, 4), text_part),
+        ];
+        for (ordinal, (part_type, call_id, ts, data)) in parts.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO session_part \
+                 (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![
+                    "msg_amb_a1",
+                    "ses_oc_ambient",
+                    ordinal as i64,
+                    part_type,
+                    if call_id.is_empty() { None } else { Some(*call_id) },
+                    ts,
+                    data
+                ],
+            )
+            .expect("insert ambient session part");
+        }
+    }
+
     // ------------------------------------------------------------ fake glab
 
     /// Add an `origin` remote to a git repo fixture.
@@ -504,6 +667,20 @@ enabled = false
             |row| row.get(0),
         )
         .expect("search events for secret")
+    }
+
+    /// Count rows in `events` mentioning `needle` that have no project assigned.
+    pub fn events_without_project_containing(&self, needle: &str) -> i64 {
+        let conn = Connection::open(self.db_path()).expect("open recap db");
+        let pattern = format!("%{needle}%");
+        conn.query_row(
+            "SELECT COUNT(*) FROM events \
+             WHERE project_id IS NULL \
+               AND (COALESCE(title, '') LIKE ?1 OR payload_json LIKE ?1)",
+            params![pattern],
+            |row| row.get(0),
+        )
+        .expect("count unassigned events")
     }
 }
 

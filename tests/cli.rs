@@ -8,6 +8,7 @@
 
 mod common;
 
+use chrono::{Datelike, Duration};
 use common::{days_ago, today_utc, TestEnv, FAKE_SECRET};
 use serde_json::{json, Value};
 use std::process::Output;
@@ -1237,4 +1238,722 @@ fn verbose_shows_fallback_reason_and_timing() {
     assert_eq!(stderr.matches("→ deterministic report").count(), 1, "stderr:\n{stderr}");
     assert_eq!(stderr.matches("warning: llm:").count(), 1, "stderr:\n{stderr}");
     assert_eq!(mock.chat_request_count(), 1, "single compose attempt");
+}
+
+// ---------------------------------------------------------------------------
+// 13. M4: week / standup / export
+// ---------------------------------------------------------------------------
+
+#[test]
+fn week_report_for_current_week() {
+    // Arrange: today's git commit + Claude session in demo-repo
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let today = today_utc();
+    let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+    let sunday = monday + Duration::days(6);
+    let monday_s = monday.format("%Y-%m-%d").to_string();
+    let sunday_s = sunday.format("%Y-%m-%d").to_string();
+
+    // Act: plain markdown
+    let stdout = stdout_of(&run_ok(&env, &["week"]));
+
+    // Assert: markdown structure
+    assert!(
+        stdout.starts_with("# Recap — Week "),
+        "week output should start with the week header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&monday_s),
+        "week should include Monday {monday_s}:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&sunday_s),
+        "week should include Sunday {sunday_s}:\n{stdout}"
+    );
+    assert!(stdout.contains("## Themes"), "week output:\n{stdout}");
+    assert!(stdout.contains("## Projects"), "week output:\n{stdout}");
+    assert!(stdout.contains("### demo-repo"), "week output:\n{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("- ") && l.contains('[') && l.contains(']')),
+        "expected a bullet with a session tag:\n{stdout}"
+    );
+    assert!(stdout.contains("## Next week"), "week output:\n{stdout}");
+
+    // Act: JSON
+    let report: Value = serde_json::from_str(&stdout_of(&run_ok(&env, &["week", "--json"])))
+        .expect("week --json must be valid JSON");
+
+    // Assert: JSON shape
+    assert_eq!(report["range_start"], monday_s.as_str());
+    assert_eq!(report["range_end"], sunday_s.as_str());
+    assert_eq!(report["timezone"], "UTC");
+    let projects = report["projects"].as_array().expect("projects array");
+    let demo = projects
+        .iter()
+        .find(|p| p["project"] == "demo-repo")
+        .unwrap_or_else(|| panic!("demo-repo missing from week report:\n{report:#}"));
+    assert!(
+        demo["sessions"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one session: {demo:#}"
+    );
+    assert!(
+        demo["commits"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one commit: {demo:#}"
+    );
+    assert!(
+        !demo["outcomes"].as_array().expect("outcomes array").is_empty(),
+        "expected non-empty outcomes: {demo:#}"
+    );
+
+    // Act: raw
+    let raw = stdout_of(&run_ok(&env, &["week", "--raw"]));
+
+    // Assert: evidence lines under outcome bullets
+    assert!(
+        raw.lines().any(|l| l.trim_start().starts_with("- [evt_")),
+        "expected at least one evidence line:\n{raw}"
+    );
+    assert!(
+        raw.contains("git_commit"),
+        "expected git_commit evidence in raw week output:\n{raw}"
+    );
+}
+
+#[test]
+fn week_since_until_and_project_filter() {
+    // Arrange
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let today = today_utc().format("%Y-%m-%d").to_string();
+
+    // Act: single-day range
+    let report: Value = serde_json::from_str(&stdout_of(&run_ok(
+        &env,
+        &["week", "--since", &today, "--until", &today, "--json"],
+    )))
+    .expect("week --json must be valid JSON");
+
+    // Assert: range matches the explicit dates
+    assert_eq!(report["range_start"], today.as_str());
+    assert_eq!(report["range_end"], today.as_str());
+    assert!(
+        report["projects"]
+            .as_array()
+            .expect("projects array")
+            .iter()
+            .any(|p| p["project"] == "demo-repo"),
+        "demo-repo missing:\n{report:#}"
+    );
+
+    // Act: project filter
+    let filtered: Value = serde_json::from_str(&stdout_of(&run_ok(
+        &env,
+        &[
+            "week",
+            "--since",
+            &today,
+            "--until",
+            &today,
+            "--project",
+            "demo-repo",
+            "--json",
+        ],
+    )))
+    .expect("filtered week --json must be valid JSON");
+
+    // Assert: only the requested project remains
+    let projects = filtered["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 1, "filtered report:\n{filtered:#}");
+    assert_eq!(projects[0]["project"], "demo-repo");
+
+    // Act: unknown project
+    let missing = env
+        .cmd(&["week", "--project", "nope"])
+        .output()
+        .expect("run recap");
+
+    // Assert: clear error
+    assert!(
+        !missing.status.success(),
+        "unknown --project must exit non-zero"
+    );
+    assert!(
+        stderr_of(&missing).contains("not found"),
+        "stderr:\n{}",
+        stderr_of(&missing)
+    );
+}
+
+#[test]
+fn standup_shows_yesterday_today_and_blockers() {
+    // Arrange: yesterday activity in yesterday-repo, today activity in demo-repo
+    let env = TestEnv::new();
+    let today = today_utc();
+    let yesterday = days_ago(1);
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let yesterday_s = yesterday.format("%Y-%m-%d").to_string();
+
+    let yesterday_repo = env.create_git_repo_on("yesterday-repo", yesterday, "feat: yesterday work");
+    env.add_claude_transcript_at(
+        &yesterday_repo,
+        "Yesterday session prompt",
+        yesterday,
+        "yesterday-session",
+        10,
+        false,
+    );
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+
+    // Act: plain standup
+    let stdout = stdout_of(&run_ok(&env, &["standup"]));
+
+    // Assert: headers and sections
+    assert!(
+        stdout.contains(&format!("# Standup — {today_s} (UTC)")),
+        "standup header missing:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("## Yesterday — {yesterday_s}")),
+        "yesterday header missing:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("## Today — {today_s}")),
+        "today header missing:\n{stdout}"
+    );
+    assert!(stdout.contains("## Blockers"), "blockers header missing:\n{stdout}");
+
+    let yesterday_section = stdout.split("## Today —").next().unwrap_or("");
+    assert!(
+        yesterday_section.contains("### yesterday-repo"),
+        "yesterday section:\n{yesterday_section}"
+    );
+    assert!(
+        yesterday_section.contains("feat: yesterday work"),
+        "yesterday section should include yesterday's commit:\n{yesterday_section}"
+    );
+
+    let today_section = stdout
+        .split("## Today —")
+        .nth(1)
+        .and_then(|rest| rest.split("## Blockers").next())
+        .unwrap_or("");
+    assert!(
+        today_section.contains("demo-repo"),
+        "today section:\n{today_section}"
+    );
+
+    let blockers = stdout.split("## Blockers").nth(1).unwrap_or("");
+    assert!(
+        blockers.contains("Blocked: permission denied"),
+        "blockers should include the permission error:\n{blockers}"
+    );
+    assert!(
+        blockers
+            .lines()
+            .any(|l| l.starts_with("- [demo-repo] Blocked: permission denied")),
+        "blocker should be prefixed with the project:\n{blockers}"
+    );
+    assert!(
+        !blockers.contains("No blockers recorded."),
+        "blockers should not be empty:\n{blockers}"
+    );
+
+    // Act: JSON
+    let report: Value = serde_json::from_str(&stdout_of(&run_ok(&env, &["standup", "--json"])))
+        .expect("standup --json must be valid JSON");
+
+    // Assert: JSON shape and blocker evidence
+    assert_eq!(report["date"], today_s.as_str());
+    assert_eq!(report["yesterday"]["date"], yesterday_s.as_str());
+    assert_eq!(report["today"]["date"], today_s.as_str());
+    let blockers_json = report["blockers"].as_array().expect("blockers array");
+    let denied = blockers_json
+        .iter()
+        .find(|b| {
+            b["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("permission denied")
+        })
+        .unwrap_or_else(|| panic!("permission denied blocker missing:\n{report:#}"));
+    assert_eq!(denied["project"], "demo-repo");
+    assert!(
+        !denied["event_ids"].as_array().expect("event_ids").is_empty(),
+        "blocker should carry event ids: {denied:#}"
+    );
+    assert!(
+        !denied["session_ids"]
+            .as_array()
+            .expect("session_ids")
+            .is_empty(),
+        "blocker should carry session ids: {denied:#}"
+    );
+
+    // Act: blank standup in a fresh environment
+    let empty_env = TestEnv::new();
+    let empty = stdout_of(&run_ok(&empty_env, &["standup"]));
+
+    // Assert: no-activity and no-blockers placeholders
+    assert!(
+        empty.contains(&format!("## Yesterday — {yesterday_s}")),
+        "empty standup:\n{empty}"
+    );
+    assert!(
+        empty.contains("No activity recorded."),
+        "empty standup should say no activity:\n{empty}"
+    );
+    assert!(
+        empty.contains("No blockers recorded."),
+        "empty standup should say no blockers:\n{empty}"
+    );
+}
+
+#[test]
+fn export_markdown_to_stdout_and_file() {
+    // Arrange
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let today = today_utc().format("%Y-%m-%d").to_string();
+
+    // Act: export to stdout vs `recap today --no-llm`
+    let today_stdout = stdout_of(&run_ok(&env, &["today", "--no-llm"]));
+    let export_stdout = stdout_of(&run_ok(&env, &["export"]));
+
+    // Assert: deterministic single-day export matches today's markdown
+    assert_eq!(
+        export_stdout, today_stdout,
+        "export stdout must match `recap today --no-llm`"
+    );
+
+    // Act: positional date argument
+    let positional = stdout_of(&run_ok(&env, &["export", &today]));
+
+    // Assert: positional date works and matches the default
+    assert_eq!(
+        positional, export_stdout,
+        "`recap export <today>` must match `recap export`"
+    );
+    assert!(
+        positional.contains(&format!("# Recap — {today}")),
+        "positional export:\n{positional}"
+    );
+
+    // Act: export to a file (creating the parent directory)
+    let out_path = env.root().join("out").join("report.md");
+    let out_str = out_path.display().to_string();
+    let file_out = run_ok(&env, &["export", &today, "-o", &out_str]);
+
+    // Assert: stdout empty, stderr says wrote, file matches stdout export
+    assert!(
+        stdout_of(&file_out).is_empty(),
+        "stdout must be empty with -o:\n{}",
+        stdout_of(&file_out)
+    );
+    assert!(
+        stderr_of(&file_out).contains("wrote"),
+        "stderr:\n{}",
+        stderr_of(&file_out)
+    );
+    let written = std::fs::read_to_string(&out_path).expect("exported file should exist");
+    assert_eq!(written, export_stdout, "file content must equal stdout export");
+    assert!(written.ends_with('\n'), "exported markdown must end with newline");
+
+    // Act + Assert: unsupported format
+    let bad_format = env
+        .cmd(&["export", "--format", "json"])
+        .output()
+        .expect("run recap");
+    assert!(!bad_format.status.success(), "--format json must fail");
+    assert!(
+        stderr_of(&bad_format).contains("unsupported export format"),
+        "stderr:\n{}",
+        stderr_of(&bad_format)
+    );
+
+    // Act + Assert: --json rejected
+    let json_out = env.cmd(&["export", "--json"]).output().expect("run recap");
+    assert!(!json_out.status.success(), "export --json must fail");
+    assert!(
+        stderr_of(&json_out).contains("--json"),
+        "stderr:\n{}",
+        stderr_of(&json_out)
+    );
+
+    // Act + Assert: invalid date
+    let bad_date = env
+        .cmd(&["export", "2026-13-40"])
+        .output()
+        .expect("run recap");
+    assert!(!bad_date.status.success(), "invalid date must fail");
+    assert!(
+        stderr_of(&bad_date).contains("invalid date"),
+        "stderr:\n{}",
+        stderr_of(&bad_date)
+    );
+}
+
+#[test]
+fn export_range_with_since_until() {
+    // Arrange: activity today only; yesterday is blank
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let today = today_utc().format("%Y-%m-%d").to_string();
+    let yesterday = days_ago(1).format("%Y-%m-%d").to_string();
+
+    // Act
+    let stdout = stdout_of(&run_ok(
+        &env,
+        &["export", "--since", &yesterday, "--until", &today],
+    ));
+
+    // Assert: both day headers present, separated by a `---` line
+    let y_header = format!("# Recap — {yesterday}");
+    let t_header = format!("# Recap — {today}");
+    let y_pos = stdout
+        .find(&y_header)
+        .unwrap_or_else(|| panic!("missing yesterday header:\n{stdout}"));
+    let t_pos = stdout
+        .find(&t_header)
+        .unwrap_or_else(|| panic!("missing today header:\n{stdout}"));
+    let sep_pos = stdout
+        .find("\n---\n")
+        .unwrap_or_else(|| panic!("missing range separator:\n{stdout}"));
+    assert!(
+        y_pos < sep_pos && sep_pos < t_pos,
+        "sections must be separated by ---:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|l| l == "---"),
+        "expected a `---` separator line:\n{stdout}"
+    );
+    let yesterday_part = &stdout[..sep_pos];
+    assert!(
+        yesterday_part.contains("No activity recorded for this day."),
+        "blank yesterday section:\n{yesterday_part}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. M6: purge, timeline counts, single-fetch range collection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn purge_before_removes_old_activity_only() {
+    // Arrange: yesterday activity in yesterday-repo, today activity in demo-repo
+    let env = TestEnv::new();
+    let today = today_utc().format("%Y-%m-%d").to_string();
+    let yesterday = days_ago(1);
+    let yesterday_s = yesterday.format("%Y-%m-%d").to_string();
+
+    let yesterday_repo = env.create_git_repo_on("yesterday-repo", yesterday, "feat: yesterday work");
+    env.add_claude_transcript_at(
+        &yesterday_repo,
+        "Yesterday session prompt",
+        yesterday,
+        "yesterday-session",
+        10,
+        false,
+    );
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+
+    // Populate both days (events, sessions and daily summaries).
+    run_ok(&env, &[yesterday_s.as_str()]);
+    run_ok(&env, &["today"]);
+    assert!(
+        env.event_rows_containing("yesterday work") > 0,
+        "yesterday fixture should be stored before purge"
+    );
+    assert!(
+        env.event_rows_containing("feat: add billing retry") > 0,
+        "today fixture should be stored before purge"
+    );
+
+    // Act: purge before today
+    let first_stdout = stdout_of(&run_ok(&env, &["purge", "--before", &today]));
+
+    // Assert: summary line reports purged rows
+    assert!(
+        first_stdout.starts_with("Purged "),
+        "purge output:\n{first_stdout}"
+    );
+    assert!(
+        first_stdout.contains("event(s)"),
+        "purge output:\n{first_stdout}"
+    );
+    assert!(
+        !first_stdout.starts_with("Purged 0 event(s)"),
+        "expected old events to be purged:\n{first_stdout}"
+    );
+
+    // Assert: old events gone, today's events kept
+    assert_eq!(
+        env.event_rows_containing("yesterday work"),
+        0,
+        "yesterday's commit should be purged"
+    );
+    assert!(
+        env.event_rows_containing("feat: add billing retry") > 0,
+        "today's commit must remain after purge"
+    );
+
+    // Act: second purge over the same cutoff
+    let second_stdout = stdout_of(&run_ok(&env, &["purge", "--before", &today]));
+
+    // Assert: idempotent
+    assert!(
+        second_stdout.contains("Purged 0 event(s), 0 session(s), 0 summary(ies)"),
+        "second purge should remove nothing:\n{second_stdout}"
+    );
+
+    // Act: JSON counts
+    let counts: Value = serde_json::from_str(&stdout_of(&run_ok(
+        &env,
+        &["purge", "--before", &today, "--json"],
+    )))
+    .expect("purge --json must be valid JSON");
+
+    // Assert: all counts zero after the previous purge
+    for key in ["events", "sessions", "summaries", "session_events"] {
+        assert_eq!(
+            counts[key], 0,
+            "expected {key} == 0 after purge:\n{counts:#}"
+        );
+    }
+
+    // Act + Assert: missing --before
+    let missing = env.cmd(&["purge"]).output().expect("run recap");
+    assert!(!missing.status.success(), "purge without --before must fail");
+    assert!(
+        stderr_of(&missing).contains("--before"),
+        "stderr:\n{}",
+        stderr_of(&missing)
+    );
+
+    // Act + Assert: invalid date
+    let bad = env
+        .cmd(&["purge", "--before", "garbage"])
+        .output()
+        .expect("run recap");
+    assert!(!bad.status.success(), "purge with invalid date must fail");
+    assert!(
+        stderr_of(&bad).contains("invalid"),
+        "stderr:\n{}",
+        stderr_of(&bad)
+    );
+}
+
+#[test]
+fn timeline_shows_session_counts() {
+    // Arrange
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    run_ok(&env, &["today"]);
+
+    // Act: plain timeline
+    let stdout = stdout_of(&run_ok(&env, &["timeline"]));
+
+    // Assert: session lines carry event and commit counts plus a short id
+    let counted = stdout
+        .lines()
+        .find(|l| l.contains(" events, ") && l.contains(" commits)") && l.contains('['))
+        .unwrap_or_else(|| panic!("expected a session line with counts:\n{stdout}"));
+    assert!(
+        counted.contains("(1 events, 1 commits)"),
+        "git commit session line missing counts:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("(4 events, 0 commits)"),
+        "claude session line missing counts:\n{stdout}"
+    );
+
+    // Act: JSON timeline
+    let payload: Value = serde_json::from_str(&stdout_of(&run_ok(&env, &["timeline", "--json"])))
+        .expect("timeline --json must be valid JSON");
+
+    // Assert: numeric counts on every session; commit session has commit_count >= 1
+    let sessions = payload["days"][0]["sessions"]
+        .as_array()
+        .expect("sessions array");
+    assert!(!sessions.is_empty(), "timeline json:\n{payload:#}");
+    let mut saw_commit_session = false;
+    for session in sessions {
+        assert!(
+            session["event_count"].is_u64(),
+            "event_count must be numeric: {session:#}"
+        );
+        assert!(
+            session["commit_count"].is_u64(),
+            "commit_count must be numeric: {session:#}"
+        );
+        if session["commit_count"].as_u64().unwrap_or(0) >= 1 {
+            saw_commit_session = true;
+            assert!(
+                session["event_count"].as_u64().unwrap_or(0) >= 1,
+                "commit session should have events: {session:#}"
+            );
+        }
+    }
+    assert!(
+        saw_commit_session,
+        "expected a session with commit_count >= 1:\n{payload:#}"
+    );
+}
+
+#[test]
+fn range_collection_fetches_gitlab_once() {
+    // Arrange
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let args_log = env.enable_fake_gitlab(gitlab_events_fixture(), false);
+    let since = days_ago(2).format("%Y-%m-%d").to_string();
+    let until = today_utc().format("%Y-%m-%d").to_string();
+    let events_calls = || -> usize {
+        std::fs::read_to_string(&args_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("events?"))
+            .count()
+    };
+
+    // Act: 3-day timeline range
+    run_ok(&env, &["timeline", "--since", &since, "--until", &until]);
+
+    // Assert: exactly one GitLab events fetch for the whole range
+    assert_eq!(
+        events_calls(),
+        1,
+        "timeline must fetch GitLab once for the whole range:\n{}",
+        std::fs::read_to_string(&args_log).unwrap_or_default()
+    );
+
+    // Act: 3-day week range
+    run_ok(&env, &["week", "--since", &since, "--until", &until]);
+
+    // Assert: one more fetch (not one per day)
+    assert_eq!(
+        events_calls(),
+        2,
+        "week must add exactly one GitLab fetch for the whole range:\n{}",
+        std::fs::read_to_string(&args_log).unwrap_or_default()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. Quality debt: session project inheritance, duplicate goal time ranges
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unassigned_ambient_events_inherit_session_project() {
+    // Arrange: one OpenCode session launched in the temp root that edits files
+    // inside demo-repo. Prompt/shell/text have no project signal; the writes do.
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    let ambient_dir = env.root().to_path_buf();
+    env.add_opencode_v2_ambient_db(
+        &repo,
+        &ambient_dir,
+        "Add billing webhook retry",
+        "cargo test",
+    );
+
+    // Act: JSON report
+    let report: Value = serde_json::from_str(&stdout_of(&run_ok(&env, &["today", "--json"])))
+        .expect("today --json must be valid JSON");
+
+    // Assert: no Unassigned project; ambient session folds into demo-repo
+    let projects = report["projects"].as_array().expect("projects array");
+    assert!(
+        !projects.iter().any(|p| p["project"] == "Unassigned"),
+        "ambient events should fold into demo-repo:\n{report:#}"
+    );
+    let demo = projects
+        .iter()
+        .find(|p| p["project"] == "demo-repo")
+        .unwrap_or_else(|| panic!("demo-repo missing:\n{report:#}"));
+    let texts: Vec<String> = ["completed", "in_progress", "loose_ends"]
+        .iter()
+        .flat_map(|section| {
+            demo[*section]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|b| b["text"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Ambient billing work")),
+        "ambient session bullet missing under demo-repo: {texts:?}"
+    );
+
+    // Act: plain report
+    let plain = stdout_of(&run_ok(&env, &["today"]));
+
+    // Assert: no flat Unassigned section
+    assert!(
+        !plain.contains("## Unassigned"),
+        "plain output must not have an Unassigned section:\n{plain}"
+    );
+
+    // Assert: ambient events were persisted with the inherited project
+    assert_eq!(
+        env.events_without_project_containing("cargo test"),
+        0,
+        "ambient shell event should inherit demo-repo"
+    );
+    assert_eq!(
+        env.events_without_project_containing("Add billing webhook retry"),
+        0,
+        "ambient prompt should inherit demo-repo"
+    );
+}
+
+#[test]
+fn duplicate_goal_titles_get_time_ranges() {
+    // Arrange: two successful Claude sessions in demo-repo with the same prompt,
+    // separated by more than the 25-minute session gap.
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript_at(
+        &repo,
+        "Fix the redirect",
+        today_utc(),
+        "dup-session-a",
+        10,
+        false,
+    );
+    env.add_claude_transcript_at(
+        &repo,
+        "Fix the redirect",
+        today_utc(),
+        "dup-session-b",
+        11,
+        false,
+    );
+
+    // Act
+    let stdout = stdout_of(&run_ok(&env, &["today"]));
+
+    // Assert: both duplicate goals carry their local time range
+    assert!(
+        stdout.contains("Fix the redirect (10:00–10:02)"),
+        "first duplicate goal should carry its time range:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Fix the redirect (11:00–11:02)"),
+        "second duplicate goal should carry its time range:\n{stdout}"
+    );
 }
