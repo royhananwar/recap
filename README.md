@@ -12,9 +12,10 @@ This build covers **Phase 1 (M1–M6)**: CLI, config, SQLite store, Claude Code 
 # 1. Rust (skip if `cargo --version` already works)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
 
-# 2. Get Recap
-git clone https://gitlab.com/royhananwar/recap.git
-cd recap
+# 2. Get Recap (private repo — authenticate with glab, SSH, or a GitLab PAT)
+glab repo clone royhananwar/recap && cd recap     # with glab installed + `glab auth login`
+# or: git clone git@gitlab.com:royhananwar/recap.git && cd recap
+# or: git clone https://gitlab.com/royhananwar/recap.git  (username + personal access token)
 
 # 3. Build + install to ~/.local/bin/recap (no sudo needed)
 make install
@@ -50,8 +51,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/
 # 2. Optional: GitLab activity via your existing glab login
 brew install glab && glab auth login         # use `glab auth login --hostname gitlab.company.com` for self-hosted
 
-# 3. Install
-git clone https://gitlab.com/royhananwar/recap.git && cd recap
+# 3. Install (private repo: `glab repo clone` after `glab auth login`, or git clone via SSH/PAT)
+glab repo clone royhananwar/recap && cd recap
 make install                                 # → ~/.local/bin/recap
 export PATH="$HOME/.local/bin:$PATH"         # add to ~/.zshrc if not already there
 
