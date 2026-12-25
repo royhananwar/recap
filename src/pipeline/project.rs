@@ -189,9 +189,64 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
 /// Give unassigned ambient events (e.g. prose replies from an OpenCode session
 /// launched outside a repo) the project that most of their native session's
 /// events belong to. Returns the number of events changed.
-/// (Stub — implemented by the quality-debt task.)
-pub fn inherit_session_projects(_db: &Db, _events: &mut [Event]) -> Result<usize> {
-    Ok(0)
+///
+/// Grouping is by the OpenCode payload `session_id` across the whole slice (a
+/// native session may span several Recap time-sessions). Only a strict majority
+/// of assigned events (`top * 2 > assigned_total`) decides the project; ties
+/// leave the gaps unassigned.
+pub fn inherit_session_projects(db: &Db, events: &mut [Event]) -> Result<usize> {
+    let mut sessions: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, event) in events.iter().enumerate() {
+        if event.source != "opencode" {
+            continue;
+        }
+        let payload: serde_json::Value =
+            serde_json::from_str(&event.payload_json).unwrap_or(serde_json::Value::Null);
+        let Some(session_id) = payload_str(&payload, "session_id") else {
+            continue;
+        };
+        sessions
+            .entry(session_id.to_string())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut changed = 0usize;
+    for indices in sessions.values() {
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut assigned_total = 0usize;
+        for &idx in indices {
+            if let Some(project_id) = events[idx].project_id.as_deref() {
+                assigned_total += 1;
+                *counts.entry(project_id.to_string()).or_default() += 1;
+            }
+        }
+        if assigned_total == 0 {
+            continue;
+        }
+        let Some((dominant_id, top_count)) = counts
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .map(|(id, count)| (id.clone(), *count))
+        else {
+            continue;
+        };
+        if top_count * 2 <= assigned_total {
+            continue;
+        }
+        for &idx in indices {
+            if events[idx].project_id.is_some() {
+                continue;
+            }
+            events[idx].project_id = Some(dominant_id.clone());
+            events[idx].confidence = 0.6;
+            db.update_event_project(&events[idx].id, Some(&dominant_id), 0.6)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Project roots that still exist on disk and contain a `.git` entry.
@@ -1407,5 +1462,194 @@ mod tests {
         assert_eq!(out[0], ("evt_a".to_string(), None, 0.0));
         assert_eq!(out[1], ("evt_b".to_string(), Some(a.id.clone()), 1.0));
         assert_eq!(out[2], ("evt_c".to_string(), None, 0.0));
+    }
+
+    // ------------------------------------------------- inherit_session_projects
+
+    fn opencode_event(id: &str, session_id: Option<&str>, project_id: Option<&str>) -> Event {
+        let payload = match session_id {
+            Some(sid) => json!({ "session_id": sid }),
+            None => json!({}),
+        };
+        let mut ev = make_event(id, "opencode", "assistant_text", Some("text"), payload);
+        ev.project_id = project_id.map(str::to_string);
+        ev.confidence = if project_id.is_some() { 1.0 } else { 0.0 };
+        ev
+    }
+
+    fn seed_opencode_db(db: &Db, events: &[Event]) {
+        for ev in events {
+            db.upsert_event(ev).unwrap();
+        }
+    }
+
+    #[test]
+    fn inherit_assigns_ambient_gap_and_persists() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let events = vec![
+            opencode_event("evt_assigned", Some("s1"), Some(&a.id)),
+            opencode_event("evt_gap", Some("s1"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(events[0].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[0].confidence, 1.0);
+        assert_eq!(events[1].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[1].confidence, 0.6);
+
+        let row = db.get_event("evt_gap").unwrap().unwrap();
+        assert_eq!(row.project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(row.confidence, 0.6);
+    }
+
+    #[test]
+    fn inherit_leaves_already_assigned_events_untouched() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let b = db.upsert_project_by_root("/work/beta", "beta").unwrap();
+        let events = vec![
+            opencode_event("evt_a1", Some("s1"), Some(&a.id)),
+            opencode_event("evt_a2", Some("s1"), Some(&a.id)),
+            opencode_event("evt_b1", Some("s1"), Some(&b.id)),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(events[0].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[0].confidence, 1.0);
+        assert_eq!(events[2].project_id.as_deref(), Some(b.id.as_str()));
+        assert_eq!(events[2].confidence, 1.0);
+    }
+
+    #[test]
+    fn inherit_tie_leaves_gaps_unassigned() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let b = db.upsert_project_by_root("/work/beta", "beta").unwrap();
+        let events = vec![
+            opencode_event("evt_a1", Some("s1"), Some(&a.id)),
+            opencode_event("evt_a2", Some("s1"), Some(&a.id)),
+            opencode_event("evt_b1", Some("s1"), Some(&b.id)),
+            opencode_event("evt_b2", Some("s1"), Some(&b.id)),
+            opencode_event("evt_gap", Some("s1"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 0);
+        assert!(events[4].project_id.is_none());
+        assert_eq!(events[4].confidence, 0.0);
+        let row = db.get_event("evt_gap").unwrap().unwrap();
+        assert!(row.project_id.is_none());
+    }
+
+    #[test]
+    fn inherit_two_to_one_majority_wins() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let b = db.upsert_project_by_root("/work/beta", "beta").unwrap();
+        let events = vec![
+            opencode_event("evt_a1", Some("s1"), Some(&a.id)),
+            opencode_event("evt_a2", Some("s1"), Some(&a.id)),
+            opencode_event("evt_b1", Some("s1"), Some(&b.id)),
+            opencode_event("evt_gap", Some("s1"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(events[3].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[3].confidence, 0.6);
+        let row = db.get_event("evt_gap").unwrap().unwrap();
+        assert_eq!(row.project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(row.confidence, 0.6);
+    }
+
+    #[test]
+    fn inherit_single_assigned_event_is_a_majority() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let events = vec![
+            opencode_event("evt_assigned", Some("s1"), Some(&a.id)),
+            opencode_event("evt_gap", Some("s1"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(events[1].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[1].confidence, 0.6);
+        let row = db.get_event("evt_gap").unwrap().unwrap();
+        assert_eq!(row.project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(row.confidence, 0.6);
+    }
+
+    #[test]
+    fn inherit_no_assigned_events_changes_nothing() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let events = vec![
+            opencode_event("evt_1", Some("s1"), None),
+            opencode_event("evt_2", Some("s1"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 0);
+        assert!(events.iter().all(|e| e.project_id.is_none()));
+    }
+
+    #[test]
+    fn inherit_ignores_non_opencode_and_missing_session_ids() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let mut claude_assigned = opencode_event("evt_c_assigned", Some("s1"), Some(&a.id));
+        claude_assigned.source = "claude_code".to_string();
+        let mut claude_gap = opencode_event("evt_c_gap", Some("s1"), None);
+        claude_gap.source = "claude_code".to_string();
+        let events = vec![
+            claude_assigned,
+            claude_gap,
+            // OpenCode event assigned but without a session_id cannot seed a group.
+            opencode_event("evt_no_session_assigned", None, Some(&a.id)),
+            opencode_event("evt_no_session_gap", None, None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 0);
+        assert!(events[1].project_id.is_none());
+        assert!(events[3].project_id.is_none());
+    }
+
+    #[test]
+    fn inherit_groups_by_native_session_id_across_events() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_project_by_root("/work/alpha", "alpha").unwrap();
+        let b = db.upsert_project_by_root("/work/beta", "beta").unwrap();
+        let events = vec![
+            opencode_event("evt_s1_a", Some("s1"), Some(&a.id)),
+            opencode_event("evt_s2_b", Some("s2"), Some(&b.id)),
+            opencode_event("evt_s1_gap", Some("s1"), None),
+            opencode_event("evt_s2_gap", Some("s2"), None),
+        ];
+        seed_opencode_db(&db, &events);
+
+        let mut events = events;
+        let changed = inherit_session_projects(&db, &mut events).unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(events[2].project_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(events[3].project_id.as_deref(), Some(b.id.as_str()));
     }
 }

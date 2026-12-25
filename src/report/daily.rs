@@ -98,7 +98,14 @@ struct SessionBullets {
 }
 
 /// Build completed / in-progress / loose-end bullets for one session.
-fn session_bullets(input: &SessionInput) -> SessionBullets {
+///
+/// `goal_time_range` is `Some((start, end))` when the session's goal repeats
+/// within its project section; the range is appended to the goal text used in
+/// bullets so identical titles stay distinguishable.
+fn session_bullets(
+    input: &SessionInput,
+    goal_time_range: Option<(String, String)>,
+) -> SessionBullets {
     let session = &input.session;
     let events = &input.events;
     let sid = session.id.as_str();
@@ -151,6 +158,10 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         };
         one_line(&redact_secrets(&raw))
     };
+    let display_goal = match &goal_time_range {
+        Some((start, end)) => format!("{goal} ({start}–{end})"),
+        None => goal.clone(),
+    };
     let outcome = summary.outcome.trim().to_string();
     let blockers: Vec<String> = summary
         .blockers
@@ -185,11 +196,11 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
                 .filter(|s| !s.is_empty())
                 .collect();
             let raw = if subjects.is_empty() {
-                format!("{} — committed {}", goal, commits.len())
+                format!("{} — committed {}", display_goal, commits.len())
             } else {
                 format!(
                     "{} — committed {}: {}",
-                    goal,
+                    display_goal,
                     commits.len(),
                     subjects.join("; ")
                 )
@@ -205,9 +216,9 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
                 || outcome_first.is_empty()
                 || one_line(&outcome) == one_line(&goal)
             {
-                goal.clone()
+                display_goal.clone()
             } else {
-                format!("{} — {}", goal, truncate_words(&outcome_first, 140))
+                format!("{} — {}", display_goal, truncate_words(&outcome_first, 140))
             };
             let ev = evidence(events, |e| {
                 e.kind == "assistant_text"
@@ -276,7 +287,7 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         let ev = evidence(events, |e| e.kind == "git_status");
         in_progress.push(make_bullet(&text, sid, ev));
     } else if pure_edits {
-        let text = format!("In progress: {}", goal);
+        let text = format!("In progress: {}", display_goal);
         let ev = evidence(events, |e| e.kind == "prompt" || e.kind == "file_write");
         in_progress.push(make_bullet(&text, sid, ev));
     }
@@ -325,7 +336,19 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
     }
 }
 
+/// Normalized (trimmed, lowercase, non-empty) goal key used to detect
+/// repeated goal titles within a project section.
+fn goal_key(input: &SessionInput) -> Option<String> {
+    input
+        .session
+        .summary
+        .as_ref()
+        .map(|s| s.goal.trim().to_lowercase())
+        .filter(|g| !g.is_empty())
+}
+
 pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput]) -> DailyReport {
+    let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
     let mut groups: HashMap<String, Vec<&SessionInput>> = HashMap::new();
     for input in sessions {
         groups
@@ -336,6 +359,12 @@ pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput])
 
     let mut built: Vec<(ProjectReport, usize)> = Vec::new();
     for (project, group) in groups {
+        let mut goal_counts: HashMap<String, usize> = HashMap::new();
+        for input in &group {
+            if let Some(key) = goal_key(input) {
+                *goal_counts.entry(key).or_default() += 1;
+            }
+        }
         let mut count = 0usize;
         let mut pr = ProjectReport {
             project,
@@ -344,7 +373,17 @@ pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput])
             loose_ends: Vec::new(),
         };
         for input in group {
-            let b = session_bullets(input);
+            let goal_time_range = goal_key(input).and_then(|key| {
+                if goal_counts.get(&key).copied().unwrap_or(0) < 2 {
+                    return None;
+                }
+                let s = &input.session;
+                Some((
+                    local_hhmm(&s.started_at, tz),
+                    local_hhmm(&s.ended_at, tz),
+                ))
+            });
+            let b = session_bullets(input, goal_time_range);
             // Trivial / empty sessions do not contribute a project section or count.
             if b.completed.is_empty() && b.in_progress.is_empty() && b.loose_ends.is_empty() {
                 continue;
@@ -411,7 +450,20 @@ pub fn render_plain(report: &DailyReport) -> String {
         if p.completed.is_empty() && p.in_progress.is_empty() && p.loose_ends.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n## {}\n", project_heading(&p.project)));
+        let heading = project_heading(&p.project);
+        out.push_str(&format!("\n## {}\n", heading));
+        if heading == UNASSIGNED {
+            for b in p
+                .completed
+                .iter()
+                .chain(p.in_progress.iter())
+                .chain(p.loose_ends.iter())
+            {
+                out.push_str(&bullet_line(b));
+                out.push('\n');
+            }
+            continue;
+        }
         let sections: [(&str, &Vec<ReportBullet>); 3] = [
             ("Completed", &p.completed),
             ("In progress", &p.in_progress),
@@ -485,7 +537,19 @@ pub fn render_raw(
         if p.completed.is_empty() && p.in_progress.is_empty() && p.loose_ends.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n## {}\n", project_heading(&p.project)));
+        let heading = project_heading(&p.project);
+        out.push_str(&format!("\n## {}\n", heading));
+        if heading == UNASSIGNED {
+            for b in p
+                .completed
+                .iter()
+                .chain(p.in_progress.iter())
+                .chain(p.loose_ends.iter())
+            {
+                push_bullet(&mut out, b);
+            }
+            continue;
+        }
         let sections: [(&str, &Vec<ReportBullet>); 3] = [
             ("Completed", &p.completed),
             ("In progress", &p.in_progress),
@@ -1449,6 +1513,394 @@ mod tests {
             report.markdown,
             "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
         );
+    }
+
+    // ------------------------------------------------- Unassigned flat rendering
+
+    fn unassigned_completed() -> SessionInput {
+        let events = vec![
+            mk_event("evt_u1", "prompt", "Do alpha", "2026-12-25T02:00:00Z", json!({}), None),
+            mk_event("evt_u2", "assistant_text", "Done alpha", "2026-12-25T02:10:00Z", json!({}), None),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_uaaa1111",
+                None,
+                summary("ignored", "Do alpha", "Done alpha"),
+            ),
+            events,
+        }
+    }
+
+    fn unassigned_edit_only() -> SessionInput {
+        let events = vec![
+            mk_event("evt_u3", "prompt", "Do beta", "2026-12-25T02:20:00Z", json!({}), None),
+            mk_event(
+                "evt_u4",
+                "file_write",
+                "/tmp/lib.rs",
+                "2026-12-25T02:25:00Z",
+                json!({"file_path": "/tmp/lib.rs"}),
+                None,
+            ),
+        ];
+        SessionInput {
+            session: mk_session("ses_ubbb2222", None, summary("ignored", "Do beta", "")),
+            events,
+        }
+    }
+
+    fn unassigned_blocked() -> SessionInput {
+        let mut s = summary("ignored", "Do gamma", "Done gamma");
+        s.blockers = vec!["stuck".to_string()];
+        let events = vec![
+            mk_event("evt_u5", "prompt", "Do gamma", "2026-12-25T02:40:00Z", json!({}), None),
+            mk_event("evt_u6", "assistant_text", "Done gamma", "2026-12-25T02:45:00Z", json!({}), None),
+        ];
+        SessionInput {
+            session: mk_session("ses_ucccc3333", None, s),
+            events,
+        }
+    }
+
+    #[test]
+    fn unassigned_only_renders_flat_without_subheadings() {
+        let sessions = vec![unassigned_completed(), unassigned_edit_only(), unassigned_blocked()];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let md = render_plain(&report);
+        assert_eq!(md, report.markdown);
+        assert!(md.contains("\n## Unassigned\n- "), "{md}");
+        assert!(!md.contains("###"), "Unassigned must not use subheadings:\n{md}");
+
+        let unassigned = md.split("## Unassigned\n").nth(1).unwrap();
+        let lines: Vec<&str> = unassigned.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(lines.len(), 3, "{md}");
+        assert!(lines[0].starts_with("- Do alpha — Done alpha"), "{md}");
+        assert_eq!(lines[1], "- In progress: Do beta [ubbb2222]");
+        assert!(lines[2].starts_with("- Blocked: stuck"), "{md}");
+    }
+
+    #[test]
+    fn mixed_report_keeps_subheadings_outside_unassigned() {
+        let sessions = vec![commit_session(), unassigned_completed()];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let md = render_plain(&report);
+        assert_eq!(md, report.markdown);
+
+        let (before_unassigned, unassigned) = md.split_once("## Unassigned\n").unwrap();
+        assert!(before_unassigned.contains("### Completed\n"), "{md}");
+        assert!(before_unassigned.contains("- Fix the login bug — committed 1: fix: login redirect"), "{md}");
+        assert!(unassigned.starts_with("- Do alpha — Done alpha"), "{md}");
+        assert!(!unassigned.contains("###"), "Unassigned must stay flat:\n{md}");
+    }
+
+    #[test]
+    fn render_raw_unassigned_is_flat_with_evidence() {
+        let session = unassigned_completed();
+        let mut events = HashMap::new();
+        for e in &session.events {
+            events.insert(e.id.clone(), e.clone());
+        }
+        let report = build_daily_report("2026-12-25", "UTC", &[session]);
+        let raw = render_raw(&report, &events, "UTC");
+        assert!(raw.contains("\n## Unassigned\n- Do alpha — Done alpha [uaaa1111]\n"), "{raw}");
+        assert!(!raw.contains("###"), "{raw}");
+        assert!(raw.contains("  - [evt_u1] 02:00 prompt: Do alpha\n"), "{raw}");
+        assert!(raw.contains("  - [evt_u2] 02:10 assistant_text: Done alpha\n"), "{raw}");
+
+        // Mixed report: normal project keeps its headings, Unassigned stays flat.
+        let commit = commit_session();
+        let mut mixed_events = events;
+        for e in &commit.events {
+            mixed_events.insert(e.id.clone(), e.clone());
+        }
+        let mixed = build_daily_report("2026-12-25", "UTC", &[commit, unassigned_completed()]);
+        let mixed_raw = render_raw(&mixed, &mixed_events, "UTC");
+        let (before_unassigned, unassigned_raw) = mixed_raw.split_once("## Unassigned\n").unwrap();
+        assert!(before_unassigned.contains("### Completed\n"), "{mixed_raw}");
+        assert!(!unassigned_raw.contains("###"), "{mixed_raw}");
+        assert!(unassigned_raw.contains("  - [evt_u2] 02:10 assistant_text: Done alpha\n"), "{mixed_raw}");
+    }
+
+    // ---------------------------------------------------- repeated goal titles
+
+    fn session_with_goal(
+        id: &str,
+        project_id: Option<&str>,
+        project: &str,
+        goal: &str,
+        started_at: &str,
+        ended_at: &str,
+        events: Vec<Event>,
+    ) -> SessionInput {
+        let mut session = mk_session(id, project_id, summary(project, goal, "Done"));
+        session.started_at = started_at.to_string();
+        session.ended_at = ended_at.to_string();
+        SessionInput { session, events }
+    }
+
+    fn commit_events(prefix: &str, project_id: Option<&str>) -> Vec<Event> {
+        vec![
+            mk_event(&format!("{prefix}_p"), "prompt", "Work", "2026-12-25T06:27:00Z", json!({}), project_id),
+            mk_event(
+                &format!("{prefix}_c"),
+                "git_commit",
+                "feat: done",
+                "2026-12-25T06:40:00Z",
+                json!({}),
+                project_id,
+            ),
+        ]
+    }
+
+    fn edit_events(prefix: &str, project_id: Option<&str>) -> Vec<Event> {
+        vec![
+            mk_event(&format!("{prefix}_p"), "prompt", "Work", "2026-12-25T06:27:00Z", json!({}), project_id),
+            mk_event(
+                &format!("{prefix}_w"),
+                "file_write",
+                "/repo/a.rs",
+                "2026-12-25T06:30:00Z",
+                json!({"file_path": "/repo/a.rs"}),
+                project_id,
+            ),
+        ]
+    }
+
+    #[test]
+    fn duplicate_goals_in_project_get_time_ranges_on_completed_bullets() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_dup1",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                commit_events("d1", Some("p_a")),
+            ),
+            session_with_goal(
+                "ses_dup2",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                commit_events("d2", Some("p_a")),
+            ),
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let p = &report.projects[0];
+        assert_eq!(p.project, "acme");
+        assert_eq!(p.completed.len(), 2);
+        assert_eq!(
+            p.completed[0].text,
+            "Fix auth (06:27–07:15) — committed 1: feat: done"
+        );
+        assert_eq!(
+            p.completed[1].text,
+            "Fix auth (08:00–08:45) — committed 1: feat: done"
+        );
+        assert!(report.markdown.contains("Fix auth (06:27–07:15) — committed 1"), "{}", report.markdown);
+        assert!(report.markdown.contains("Fix auth (08:00–08:45) — committed 1"), "{}", report.markdown);
+    }
+
+    #[test]
+    fn duplicate_goals_match_trimmed_case_insensitive_and_apply_to_assistant_bullets() {
+        let assistant_events = |prefix: &str| {
+            vec![
+                mk_event(&format!("{prefix}_p"), "prompt", "Work", "2026-12-25T06:27:00Z", json!({}), Some("p_a")),
+                mk_event(
+                    &format!("{prefix}_t"),
+                    "assistant_text",
+                    "Shipped it",
+                    "2026-12-25T06:50:00Z",
+                    json!({"text": "Shipped it"}),
+                    Some("p_a"),
+                ),
+            ]
+        };
+        let mut first = session_with_goal(
+            "ses_case1",
+            Some("p_a"),
+            "acme",
+            "  Fix Auth  ",
+            "2026-12-25T06:27:00Z",
+            "2026-12-25T07:15:00Z",
+            assistant_events("a1"),
+        );
+        first.session.summary.as_mut().unwrap().outcome = "Shipped it".to_string();
+        let mut second = session_with_goal(
+            "ses_case2",
+            Some("p_a"),
+            "acme",
+            "fix auth",
+            "2026-12-25T08:00:00Z",
+            "2026-12-25T08:45:00Z",
+            assistant_events("a2"),
+        );
+        second.session.summary.as_mut().unwrap().outcome = "Shipped it".to_string();
+        let report = build_daily_report("2026-12-25", "UTC", &[first, second]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 2);
+        assert_eq!(p.completed[0].text, "Fix Auth (06:27–07:15) — Shipped it");
+        assert_eq!(p.completed[1].text, "fix auth (08:00–08:45) — Shipped it");
+    }
+
+    #[test]
+    fn duplicate_goals_apply_to_in_progress_edit_bullets() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_edit1",
+                Some("p_b"),
+                "beta",
+                "Tweak styles",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                edit_events("e1", Some("p_b")),
+            ),
+            session_with_goal(
+                "ses_edit2",
+                Some("p_b"),
+                "beta",
+                "Tweak styles",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                edit_events("e2", Some("p_b")),
+            ),
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let p = &report.projects[0];
+        assert_eq!(p.in_progress.len(), 2);
+        assert_eq!(p.in_progress[0].text, "In progress: Tweak styles (06:27–07:15)");
+        assert_eq!(p.in_progress[1].text, "In progress: Tweak styles (08:00–08:45)");
+    }
+
+    #[test]
+    fn duplicate_goal_suffix_uses_report_timezone() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_tz1",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                commit_events("tz1", Some("p_a")),
+            ),
+            session_with_goal(
+                "ses_tz2",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                commit_events("tz2", Some("p_a")),
+            ),
+        ];
+        // UTC 06:27–07:15 is 13:27–14:15 in Asia/Jakarta.
+        let report = build_daily_report("2026-12-25", "Asia/Jakarta", &sessions);
+        let p = &report.projects[0];
+        assert_eq!(
+            p.completed[0].text,
+            "Fix auth (13:27–14:15) — committed 1: feat: done"
+        );
+        assert_eq!(
+            p.completed[1].text,
+            "Fix auth (15:00–15:45) — committed 1: feat: done"
+        );
+    }
+
+    #[test]
+    fn unique_goals_stay_unchanged() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_uniq1",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                commit_events("u1", Some("p_a")),
+            ),
+            session_with_goal(
+                "ses_uniq2",
+                Some("p_a"),
+                "acme",
+                "Refactor parser",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                commit_events("u2", Some("p_a")),
+            ),
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let p = &report.projects[0];
+        assert_eq!(p.completed[0].text, "Fix auth — committed 1: feat: done");
+        assert_eq!(p.completed[1].text, "Refactor parser — committed 1: feat: done");
+    }
+
+    #[test]
+    fn duplicate_goals_in_unassigned_project_get_time_ranges() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_un1",
+                None,
+                "ignored",
+                "Fix auth",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                commit_events("un1", None),
+            ),
+            session_with_goal(
+                "ses_un2",
+                None,
+                "ignored",
+                "Fix auth",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                commit_events("un2", None),
+            ),
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        let p = &report.projects[0];
+        assert_eq!(p.project, "Unassigned");
+        assert_eq!(
+            p.completed[0].text,
+            "Fix auth (06:27–07:15) — committed 1: feat: done"
+        );
+        assert_eq!(
+            p.completed[1].text,
+            "Fix auth (08:00–08:45) — committed 1: feat: done"
+        );
+    }
+
+    #[test]
+    fn same_goal_in_different_projects_is_not_suffixed() {
+        let sessions = vec![
+            session_with_goal(
+                "ses_proj1",
+                Some("p_a"),
+                "acme",
+                "Fix auth",
+                "2026-12-25T06:27:00Z",
+                "2026-12-25T07:15:00Z",
+                commit_events("pr1", Some("p_a")),
+            ),
+            session_with_goal(
+                "ses_proj2",
+                Some("p_b"),
+                "beta",
+                "Fix auth",
+                "2026-12-25T08:00:00Z",
+                "2026-12-25T08:45:00Z",
+                commit_events("pr2", Some("p_b")),
+            ),
+        ];
+        let report = build_daily_report("2026-12-25", "UTC", &sessions);
+        assert_eq!(report.projects.len(), 2);
+        for p in &report.projects {
+            assert_eq!(p.completed[0].text, "Fix auth — committed 1: feat: done");
+        }
     }
 
     #[test]
