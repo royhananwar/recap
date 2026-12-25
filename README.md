@@ -2,36 +2,84 @@
 
 Reconstruct your workday from tools you already use. Recap reads local Claude Code and OpenCode sessions, Git activity, and (opt-in) GitLab activity, groups them into work sessions, infers projects, and generates concise, evidence-backed daily summaries — local-first by default, no API key needed, no LLM required (optional LLM phrasing via OpenCode Go when you add a key).
 
-This build covers **M1 + M2 + M3 (narrow)**: CLI, config, SQLite store, Claude Code + OpenCode + Git collectors, GitLab activity via `glab` (opt-in), project inference, sessionization, and deterministic daily summaries with evidence IDs. Chrome history and Jira are deferred.
+This build covers **Phase 1 (M1–M6)**: CLI, config, SQLite store, Claude Code + OpenCode + Git collectors, GitLab activity via `glab` (opt-in, narrowed M3), project inference, sessionization, deterministic daily/weekly/standup reports with evidence IDs, optional OpenCode Go LLM-composed recaps, timeline, export, purge, doctor, and the installer. Chrome history, Jira and Lark are deferred — see `docs/PRD-DELTA.md` for every divergence from the PRD.
 
 ## Install
 
-Requires macOS, Rust (`cargo`/`rustc` from https://rustup.rs) and `git`.
+**Requirements:** macOS, `git`, and Rust (`cargo`/`rustc` via [rustup](https://rustup.rs)). Optional: [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab activity, `make` (Xcode Command Line Tools).
 
 ```bash
-cd ~/projects/recap
-make install                  # builds release and installs to ~/.local/bin/recap
+# 1. Rust (skip if `cargo --version` already works)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
+
+# 2. Get Recap
+git clone https://gitlab.com/royhananwar/recap.git
+cd recap
+
+# 3. Build + install to ~/.local/bin/recap (no sudo needed)
+make install
 recap --version
 recap doctor
 ```
 
-`make install` runs `./install.sh`, which builds with `cargo build --release --locked`
-and installs the binary with mode 0755. To install elsewhere:
+`make install` runs `./install.sh`, which builds with `cargo build --release --locked` and installs the binary with mode `0755` into `~/.local/bin` (make sure that directory is on your `PATH`; the installer warns otherwise). To install elsewhere:
 
 ```bash
 make install INSTALL_DIR=/usr/local/bin     # any directory on your PATH
 ./install.sh --prefix /path/to/bin          # or call the script directly
 ```
 
-To remove it:
+Update later with `git pull && make install`. Remove with:
 
 ```bash
 make uninstall                              # removes the binary only
 make uninstall UNINSTALL_ARGS=--purge       # also deletes ~/.config/recap and ~/.local/share/recap
 ```
 
-`make build`, `make test` and `make check` wrap the cargo commands. Running
-`./target/release/recap` without installing also works.
+`make build`, `make test` and `make check` wrap the cargo commands. Running `./target/release/recap` without installing also works.
+
+## Try it on a work laptop
+
+A complete first-run path on a fresh macOS machine (nothing leaves the laptop unless you enable GitLab or the LLM — see [Privacy](#privacy)):
+
+```bash
+# 1. Tools
+xcode-select --install                       # git + make
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
+
+# 2. Optional: GitLab activity via your existing glab login
+brew install glab && glab auth login         # use `glab auth login --hostname gitlab.company.com` for self-hosted
+
+# 3. Install
+git clone https://gitlab.com/royhananwar/recap.git && cd recap
+make install                                 # → ~/.local/bin/recap
+export PATH="$HOME/.local/bin:$PATH"         # add to ~/.zshrc if not already there
+
+# 4. Check what Recap can see
+recap doctor                                 # config path, DB, resolved Claude/OpenCode/GitLab paths, glab version
+
+# 5. Optional: let OpenCode Go write the human-language recaps (otherwise everything stays deterministic)
+recap llm connect                            # paste your OpenCode Go API key (hidden input)
+recap llm status                             # provider, model, key source, usage meters
+
+# 6. First collection + report
+recap reindex --since 2026-12-01             # one collector pass for the range (deterministic, no LLM calls)
+recap today                                  # today's report; try `recap today --raw`, `--json`, `--verbose`, `--no-llm`
+recap week                                   # weekly report: themes, outcomes, recurring blockers, next week
+recap standup                                # yesterday / today / blockers
+```
+
+### Work-laptop checklist
+
+- **`recap doctor` first.** It prints the resolved paths for Claude Code, OpenCode, GitLab and every repo under `scan_roots`, plus the DB path and collector state. Missing sources are reported there and never break a run — collectors that fail become `warning:` lines on stderr.
+- **Claude Code data** lives at `$CLAUDE_CONFIG_DIR/projects` when that variable is set, otherwise `~/.claude/projects`. If your work setup uses a custom Claude config directory, export `CLAUDE_CONFIG_DIR` before running `recap` (or set `[collectors.claude_code] path`).
+- **OpenCode data** is auto-detected from `$OPENCODE_DB`, config path, `$XDG_DATA_HOME/opencode/opencode.db`, `~/.local/share/opencode/opencode.db`, and macOS Application Support locations. If none is found, set `[collectors.opencode] path = "…/opencode.db"`.
+- **Repos:** put your work code under `~/Code`, `~/Projects` (defaults) or set `[collectors.git] scan_roots = ["~/work", …]`. Repos are only scanned for commits in the window; untouched dirty repos are not reported.
+- **Self-hosted GitLab:** `glab auth login --hostname gitlab.company.com`, then set `[collectors.gitlab] host = "gitlab.company.com"` and `enabled = true`. Recap only calls `glab api` as your user — it never stores tokens or reads repository contents.
+- **Timezone:** set `[general] timezone = "Asia/Jakarta"` (any IANA name) if the laptop's system timezone isn't the one your workday should be grouped in. Reports use local days in that zone.
+- **Company policy on AI/network:** with the default config (`provider = "deterministic"`, `gitlab.enabled = false`) Recap makes **zero network calls**. `--no-llm` forces deterministic output on any run; `recap llm disconnect` removes a stored key. For a fully local phrasing model use `provider = "local"` with an OpenAI-compatible endpoint such as Ollama (`endpoint = "http://localhost:11434/v1"`, `model = "…"`).
+- **Data stays in your user account:** config `~/.config/recap/config.toml`, database `~/.local/share/recap/recap.db` (owner-only permissions, WAL). `recap purge --before <date>` deletes older activity; `make uninstall UNINSTALL_ARGS=--purge` removes everything.
+- **If a report looks empty:** run `recap doctor`, confirm the day/timezone, make sure the tools were actually used that day (Recap reads history windows, not the whole machine), and try `recap reindex --since <date>` to backfill.
 
 ## Usage
 
@@ -115,9 +163,55 @@ Projects are matched to GitLab via the repo's `origin` remote path (learned auto
 
 ## Configuration
 
-`~/.config/recap/config.toml` is created on first run. See that file for all options: timezone, session gap, collector enable flags/paths (Claude Code, OpenCode, GitLab, Git), Chrome work-only settings (kept for forward compatibility, unused), git `scan_roots`, and summarizer provider.
+`~/.config/recap/config.toml` is created on first run (0600). Full reference:
 
-Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR`, `CLAUDE_CONFIG_DIR`, `OPENCODE_DB`, `XDG_DATA_HOME`, `RECAP_LOG` (tracing filter, default `warn`).
+```toml
+[general]
+# timezone = "Asia/Jakarta"        # IANA name; omit to use the system timezone
+session_gap_minutes = 25           # new session after this much inactivity
+merge_same_project_minutes = 10    # kept for forward compatibility
+chrome_lookback_days = 14          # unused (Chrome collector deferred)
+
+[collectors.claude_code]
+enabled = true
+# path = "~/.claude/projects"      # default: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects
+
+[collectors.opencode]
+enabled = true
+# path = "~/.local/share/opencode/opencode.db"   # default: auto-detected
+
+[collectors.gitlab]
+enabled = false                    # opt-in: makes network calls via `glab api`
+# host = "gitlab.com"              # omit for glab's default host; bare hostname only
+# binary = "glab"
+
+[collectors.git]
+enabled = true
+scan_roots = ["~/Code", "~/Projects"]
+
+[collectors.chrome]
+# Inert in this build (Chrome collector is deferred); kept for forward compatibility.
+enabled = true
+profile = "Default"
+work_only = true
+work_domains = ["github.com", "mail.google.com", "docs.google.com"]
+exclude_domains = ["localhost", "127.0.0.1"]
+work_hours_only = false
+
+[summarizer]
+provider = "deterministic"         # deterministic | disabled | opencode-go | local
+endpoint = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"      # used when provider = "opencode-go"
+fallback = "deterministic"
+# api_key_env = "OPENCODE_API_KEY" # optional override of the env var holding the key
+```
+
+- `recap llm connect` patches `provider`, `endpoint`, `model` and `fallback` for you (comments in the rest of the file are preserved); `recap llm disconnect` sets `provider = "deterministic"`.
+- Change the LLM model by editing `[summarizer] model` (read on every run) or with `recap llm connect --model <id>`.
+- `provider = "disabled"` switches reports to a timeline-only view; `local` targets any OpenAI-compatible endpoint (`endpoint` + `model`, optional `api_key_env`, no Keychain use).
+- `~/.config/recap/opencode-go.key` (0600) is only used when macOS Keychain is disabled/unavailable; `OPENCODE_API_KEY` in the environment takes precedence over both.
+
+Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR` (isolated config/data dirs), `CLAUDE_CONFIG_DIR`, `OPENCODE_DB`, `XDG_DATA_HOME`, `RECAP_LOG` (log filter, default `warn`). Testing/self-host hooks: `RECAP_OPENCODE_GO_BASE` (alternate Go-compatible base URL), `RECAP_KEYCHAIN_DISABLE=1`.
 
 ## Privacy
 
@@ -131,13 +225,27 @@ Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR`, `CLAUDE_CONFIG_DIR`
   - Chrome and Jira are not read at all in this build.
 - Common secrets (API keys, tokens, bearer headers, passwords, URL credentials, private keys) are redacted from stored titles/payloads and from rendered output.
 - Chrome history, cookies, passwords, form data, downloads, and private browsing are never touched.
-- To delete collected data, remove `~/.local/share/recap/recap.db*` (a purge command is planned for M6).
+- **What leaves the machine:** only two opt-in paths — (1) `glab api` calls to your GitLab host when `[collectors.gitlab] enabled = true`, sending only your own events feed request; (2) one HTTPS request per composed report to your configured LLM endpoint (`opencode.ai` for `opencode-go`, or your own `local` endpoint) with structured facts only. Nothing else is ever sent.
+- **Data retention:** `recap purge --before <date>` deletes events, sessions and summaries older than that local date (printed counts; `--json` for scripts). Deleting `~/.local/share/recap/recap.db*` also resets everything; the DB is recreated on the next run.
 
 ## Development
 
 ```bash
-cargo test                      # unit + integration tests
-cargo test --test cli           # end-to-end CLI tests (isolated temp HOME/env)
+make test                       # 351 tests: unit + end-to-end CLI integration (isolated temp HOME/env, mock LLM server)
+cargo test --test cli           # CLI integration tests only
+make check                      # cargo check (warning-free)
 ```
 
-Design and plan: `docs/plans/2026-12-25-recap-m1-m2-design.md`, `docs/plans/2026-12-25-recap-m1-m2.md`.
+Layout: `src/collectors/{claude_code,opencode,gitlab,git}.rs`, `src/pipeline/{project,sessionize}.rs`, `src/summarize/{deterministic,llm}.rs`, `src/report/{daily,weekly}.rs`, `src/commands/*.rs`, `tests/cli.rs` + `tests/common/mod.rs`.
+
+Design/status docs:
+
+- `docs/plans/2026-12-25-recap-m1-m2-design.md` + `…-m1-m2.md` — foundation, collectors, inference, daily deterministic reports
+- `docs/plans/2026-12-25-recap-m3-gitlab-design.md` + `…-m3-gitlab.md` — M3 (narrowed): GitLab via `glab`
+- `docs/plans/2026-12-25-recap-m5-opencode-go-design.md` + `…-m5-opencode-go.md` — OpenCode Go LLM recap composition
+- `docs/plans/2026-12-25-recap-m4-m6-design.md` — M4 (week/standup/export), M6 (purge), quality debt
+- `docs/PRD-DELTA.md` — what was built vs. PRD v0.2 (M3 narrowed, Chrome/Jira/Lark deferred, config/privacy deltas, limitations)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

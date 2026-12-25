@@ -3,6 +3,9 @@ name = "recap"
 version = "0.1.0"
 edition = "2021"
 description = "Reconstruct your workday from local tool history"
+repository = "https://gitlab.com/royhananwar/recap"
+authors = ["Royhan Anwar"]
+readme = "README.md"
 license = "MIT"
 
 [dependencies]
