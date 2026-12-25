@@ -554,7 +554,18 @@ struct ChatRequest<'a> {
     temperature: f64,
     max_tokens: u32,
     stream: bool,
+    /// OpenCode Go's `deepseek-v4.1-flash` is a reasoning model that otherwise
+    /// spends the whole token budget thinking and returns an empty `content`.
+    /// `"none"` turns reasoning off for these short phrasing calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
+
+/// Output budget for OpenCode Go phrasing calls (reasoning disabled, so this is
+/// all visible JSON; generous enough for the 40-bullet report cap).
+const GO_CHAT_MAX_TOKENS: u32 = 3000;
+/// Output budget for generic OpenAI-compatible (`local`) endpoints.
+const LOCAL_CHAT_MAX_TOKENS: u32 = 1500;
 
 fn session_user_prompt(summary: &SessionSummary) -> String {
     let files: Vec<&String> = summary.files_touched.iter().take(8).collect();
@@ -806,25 +817,68 @@ impl LlmSummarizer {
         }
     }
 
-    async fn chat(&self, messages: &[Message]) -> Result<String> {
+    fn chat_body(
+        &self,
+        messages: &[Message],
+        max_tokens: u32,
+        reasoning_effort: Option<&'static str>,
+    ) -> Result<Value> {
         let body = ChatRequest {
             model: &self.model,
             messages,
             temperature: 0.2,
-            max_tokens: 700,
+            max_tokens,
             stream: false,
+            reasoning_effort,
         };
-        let value = serde_json::to_value(&body)
-            .map_err(|e| anyhow!("failed to encode chat request: {e}"))?;
-        let text = request_text(
+        serde_json::to_value(&body).map_err(|e| anyhow!("failed to encode chat request: {e}"))
+    }
+
+    async fn chat(&self, messages: &[Message]) -> Result<String> {
+        let is_go = self.provider == "opencode-go";
+        let max_tokens = if is_go {
+            GO_CHAT_MAX_TOKENS
+        } else {
+            LOCAL_CHAT_MAX_TOKENS
+        };
+        let mut reasoning_effort = if is_go { Some("none") } else { None };
+        let url = chat_url(&self.endpoint);
+        let mut body = self.chat_body(messages, max_tokens, reasoning_effort)?;
+        let text = match request_text(
             &self.client,
             reqwest::Method::POST,
-            &chat_url(&self.endpoint),
+            &url,
             self.api_key.as_deref(),
             Some(&self.session_id),
-            Some(&value),
+            Some(&body),
         )
-        .await?;
+        .await
+        {
+            Ok(text) => text,
+            Err(e) => {
+                // If an OpenAI-compatible gateway rejects the `reasoning_effort`
+                // field itself, retry once without it.
+                let msg = e.to_string();
+                if reasoning_effort.is_some()
+                    && msg.contains("HTTP 400")
+                    && msg.to_ascii_lowercase().contains("reasoning")
+                {
+                    reasoning_effort = None;
+                    body = self.chat_body(messages, max_tokens, reasoning_effort)?;
+                    request_text(
+                        &self.client,
+                        reqwest::Method::POST,
+                        &url,
+                        self.api_key.as_deref(),
+                        Some(&self.session_id),
+                        Some(&body),
+                    )
+                    .await?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| anyhow!("response missing choices[0].message.content"))?;
         let content = value
@@ -834,7 +888,18 @@ impl LlmSummarizer {
             .filter(|c| !c.is_empty());
         match content {
             Some(c) => Ok(c.to_string()),
-            None => bail!("response missing choices[0].message.content"),
+            None => {
+                // Surface an informative hint when the model stopped on the token
+                // limit (e.g. a reasoning model with no visible content left).
+                let finish = value
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("");
+                if !finish.is_empty() && finish != "stop" {
+                    bail!("response missing choices[0].message.content (finish_reason={finish})");
+                }
+                bail!("response missing choices[0].message.content")
+            }
         }
     }
 }
@@ -1720,6 +1785,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_content_with_length_finish_reports_finish_reason() {
+        let server = MockServer::start(vec![json_response(
+            200,
+            r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"","reasoning_content":"thinking..."}}]}"#,
+        )]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+        let err = s
+            .chat(&[Message::new("user", "hi")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "response missing choices[0].message.content (finish_reason=length)"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_provider_omits_reasoning_effort_and_uses_smaller_budget() {
+        let server = MockServer::start(vec![json_response(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+        )]);
+        let s = LlmSummarizer::for_test("local", &server.url(), "qwen", None);
+        assert_eq!(s.chat(&[Message::new("user", "hi")]).await.unwrap(), "ok");
+        let req = &server.requests()[0];
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["max_tokens"], 1500);
+        assert!(body.get("reasoning_effort").is_none(), "local calls omit reasoning_effort: {body}");
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_rejected_with_400_is_retried_without_it() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+        let server = MockServer::start(vec![
+            json_response(400, r#"{"error":{"message":"unknown field reasoning_effort"}}"#),
+            json_response(200, ok),
+        ]);
+        let s = test_summarizer(&server, "deepseek-v4.1-flash");
+        assert_eq!(s.chat(&[Message::new("user", "hi")]).await.unwrap(), "ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let first: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(first["reasoning_effort"], "none");
+        let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert!(second.get("reasoning_effort").is_none(), "retry must omit reasoning_effort: {second}");
+    }
+
+    #[tokio::test]
     async fn network_error_is_redacted_and_prefixed() {
         let s = LlmSummarizer::for_test(
             "opencode-go",
@@ -1872,7 +1986,10 @@ mod tests {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["model"], "test-model-1");
         assert_eq!(body["temperature"], 0.2);
-        assert_eq!(body["max_tokens"], 700);
+        // OpenCode Go: reasoning disabled so the reasoning model does not spend
+        // the whole budget on hidden thinking, with room for the reply JSON.
+        assert_eq!(body["max_tokens"], 3000);
+        assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["stream"], false);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
