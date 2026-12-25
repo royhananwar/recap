@@ -272,6 +272,14 @@ impl Config {
         if self.general.session_gap_minutes == 0 {
             anyhow::bail!("general.session_gap_minutes must be at least 1");
         }
+        if let Some(host) = &self.collectors.gitlab.host {
+            let h = host.trim();
+            if h.starts_with('-') || h.contains(char::is_whitespace) {
+                anyhow::bail!(
+                    "collectors.gitlab.host must be a bare hostname such as \"gitlab.com\" (got '{host}')"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -398,6 +406,17 @@ mod tests {
     #[test]
     fn rejects_zero_gap() {
         let cfg: Config = toml::from_str("[general]\nsession_gap_minutes = 0\n").unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn gitlab_host_must_be_a_bare_hostname() {
+        let mut cfg = Config::default();
+        cfg.collectors.gitlab.host = Some("gitlab.com".into());
+        assert!(cfg.validate().is_ok());
+        cfg.collectors.gitlab.host = Some("--help".into());
+        assert!(cfg.validate().is_err());
+        cfg.collectors.gitlab.host = Some("gitlab.com --evil".into());
         assert!(cfg.validate().is_err());
     }
 

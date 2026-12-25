@@ -9,7 +9,7 @@
 mod common;
 
 use common::{days_ago, today_utc, TestEnv, FAKE_SECRET};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::process::Output;
 
 /// Run `recap` with `args` and require a zero exit status.
@@ -517,5 +517,222 @@ fn date_argument_and_blank_day() {
     assert_eq!(
         explicit_today, today_cmd,
         "`recap <today>` should match `recap today`"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. GitLab activity via the glab CLI (M3)
+// ---------------------------------------------------------------------------
+
+/// GitLab `/events` fixture: four in-window events for project 42
+/// (`royhananwar/demo-repo`) plus one out-of-window event that must be ignored.
+fn gitlab_events_fixture() -> Value {
+    let today = today_utc().format("%Y-%m-%d").to_string();
+    let yesterday = days_ago(1).format("%Y-%m-%d").to_string();
+    json!([
+        {
+            "id": 9001,
+            "action_name": "pushed to",
+            "target_type": "Project",
+            "target_title": "demo-repo",
+            "project_id": 42,
+            "created_at": format!("{today}T11:00:00.000Z"),
+            "push_data": {
+                "commit_count": 1,
+                "ref": "main",
+                "commit_title": "feat: add billing retry",
+                "commit_to": "abc123def456",
+                "ref_type": "branch",
+                "action": "pushed"
+            }
+        },
+        {
+            "id": 9002,
+            "action_name": "accepted",
+            "target_type": "MergeRequest",
+            "target_iid": 7,
+            "target_title": "Add billing retry",
+            "project_id": 42,
+            "created_at": format!("{today}T11:10:00.000Z")
+        },
+        {
+            "id": 9003,
+            "action_name": "closed",
+            "target_type": "Issue",
+            "target_iid": 3,
+            "target_title": "Fix login redirect",
+            "project_id": 42,
+            "created_at": format!("{today}T11:20:00.000Z")
+        },
+        {
+            "id": 9004,
+            "action_name": "commented",
+            "target_type": "Note",
+            "target_title": "Add billing retry",
+            "project_id": 42,
+            "created_at": format!("{today}T11:30:00.000Z")
+        },
+        {
+            "id": 9005,
+            "action_name": "pushed to",
+            "target_type": "Project",
+            "target_title": "demo-repo",
+            "project_id": 42,
+            "created_at": format!("{yesterday}T11:00:00.000Z"),
+            "push_data": {
+                "commit_count": 1,
+                "ref": "main",
+                "commit_title": "old out of window commit",
+                "commit_to": "deadbeef",
+                "ref_type": "branch",
+                "action": "pushed"
+            }
+        }
+    ])
+}
+
+#[test]
+fn gitlab_activity_appears_with_evidence() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    let args_log = env.enable_fake_gitlab(gitlab_events_fixture(), false);
+
+    let raw = stdout_of(&run_ok(&env, &["today", "--raw"]));
+
+    // GitLab activity is rendered as bullets with commit titles and MR/issue text.
+    assert!(
+        raw.contains("GitLab: pushed to royhananwar/demo-repo:main — feat: add billing retry"),
+        "raw output:\n{raw}"
+    );
+    assert!(raw.contains("GitLab: accepted MR !7: Add billing retry"), "raw output:\n{raw}");
+    assert!(raw.contains("GitLab: closed issue #3: Fix login redirect"), "raw output:\n{raw}");
+    assert!(
+        raw.contains("GitLab: commented on Note: Add billing retry"),
+        "raw output:\n{raw}"
+    );
+    // Evidence lines exist for the GitLab events.
+    assert!(
+        raw.lines().any(|l| l.trim_start().starts_with("- [evt_") && l.contains("gitlab_push")),
+        "missing gitlab evidence line:\n{raw}"
+    );
+    // The out-of-window event is not collected.
+    assert!(!raw.contains("old out of window commit"), "out-of-window event leaked:\n{raw}");
+    assert_eq!(env.event_rows_containing("old out of window commit"), 0);
+
+    // The fake glab was called with the events endpoint and the project lookup.
+    let calls = std::fs::read_to_string(&args_log).expect("glab args log");
+    assert!(calls.contains("events?"), "calls:\n{calls}");
+    assert!(calls.contains("projects/42"), "calls:\n{calls}");
+}
+
+#[test]
+fn gitlab_activity_is_assigned_to_project_by_origin_remote() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    env.enable_fake_gitlab(gitlab_events_fixture(), false);
+
+    let stdout = stdout_of(&run_ok(&env, &["today", "--json"]));
+    let report: Value = serde_json::from_str(&stdout).expect("valid report JSON");
+    let projects = report["projects"].as_array().expect("projects array");
+    let demo = projects
+        .iter()
+        .find(|p| p["project"] == "demo-repo")
+        .unwrap_or_else(|| panic!("demo-repo project missing from report:\n{stdout}"));
+    let completed = demo["completed"].as_array().expect("completed array");
+    let texts: Vec<&str> = completed.iter().filter_map(|b| b["text"].as_str()).collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("GitLab: pushed to royhananwar/demo-repo:main")),
+        "GitLab push bullet not under demo-repo: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| *t == "GitLab: accepted MR !7: Add billing retry"),
+        "GitLab MR bullet not under demo-repo: {texts:?}"
+    );
+    // Every GitLab bullet carries its event id as evidence.
+    for bullet in completed {
+        if bullet["text"].as_str().unwrap_or("").starts_with("GitLab: ") {
+            let ids = bullet["event_ids"].as_array().expect("event_ids");
+            assert_eq!(ids.len(), 1, "expected one evidence id per activity bullet");
+            assert!(ids[0].as_str().unwrap_or("").starts_with("evt_"));
+            assert!(!bullet["session_ids"].as_array().expect("session_ids").is_empty());
+        }
+    }
+    // Nothing GitLab-shaped leaked into Unassigned.
+    if let Some(unassigned) = projects.iter().find(|p| p["project"] == "Unassigned") {
+        let texts: Vec<&str> = unassigned["completed"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            !texts.iter().any(|t| t.starts_with("GitLab: ")),
+            "GitLab bullet landed in Unassigned: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn gitlab_rerun_is_idempotent() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    env.enable_fake_gitlab(gitlab_events_fixture(), false);
+
+    let first = stdout_of(&run_ok(&env, &["today", "--raw"]));
+    let count_after_first = env.event_count();
+    let second = stdout_of(&run_ok(&env, &["today", "--raw"]));
+    let count_after_second = env.event_count();
+
+    assert_eq!(first, second, "`recap today --raw` must be stable across runs");
+    assert_eq!(count_after_second, count_after_first, "rerun must not duplicate events");
+    // Four in-window GitLab events are stored exactly once each
+    // (the out-of-window event with id 9005 is not collected).
+    assert_eq!(env.event_count_for_source("gitlab"), 4);
+}
+
+#[test]
+fn gitlab_failure_is_isolated() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    env.enable_fake_gitlab(json!([]), true);
+
+    let output = run_ok(&env, &["today"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+
+    assert!(
+        stderr.contains("warning: gitlab:"),
+        "expected isolated gitlab warning, stderr:\n{stderr}"
+    );
+    // Other sources still produce a report (git commit + Claude session).
+    assert!(stdout.contains("demo-repo"), "report missing other sources:\n{stdout}");
+    assert!(
+        stdout.contains("feat: add billing retry") || stdout.contains("Fix the login redirect"),
+        "report should still contain local activity:\n{stdout}"
+    );
+    // Doctor still works and reports GitLab as enabled.
+    let doctor = stdout_of(&run_ok(&env, &["doctor"]));
+    assert!(doctor.contains("GitLab:"), "doctor:\n{doctor}");
+    assert!(doctor.contains("enabled: true"), "doctor:\n{doctor}");
+}
+
+#[test]
+fn gitlab_is_disabled_by_default_in_doctor() {
+    let env = TestEnv::new();
+    let doctor = stdout_of(&run_ok(&env, &["doctor"]));
+    assert!(doctor.contains("GitLab:"), "doctor:\n{doctor}");
+    let section = doctor
+        .split("GitLab:")
+        .nth(1)
+        .and_then(|rest| rest.split("Git:").next())
+        .unwrap_or("");
+    assert!(
+        section.contains("enabled: false"),
+        "GitLab must be opt-in by default, doctor section:\n{section}"
     );
 }

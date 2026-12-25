@@ -14,6 +14,7 @@
 
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
@@ -382,6 +383,63 @@ enabled = false
         .expect("insert text part");
     }
 
+    // ------------------------------------------------------------ fake glab
+
+    /// Add an `origin` remote to a git repo fixture.
+    pub fn set_origin(&self, repo: &Path, url: &str) {
+        run_git(repo, &["remote", "add", "origin", url]).expect("add origin remote");
+    }
+
+    /// Enable the GitLab collector with a fake `glab` shim (no network).
+    ///
+    /// - `events` is returned for `events?...` calls.
+    /// - `projects/42` returns `path_with_namespace = royhananwar/demo-repo`;
+    ///   other project ids fail (the collector falls back to `target_title`).
+    /// - every invocation's arguments are appended to `<root>/glab_args.log`.
+    /// - when `fail` is true the shim exits 1 with an error on stderr.
+    ///
+    /// Returns the path of the args log.
+    pub fn enable_fake_gitlab(&self, events: Value, fail: bool) -> PathBuf {
+        let events_path = self.root().join("gitlab_events.json");
+        fs::write(&events_path, events.to_string()).expect("write gitlab events fixture");
+        let project_path = self.root().join("gitlab_project.json");
+        fs::write(
+            &project_path,
+            r#"{"path_with_namespace":"royhananwar/demo-repo","web_url":"https://gitlab.com/royhananwar/demo-repo"}"#,
+        )
+        .expect("write gitlab project fixture");
+        let args_log = self.root().join("glab_args.log");
+        let script = self.root().join("fake-glab.sh");
+        let body = if fail {
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'not logged in to gitlab' >&2\nexit 1\n",
+                args_log.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nendpoint=\"\"\nfor a in \"$@\"; do endpoint=\"$a\"; done\ncase \"$endpoint\" in\n  events\\?*) cat '{}' ;;\n  projects/42) cat '{}' ;;\n  *) echo \"unexpected endpoint: $endpoint\" >&2; exit 2 ;;\nesac\n",
+                args_log.display(),
+                events_path.display(),
+                project_path.display()
+            )
+        };
+        fs::write(&script, body).expect("write fake glab script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake glab script");
+        }
+        let cfg_path = self.config_dir.join("config.toml");
+        let mut cfg = fs::read_to_string(&cfg_path).expect("read config");
+        cfg.push_str(&format!(
+            "\n[collectors.gitlab]\nenabled = true\nbinary = \"{}\"\n",
+            script.display()
+        ));
+        fs::write(&cfg_path, cfg).expect("append gitlab config");
+        args_log
+    }
+
     // ------------------------------------------------------------- DB checks
 
     /// Total number of rows in the `events` table.
@@ -389,6 +447,17 @@ enabled = false
         let conn = Connection::open(self.db_path()).expect("open recap db");
         conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .expect("count events")
+    }
+
+    /// Number of `events` rows from a given source (e.g. "gitlab").
+    pub fn event_count_for_source(&self, source: &str) -> i64 {
+        let conn = Connection::open(self.db_path()).expect("open recap db");
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE source = ?1",
+            params![source],
+            |row| row.get(0),
+        )
+        .expect("count events by source")
     }
 
     /// Number of `events` rows with the given id (0 or 1).
