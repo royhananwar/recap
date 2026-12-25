@@ -175,6 +175,29 @@ pub fn run(cfg: &Config, cfg_path: &Path, cfg_created: bool, db: &Db) -> Result<
     println!("  history path: {}", cfg.chrome_history_path().display());
 
     println!();
+    println!("LLM summarizer:");
+    let provider = cfg.summarizer.provider.trim();
+    println!(
+        "  provider: {}",
+        if provider.is_empty() {
+            "deterministic"
+        } else {
+            provider
+        }
+    );
+    let model = cfg
+        .summarizer
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| crate::summarize::llm::OPENCODE_GO_DEFAULT_MODEL.to_string());
+    println!("  model: {model}");
+    let key_label = crate::summarize::llm::resolve_api_key(cfg)
+        .map(|info| info.source.label())
+        .unwrap_or_else(|| "not found (deterministic fallback)".to_string());
+    println!("  api key: {key_label}");
+
+    println!();
     println!("Collector state:");
     let states = db.collector_states()?;
     if states.is_empty() {
