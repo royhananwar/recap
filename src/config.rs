@@ -44,10 +44,13 @@ enabled = true
 scan_roots = ["~/Code", "~/Projects"]
 
 [summarizer]
+# deterministic | disabled | opencode-go | local (any OpenAI-compatible endpoint)
 provider = "deterministic"
-endpoint = "http://localhost:11434/v1"
-model = "qwen2.5-coder"
+# `recap llm connect` sets provider/endpoint/model for OpenCode Go for you.
+endpoint = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
 fallback = "deterministic"
+# api_key_env = "OPENCODE_API_KEY"
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -206,15 +209,19 @@ pub struct SummarizerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub fallback: String,
+    /// Env var holding the API key for `opencode-go` / `local` (defaults to `OPENCODE_API_KEY` for Go).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 impl Default for SummarizerConfig {
     fn default() -> Self {
         Self {
             provider: "deterministic".to_string(),
-            endpoint: Some("http://localhost:11434/v1".to_string()),
-            model: Some("qwen2.5-coder".to_string()),
+            endpoint: Some("https://opencode.ai/inference/go/openai/v1".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
             fallback: "deterministic".to_string(),
+            api_key_env: None,
         }
     }
 }

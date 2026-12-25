@@ -1,6 +1,7 @@
 //! Summarization providers: deterministic (M1-M2) and disabled; LLM arrives in M5.
 
 pub mod deterministic;
+pub mod llm;
 
 use crate::config::Config;
 use crate::models::{Event, Project, Session, SessionSummary};
@@ -31,6 +32,14 @@ pub struct ReportInput {
 #[allow(dead_code)] // summarize_report is consumed by the M5 phrasing provider
 pub trait Summarizer: Send + Sync {
     async fn summarize_session(&self, input: SessionInput) -> Result<SessionSummary>;
+    /// PRD §8.6 trait. `phrase_report` is the M5 phrasing upgrade: an optional
+    /// in-place rewrite of already-built report bullet text (evidence ids and
+    /// structure must stay untouched). Providers that only produce deterministic
+    /// text keep the default (`Ok(false)` = nothing changed).
+    async fn phrase_report(&self, _report: &mut crate::models::DailyReport) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn summarize_report(&self, input: ReportInput) -> Result<String>;
 }
 
@@ -96,8 +105,24 @@ impl Summarizer for DisabledSummarizer {
     }
 }
 
+/// Build the summarizer selected by `[summarizer] provider`.
+///
+/// `force_deterministic` is the `--no-llm` switch: it bypasses any phrasing
+/// provider (including `opencode-go` / `local`) and uses deterministic output.
+pub fn build_summarizer_with(cfg: &Config, force_deterministic: bool) -> Arc<dyn Summarizer> {
+    if force_deterministic {
+        return deterministic::build(cfg);
+    }
+    match cfg.summarizer.provider.trim().to_ascii_lowercase().as_str() {
+        "opencode-go" | "local" | "openai-compatible" => Arc::new(llm::LlmSummarizer::from_config(cfg)),
+        // "deterministic", "disabled" and unknown providers keep the offline behavior.
+        _ => deterministic::build(cfg),
+    }
+}
+
+#[allow(dead_code)]
 pub fn build_summarizer(cfg: &Config) -> Arc<dyn Summarizer> {
-    deterministic::build(cfg)
+    build_summarizer_with(cfg, false)
 }
 
 #[cfg(test)]

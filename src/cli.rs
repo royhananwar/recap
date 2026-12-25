@@ -55,6 +55,11 @@ pub enum Command {
     Doctor,
     /// Print the active configuration
     Config,
+    /// Manage the optional LLM phrasing provider (OpenCode Go)
+    Llm {
+        #[command(subcommand)]
+        command: LlmCommand,
+    },
     /// Weekly report (planned for M4)
     Week,
     /// Standup summary (planned for M4)
@@ -74,6 +79,20 @@ pub enum ProjectCommand {
     Rename { project: String, name: String },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum LlmCommand {
+    /// Store an OpenCode Go API key and enable phrased summaries
+    Connect {
+        /// Model ID to use (default: deepseek-v4.1-flash). Can also be changed later in config.toml.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Show provider, model, key source and OpenCode Go usage limits
+    Status,
+    /// Remove the stored API key and switch back to deterministic summaries
+    Disconnect,
+}
+
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "today",
     "day",
@@ -83,6 +102,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "reindex",
     "doctor",
     "config",
+    "llm",
     "week",
     "standup",
     "export",

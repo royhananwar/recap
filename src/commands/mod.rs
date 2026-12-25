@@ -3,6 +3,7 @@
 pub mod config_cmd;
 pub mod day;
 pub mod doctor;
+pub mod llm;
 pub mod projects;
 pub mod reindex;
 pub mod timeline;
@@ -15,7 +16,7 @@ use crate::models::{DailyReport, Event};
 use crate::pipeline::project::{infer_projects, seed_projects};
 use crate::pipeline::sessionize::sessionize;
 use crate::report::daily::{build_daily_report, render_plain};
-use crate::summarize::{build_summarizer, ReportInput, SessionInput, Summarizer};
+use crate::summarize::{build_summarizer_with, ReportInput, SessionInput, Summarizer};
 use crate::util::{
     format_rfc3339, local_day_start_utc, normalize_path, parse_date, parse_tz,
 };
@@ -253,17 +254,27 @@ pub async fn build_day_report(
             .iter()
             .filter_map(|id| by_id.get(id).cloned())
             .collect();
-        let input = SessionInput {
-            session: session.clone(),
-            events: session_events,
-        };
-        let mut summary = summarizer.summarize_session(input).await?;
-        if let Some(name) = session
+        let project_name = session
             .project_id
             .as_ref()
             .and_then(|id| project_names.get(id))
-        {
-            summary.project = name.clone();
+            .cloned();
+        // Hand the resolved project name to the summarizer (deterministic
+        // outcome fallback + LLM phrasing prompt) before summarizing.
+        let mut session_for_input = session.clone();
+        if let Some(name) = &project_name {
+            session_for_input.summary = Some(crate::models::SessionSummary {
+                project: name.clone(),
+                ..Default::default()
+            });
+        }
+        let input = SessionInput {
+            session: session_for_input,
+            events: session_events,
+        };
+        let mut summary = summarizer.summarize_session(input).await?;
+        if let Some(name) = project_name {
+            summary.project = name;
         } else if summary.project.trim().is_empty() {
             summary.project = "Unassigned".to_string();
         }
@@ -290,7 +301,15 @@ pub async fn build_day_report(
     let date_str = win.date.format("%Y-%m-%d").to_string();
     let projects = db.list_projects()?;
     let is_disabled = cfg.summarizer.provider.eq_ignore_ascii_case("disabled");
-    let model_label = if is_disabled { "disabled" } else { "deterministic" };
+    let model_label = if is_disabled {
+        "disabled"
+    } else {
+        match cfg.summarizer.provider.trim().to_ascii_lowercase().as_str() {
+            "opencode-go" => "opencode-go",
+            "local" | "openai-compatible" => "local",
+            _ => "deterministic",
+        }
+    };
 
     let mut report = if is_disabled {
         // Disabled mode only generates a timeline, phrased by the summarizer.
@@ -313,21 +332,10 @@ pub async fn build_day_report(
         }
     } else {
         let mut built = build_daily_report(&date_str, &win.tz_name, &inputs);
-        // The report's markdown comes from the Summarizer trait, so any future
-        // phrasing provider (M5) plugs in at exactly this point.
-        let markdown = summarizer
-            .summarize_report(ReportInput {
-                date: date_str.clone(),
-                timezone: win.tz_name.clone(),
-                period_start: start_s.clone(),
-                period_end: end_s.clone(),
-                projects: projects.clone(),
-                sessions: inputs.clone(),
-            })
-            .await?;
-        if !markdown.trim().is_empty() {
-            built.markdown = markdown;
-        }
+        // M5: the optional phrasing provider rewrites bullet text in place
+        // (never structure or evidence ids). Any failure keeps deterministic
+        // text, and the default deterministic provider is a no-op here.
+        let _ = summarizer.phrase_report(&mut built).await;
         built
     };
 
@@ -387,6 +395,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             let db = Db::open(&config::db_path())?;
             doctor::run(&cfg, &cfg_path, cfg_created, &db)
         }
+        Some(Command::Llm { command }) => {
+            let cfg_path = config::config_path();
+            match command {
+                crate::cli::LlmCommand::Connect { model } => {
+                    llm::connect(&cfg, &cfg_path, model).await
+                }
+                crate::cli::LlmCommand::Status => llm::status(&cfg).await,
+                crate::cli::LlmCommand::Disconnect => llm::disconnect(&cfg_path),
+            }
+        }
         Some(Command::Projects) => {
             let db = Db::open(&config::db_path())?;
             projects::list_projects(&db, opts.json)
@@ -402,7 +420,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         other => {
             let mut db = Db::open(&config::db_path())?;
-            let summarizer = build_summarizer(&cfg);
+            let summarizer = build_summarizer_with(&cfg, opts.no_llm);
             match other {
                 None | Some(Command::Today) => {
                     let today = today_local(&cfg)?;
@@ -426,6 +444,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 | Some(Command::Doctor)
                 | Some(Command::Projects)
                 | Some(Command::Project { .. })
+                | Some(Command::Llm { .. })
                 | Some(Command::Week)
                 | Some(Command::Standup)
                 | Some(Command::Export { .. }) => unreachable!("handled above"),
