@@ -417,32 +417,6 @@ fn timeline_shows_sessions() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Stubbed future commands
-// ---------------------------------------------------------------------------
-
-#[test]
-fn week_and_standup_are_stubbed() {
-    // Arrange
-    let env = TestEnv::new();
-
-    // Act + Assert
-    for args in [vec!["week"], vec!["standup"], vec!["export"]] {
-        let output = env.cmd(&args).output().expect("run recap");
-        assert!(
-            !output.status.success(),
-            "`recap {}` should exit non-zero",
-            args.join(" ")
-        );
-        let stderr = stderr_of(&output);
-        assert!(
-            stderr.contains("later milestone"),
-            "`recap {}` should mention a later milestone:\n{stderr}",
-            args.join(" ")
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 10. Secret redaction
 // ---------------------------------------------------------------------------
 
