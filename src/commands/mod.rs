@@ -158,6 +158,17 @@ pub async fn collect_window(
         )
         .await?;
     }
+    if cfg.collectors.gitlab.enabled {
+        run_fallible_collector(
+            "gitlab",
+            cfg,
+            &req,
+            collectors::gitlab::collect,
+            db,
+            &mut warnings,
+        )
+        .await?;
+    }
 
     let start_s = format_rfc3339(start);
     let end_s = format_rfc3339(end);

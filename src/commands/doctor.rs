@@ -3,7 +3,7 @@
 use crate::config::{self, Config};
 use crate::db::Db;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 fn count_jsonl_files(dir: &Path) -> usize {
@@ -18,6 +18,56 @@ fn count_jsonl_files(dir: &Path) -> usize {
                 && entry.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
         })
         .count()
+}
+
+/// Locate an executable named `binary` on `$PATH`. Returns the first match.
+fn resolve_on_path(binary: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Resolve the configured GitLab binary: explicit paths are used as-is,
+/// bare names are searched on `$PATH`.
+fn resolve_binary(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') {
+        let path = PathBuf::from(binary);
+        if is_executable(&path) {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        resolve_on_path(binary)
+    }
+}
+
+/// First line of `<binary> --version`, trimmed and capped at 80 characters.
+fn binary_version(path: &Path) -> Option<String> {
+    let out = std::process::Command::new(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return None;
+    }
+    Some(first.chars().take(80).collect())
 }
 
 fn git_version() -> String {
@@ -69,6 +119,36 @@ pub fn run(cfg: &Config, cfg_path: &Path, cfg_created: bool, db: &Db) -> Result<
             );
         }
         None => println!("  db: not found"),
+    }
+
+    println!();
+    println!("GitLab:");
+    let gitlab = &cfg.collectors.gitlab;
+    println!("  enabled: {}", gitlab.enabled);
+    let resolved = resolve_binary(&gitlab.binary);
+    match &resolved {
+        Some(path) => match binary_version(path) {
+            Some(version) => {
+                println!(
+                    "  binary: {} -> {} ({version})",
+                    gitlab.binary,
+                    path.display()
+                );
+            }
+            None => println!("  binary: {} -> {}", gitlab.binary, path.display()),
+        },
+        None => println!("  binary: {} -> not found", gitlab.binary),
+    }
+    println!(
+        "  host: {}",
+        gitlab
+            .host
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or("glab default")
+    );
+    if gitlab.enabled && resolved.is_none() {
+        println!("  note: run 'glab auth login' or fix collectors.gitlab.binary");
     }
 
     println!();
