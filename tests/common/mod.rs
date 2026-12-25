@@ -15,9 +15,16 @@
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration as StdDuration;
 use tempfile::TempDir;
 
 /// A fake OpenAI-style key that matches the project's redaction patterns.
@@ -449,6 +456,21 @@ enabled = false
             .expect("count events")
     }
 
+    /// Append raw TOML to the test config (e.g. a `[summarizer]` section).
+    pub fn append_config(&self, extra: &str) {
+        let cfg_path = self.config_dir.join("config.toml");
+        let mut cfg = fs::read_to_string(&cfg_path).expect("read config");
+        cfg.push('\n');
+        cfg.push_str(extra);
+        cfg.push('\n');
+        fs::write(&cfg_path, cfg).expect("write config");
+    }
+
+    /// Path of the config file (useful to assert what `recap llm connect` wrote).
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
     /// Number of `events` rows from a given source (e.g. "gitlab").
     pub fn event_count_for_source(&self, source: &str) -> i64 {
         let conn = Connection::open(self.db_path()).expect("open recap db");
@@ -483,6 +505,162 @@ enabled = false
         )
         .expect("search events for secret")
     }
+}
+
+// ---------------------------------------------------------------- mock LLM
+
+/// One request received by [`MockLlm`].
+#[derive(Debug, Clone)]
+pub struct MockRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
+
+/// A tiny HTTP/1.1 mock server for the OpenCode Go endpoints (no network, no
+/// external crates). Routes are resolved by the handler on `(path, body)`.
+pub struct MockLlm {
+    port: u16,
+    requests: Arc<Mutex<Vec<MockRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockLlm {
+    pub fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm server");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock listener nonblocking");
+        let port = listener.local_addr().expect("mock addr").port();
+        let requests: Arc<Mutex<Vec<MockRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        let reqs = Arc::clone(&requests);
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => handle_llm_conn(stream, &handler, &reqs),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockLlm {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Base URL to pass as `RECAP_OPENCODE_GO_BASE` (Go-style `.../openai/v1`).
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/openai/v1", self.port)
+    }
+
+    pub fn requests(&self) -> Vec<MockRequest> {
+        self.requests.lock().expect("lock mock requests").clone()
+    }
+
+    pub fn chat_request_count(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/chat/completions"))
+            .count()
+    }
+}
+
+impl Drop for MockLlm {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake the non-blocking accept loop so the thread can exit promptly.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn handle_llm_conn<F>(mut stream: TcpStream, handler: &Arc<F>, reqs: &Arc<Mutex<Vec<MockRequest>>>)
+where
+    F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+{
+    let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                    break pos;
+                }
+            }
+            Err(_) => return,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body_bytes = buf[header_end + 4..].to_vec();
+    while body_bytes.len() < content_length {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    body_bytes.truncate(content_length);
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let (status, resp_body) = handler(&path, &body);
+    reqs.lock().expect("lock mock requests").push(MockRequest {
+        method,
+        path: path.clone(),
+        headers,
+        body,
+    });
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        _ => "Status",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        resp_body.len(),
+        resp_body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 /// Run `git -C repo ...` without global/system config.

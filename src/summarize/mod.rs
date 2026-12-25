@@ -245,6 +245,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.general.timezone = Some("UTC".to_string());
         cfg.summarizer.provider = "local".to_string();
+        // No endpoint → immediate deterministic fallback, no network attempt.
+        cfg.summarizer.endpoint = None;
         let summarizer = build_summarizer(&cfg);
         let s = summarizer
             .summarize_session(SessionInput {

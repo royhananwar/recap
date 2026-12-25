@@ -736,3 +736,372 @@ fn gitlab_is_disabled_by_default_in_doctor() {
         "GitLab must be opt-in by default, doctor section:\n{section}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 12. Optional LLM phrasing via OpenCode Go (M5) — mock server, no network
+// ---------------------------------------------------------------------------
+
+use common::{MockLlm, MockRequest};
+
+/// Handler for a well-behaved fake OpenCode Go API.
+/// - `/v1/usage` → the documented meter shape (30% / 10% / 25%)
+/// - `/v1/models` → a Go model list containing `deepseek-v4.1-flash`
+/// - `/chat/completions` → session rephrase or report bullet rephrase
+fn standard_llm_handler() -> impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static {
+    |path: &str, body: &str| -> (u16, String) {
+        if path.ends_with("/v1/usage") {
+            (
+                200,
+                json!({
+                    "usage": {
+                        "rolling": {"status": "ok", "percent": 30, "resetsAt": "2026-12-25T15:00:00.000Z"},
+                        "weekly": {"status": "ok", "percent": 10, "resetsAt": "2026-12-28T00:00:00.000Z"},
+                        "monthly": {"status": "ok", "percent": 25, "resetsAt": "2027-01-01T00:00:00.000Z"}
+                    }
+                })
+                .to_string(),
+            )
+        } else if path.ends_with("/v1/models") {
+            (
+                200,
+                json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1214", "type": "chat",
+                         "go": {"zdr": true, "training": false, "featured": true}},
+                        {"id": "other-model", "name": "Other Model", "type": "chat",
+                         "go": {"zdr": true, "training": false}}
+                    ]
+                })
+                .to_string(),
+            )
+        } else if path.ends_with("/chat/completions") {
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let user = parsed["messages"]
+                .as_array()
+                .and_then(|m| m.iter().find(|x| x["role"] == "user"))
+                .and_then(|x| x["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let content = if user.contains("\"bullets\"") {
+                let input: Value = serde_json::from_str(&user).unwrap_or(Value::Null);
+                let out: Vec<Value> = input["bullets"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "i": b["i"],
+                            "text": format!("Polished {}", b["text"].as_str().unwrap_or(""))
+                        })
+                    })
+                    .collect();
+                json!({ "bullets": out }).to_string()
+            } else {
+                json!({
+                    "goal": "Shipped demo-repo work",
+                    "outcome": "Completed the planned change and verified it"
+                })
+                .to_string()
+            };
+            (
+                200,
+                json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+                    .to_string(),
+            )
+        } else {
+            (404, json!({"error": {"message": "not found"}}).to_string())
+        }
+    }
+}
+
+/// Configure the summarizer to use the fake Go endpoint with the pinned model.
+fn append_go_summarizer(env: &TestEnv) {
+    env.append_config(
+        r#"[summarizer]
+provider = "opencode-go"
+endpoint = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+fallback = "deterministic"
+"#,
+    );
+}
+
+fn go_env_cmd(env: &TestEnv, mock: &MockLlm, args: &[&str]) -> assert_cmd::Command {
+    let mut cmd = env.cmd(args);
+    cmd.env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env_remove("OPENCODE_API_KEY");
+    cmd
+}
+
+#[test]
+fn llm_status_without_key_shows_deterministic_hint() {
+    let env = TestEnv::new();
+    let out = stdout_of(&run_ok(&env, &["llm", "status"]));
+    assert!(out.contains("LLM phrasing"), "status:\n{out}");
+    assert!(out.contains("provider: deterministic"), "status:\n{out}");
+    assert!(out.contains("api key:  not found"), "status:\n{out}");
+    assert!(out.contains("recap llm connect"), "status:\n{out}");
+}
+
+#[test]
+fn doctor_shows_llm_summarizer_section() {
+    let env = TestEnv::new();
+    let out = stdout_of(&run_ok(&env, &["doctor"]));
+    assert!(out.contains("LLM summarizer:"), "doctor:\n{out}");
+    assert!(out.contains("provider: deterministic"), "doctor:\n{out}");
+    assert!(
+        out.contains("api key: not found (deterministic fallback)"),
+        "doctor:\n{out}"
+    );
+}
+
+#[test]
+fn llm_connect_status_and_disconnect_with_mock_go() {
+    let env = TestEnv::new();
+    let mock = MockLlm::start(standard_llm_handler());
+    let key = "oc_sk_test_fake_key_123";
+
+    // Connect: the key arrives on stdin (piped), not as an argument.
+    let output = go_env_cmd(&env, &mock, &["llm", "connect"])
+        .write_stdin(format!("{key}\n"))
+        .output()
+        .expect("run recap llm connect");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "connect failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("Connected to OpenCode Go"), "stdout:\n{stdout}");
+    assert!(stdout.contains("model:    deepseek-v4.1-flash"), "stdout:\n{stdout}");
+    assert!(stdout.contains("key:      key file"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("usage:    rolling 30% · weekly 10% · monthly 25%"),
+        "stdout:\n{stdout}"
+    );
+
+    // The key is validated against /v1/usage and sent as a bearer token.
+    let reqs = mock.requests();
+    let usage_req = reqs
+        .iter()
+        .find(|r| r.path.ends_with("/v1/usage"))
+        .unwrap_or_else(|| panic!("no usage request: {reqs:?}"));
+    assert_eq!(
+        usage_req.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {key}").as_str())
+    );
+
+    // Config was patched (comments/sections preserved) and never contains the key.
+    let cfg = std::fs::read_to_string(env.config_path()).expect("read config");
+    assert!(cfg.contains("provider = \"opencode-go\""), "config:\n{cfg}");
+    assert!(
+        cfg.contains("endpoint = \"https://opencode.ai/inference/go/openai/v1\""),
+        "config:\n{cfg}"
+    );
+    assert!(cfg.contains("model = \"deepseek-v4.1-flash\""), "config:\n{cfg}");
+    assert!(!cfg.contains(key), "API key leaked into config.toml");
+    assert!(cfg.contains("[collectors.claude_code]"), "config sections lost:\n{cfg}");
+
+    // Key file fallback (Keychain disabled in tests): content + 0600 permissions.
+    let key_file = env.config_dir.join("opencode-go.key");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), key);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Status: provider, model, key source and usage meters.
+    let status = stdout_of(&go_env_cmd(&env, &mock, &["llm", "status"]).output().unwrap());
+    assert!(status.contains("provider: opencode-go"), "status:\n{status}");
+    assert!(status.contains("model:    deepseek-v4.1-flash"), "status:\n{status}");
+    assert!(status.contains("api key:  key file"), "status:\n{status}");
+    assert!(status.contains("rolling 30%"), "status:\n{status}");
+    assert!(!status.contains(key), "API key leaked into status output");
+
+    // Disconnect: removes the key and switches the provider back.
+    let out = run_ok(&env, &["llm", "disconnect"]);
+    assert!(stdout_of(&out).contains("Disconnected: removed the stored OpenCode Go key."));
+    assert!(!key_file.exists(), "key file should be deleted");
+    let cfg = std::fs::read_to_string(env.config_path()).expect("read config");
+    assert!(cfg.contains("provider = \"deterministic\""), "config:\n{cfg}");
+    let status = stdout_of(&run_ok(&env, &["llm", "status"]));
+    assert!(status.contains("provider: deterministic"), "status:\n{status}");
+    assert!(status.contains("recap llm connect"), "status:\n{status}");
+}
+
+#[test]
+fn llm_connect_rejects_bad_key_and_unknown_model() {
+    // Rejected key: /v1/usage returns 401.
+    let env = TestEnv::new();
+    let reject = |path: &str, _body: &str| -> (u16, String) {
+        if path.ends_with("/v1/usage") {
+            (
+                401,
+                json!({"error": {"type": "authentication_error", "message": "Invalid API key"}})
+                    .to_string(),
+            )
+        } else {
+            (200, json!({"object": "list", "data": []}).to_string())
+        }
+    };
+    let mock = MockLlm::start(reject);
+    let output = go_env_cmd(&env, &mock, &["llm", "connect"])
+        .write_stdin("oc_sk_bad_key\n")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "bad key must fail");
+    assert!(stderr.contains("rejected"), "stderr:\n{stderr}");
+    assert!(!env.config_dir.join("opencode-go.key").exists());
+    let cfg = std::fs::read_to_string(env.config_path()).unwrap();
+    assert!(!cfg.contains("opencode-go"), "config must be unchanged:\n{cfg}");
+
+    // Unknown model: the live model list wins, nothing is stored.
+    let env = TestEnv::new();
+    let mock = MockLlm::start(standard_llm_handler());
+    let output = go_env_cmd(&env, &mock, &["llm", "connect", "--model", "nope"])
+        .write_stdin("oc_sk_test_fake_key_123\n")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "unknown model must fail");
+    assert!(stderr.contains("not offered"), "stderr:\n{stderr}");
+    assert!(!env.config_dir.join("opencode-go.key").exists());
+
+    // Explicit override of a model that IS offered is honored and written to config.
+    let output = go_env_cmd(&env, &mock, &["llm", "connect", "--model", "other-model"])
+        .write_stdin("oc_sk_test_fake_key_123\n")
+        .output()
+        .unwrap();
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "stdout:\n{stdout}\nstderr:\n{}", stderr_of(&output));
+    assert!(stdout.contains("model:    other-model"), "stdout:\n{stdout}");
+    let cfg = std::fs::read_to_string(env.config_path()).unwrap();
+    assert!(cfg.contains("model = \"other-model\""), "config:\n{cfg}");
+}
+
+#[test]
+fn today_uses_mock_llm_and_preserves_evidence() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let mock = MockLlm::start(standard_llm_handler());
+    let key = "oc_sk_test_fake_key_123";
+
+    let output = env
+        .cmd(&["today", "--raw"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", key)
+        .output()
+        .expect("run recap today");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "today failed:\n{stderr}");
+
+    // Session goals/outcomes and report bullets are phrased by the mock model.
+    assert!(
+        stdout.contains("Polished Shipped demo-repo work — committed 1: feat: add billing retry"),
+        "phrased commit bullet missing:\n{stdout}"
+    );
+    assert!(stdout.contains("Polished Blocked: permission denied"), "phrased loose end missing:\n{stdout}");
+    assert!(!stdout.contains("feat: add billing retry — committed 1"), "deterministic bullet should have been replaced:\n{stdout}");
+
+    // Evidence lines and session ids survive phrasing (raw view still traceable).
+    assert!(
+        stdout.lines().any(|l| l.trim_start().starts_with("- [evt_") && l.contains("git_commit")),
+        "evidence lines missing:\n{stdout}"
+    );
+    let blocked_line = stdout
+        .lines()
+        .find(|l| l.contains("Polished Blocked"))
+        .unwrap_or("");
+    assert!(
+        blocked_line.rfind('[').map(|i| &blocked_line[i..]).map(|t| t.starts_with('[') && t.len() > 2).unwrap_or(false),
+        "session id tag missing:\n{stdout}"
+    );
+
+    // Request shape: 2 sessions + 1 report phrasing, with Go-required headers.
+    let chats: Vec<MockRequest> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .collect();
+    assert_eq!(chats.len(), 3, "expected 2 session + 1 report calls");
+    for req in &chats {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {key}").as_str()),
+            "bearer auth header"
+        );
+        let session = req.headers.get("x-opencode-session").expect("x-opencode-session header");
+        assert!(session.starts_with("ses_recap_"), "session header: {session}");
+        let ua = req.headers.get("user-agent").expect("user-agent header");
+        assert!(ua.starts_with("recap/"), "user-agent: {ua}");
+        assert!(req.body.contains("\"model\":\"deepseek-v4.1-flash\""), "model in body: {}", req.body);
+    }
+    assert!(chats.iter().any(|r| r.body.contains("bullets")), "report phrasing request missing");
+    // Request bodies only contain structured summary fields, never raw event payloads.
+    for req in &chats {
+        assert!(!req.body.contains("payload_json"), "raw payload leaked into request");
+    }
+}
+
+#[test]
+fn no_llm_skips_the_provider() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let mock = MockLlm::start(standard_llm_handler());
+
+    let output = env
+        .cmd(&["today", "--no-llm"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", "oc_sk_test_fake_key_123")
+        .output()
+        .expect("run recap today --no-llm");
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "stderr:\n{}", stderr_of(&output));
+    assert_eq!(mock.requests().len(), 0, "--no-llm must not call the LLM provider");
+    assert!(stdout.contains("feat: add billing retry — committed 1"), "deterministic bullet missing:\n{stdout}");
+    assert!(!stdout.contains("Polished"), "LLM phrasing must be bypassed:\n{stdout}");
+}
+
+#[test]
+fn llm_http_failure_falls_back_to_deterministic() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let failing = |_path: &str, _body: &str| -> (u16, String) {
+        (500, json!({"error": {"message": "upstream down"}}).to_string())
+    };
+    let mock = MockLlm::start(failing);
+
+    let output = env
+        .cmd(&["today"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", "oc_sk_test_fake_key_123")
+        .output()
+        .expect("run recap today");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "LLM failure must not fail the command:\n{stderr}");
+    assert!(
+        stderr.contains("warning: llm:") && stderr.contains("HTTP 500"),
+        "expected one llm fallback warning, stderr:\n{stderr}"
+    );
+    // One warning per failure category (session summaries, report bullets),
+    // not one per session.
+    assert_eq!(stderr.matches("warning: llm:").count(), 2, "stderr:\n{stderr}");
+    assert!(stdout.contains("feat: add billing retry — committed 1"), "deterministic bullet missing:\n{stdout}");
+    assert!(!stdout.contains("Polished"), "no phrased text expected:\n{stdout}");
+    assert_eq!(mock.chat_request_count(), 3, "2 sessions + 1 report attempt");
+    assert!(!stderr.contains("oc_sk_test_fake_key_123"), "API key leaked into stderr");
+}
