@@ -1,10 +1,9 @@
 //! Daily report builder + plain/raw renderers.
 
 use crate::models::{DailyReport, Event, ProjectReport, ReportBullet};
+use crate::summarize::deterministic::{is_subagent_event, session_title, truncate_words};
 use crate::summarize::SessionInput;
-use crate::util::{
-    local_hhmm, now_rfc3339, one_line, parse_tz, redact_secrets, short_id, truncate_chars,
-};
+use crate::util::{local_hhmm, now_rfc3339, one_line, parse_tz, redact_secrets, short_id};
 use chrono_tz::Tz;
 use std::collections::{HashMap, HashSet};
 
@@ -102,11 +101,26 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
     let events = &input.events;
     let sid = session.id.as_str();
 
+    // Trivial sessions (no prompt, commit, assistant text, or edit — e.g. a
+    // lone failed glob or a few file reads) contribute nothing to the report.
+    let trivial = !events.iter().any(|e| {
+        matches!(
+            e.kind.as_str(),
+            "prompt" | "git_commit" | "assistant_text" | "file_write"
+        )
+    });
+    if trivial {
+        return SessionBullets {
+            completed: Vec::new(),
+            in_progress: Vec::new(),
+            loose_ends: Vec::new(),
+        };
+    }
+
     let commits: Vec<&Event> = events.iter().filter(|e| e.kind == "git_commit").collect();
     let statuses: Vec<&Event> = events.iter().filter(|e| e.kind == "git_status").collect();
     let writes: Vec<&Event> = events.iter().filter(|e| e.kind == "file_write").collect();
     let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
-    let errors: Vec<&Event> = events.iter().filter(|e| e.kind == "tool_error").collect();
     let prompts: Vec<&Event> = events.iter().filter(|e| e.kind == "prompt").collect();
 
     let summary = session.summary.clone().unwrap_or_default();
@@ -115,11 +129,14 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         let from_summary = summary.goal.trim();
         let raw = if !from_summary.is_empty() {
             from_summary.to_string()
-        } else if let Some(t) = prompts.iter().find_map(|e| prompt_text(e)) {
-            truncate_chars(
-                &one_line(&redact_secrets(&first_line(&t))),
-                160,
-            )
+        } else if let Some(title) = session_title(events) {
+            title
+        } else if let Some(t) = prompts
+            .iter()
+            .filter(|e| !is_subagent_event(e))
+            .find_map(|e| prompt_text(e))
+        {
+            truncate_words(&one_line(&redact_secrets(&first_line(&t))), 160)
         } else {
             "Worked on session".to_string()
         };
@@ -139,13 +156,18 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         .filter(|q| !q.is_empty())
         .collect();
 
-    let first_prompt_id = prompts.first().map(|e| e.id.clone());
+    let first_prompt_id = prompts
+        .iter()
+        .find(|e| !is_subagent_event(e))
+        .or_else(|| prompts.first())
+        .map(|e| e.id.clone());
 
     // ---- Completed ----
     let mut completed = Vec::new();
     // Edit-only sessions have no completion signal (no commit, no final
-    // assistant text), so they are reported as in-progress instead.
-    if !commits.is_empty() || (!texts.is_empty() && errors.is_empty()) {
+    // assistant text), so they are reported as in-progress instead. A session
+    // with unrecovered blockers is not reported as completed.
+    if !commits.is_empty() || (!texts.is_empty() && blockers.is_empty()) {
         if !commits.is_empty() {
             let subjects: Vec<String> = commits
                 .iter()
@@ -163,7 +185,7 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
                     subjects.join("; ")
                 )
             };
-            let text = truncate_chars(&redact_secrets(&raw), 180);
+            let text = truncate_words(&one_line(&redact_secrets(&raw)), 180);
             let ev = evidence(events, |e| {
                 e.kind == "git_commit" || Some(&e.id) == first_prompt_id.as_ref()
             });
@@ -176,59 +198,41 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
             {
                 goal.clone()
             } else {
-                format!("{} — {}", goal, truncate_chars(&outcome_first, 140))
+                format!("{} — {}", goal, truncate_words(&outcome_first, 140))
             };
             let ev = evidence(events, |e| {
                 e.kind == "assistant_text"
                     || e.kind == "file_write"
                     || Some(&e.id) == first_prompt_id.as_ref()
             });
-            completed.push(make_bullet(&truncate_chars(&text, 200), sid, ev));
+            completed.push(make_bullet(&truncate_words(&text, 200), sid, ev));
         }
     }
 
     // ---- In progress ----
+    // Blockers live only in Loose ends, never here.
     let mut in_progress = Vec::new();
     let pure_edits = commits.is_empty() && texts.is_empty() && !writes.is_empty();
-    if !statuses.is_empty() || !errors.is_empty() || pure_edits {
-        if let Some(st) = statuses.last() {
-            let files_len = st
-                .payload()
-                .get("files")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len());
-            let text = match files_len {
-                Some(n) if n > 0 => format!("Uncommitted changes in {} files", n),
-                _ => match title_of(st) {
-                    Some(t) => t,
-                    None => "Uncommitted changes".to_string(),
-                },
-            };
-            let ev = evidence(events, |e| e.kind == "git_status");
-            in_progress.push(make_bullet(&text, sid, ev));
-        } else if !errors.is_empty() {
-            let reason = blockers
-                .first()
-                .cloned()
-                .or_else(|| {
-                    errors
-                        .first()
-                        .and_then(|e| title_of(e))
-                        .map(|t| first_line(&t))
-                })
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| "tool error".to_string());
-            let text = truncate_chars(
-                &format!("Blocked: {}", one_line(&redact_secrets(&reason))),
-                160,
-            );
-            let ev = evidence(events, |e| e.kind == "tool_error");
-            in_progress.push(make_bullet(&text, sid, ev));
-        } else if pure_edits {
-            let text = format!("In progress: {}", goal);
-            let ev = evidence(events, |e| e.kind == "prompt" || e.kind == "file_write");
-            in_progress.push(make_bullet(&text, sid, ev));
-        }
+    if let Some(st) = statuses.last() {
+        let files_len = st
+            .payload()
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len());
+        let text = match files_len {
+            Some(1) => "Uncommitted changes in 1 file".to_string(),
+            Some(n) if n > 1 => format!("Uncommitted changes in {} files", n),
+            _ => match title_of(st) {
+                Some(t) => t,
+                None => "Uncommitted changes".to_string(),
+            },
+        };
+        let ev = evidence(events, |e| e.kind == "git_status");
+        in_progress.push(make_bullet(&text, sid, ev));
+    } else if pure_edits {
+        let text = format!("In progress: {}", goal);
+        let ev = evidence(events, |e| e.kind == "prompt" || e.kind == "file_write");
+        in_progress.push(make_bullet(&text, sid, ev));
     }
 
     // ---- Loose ends ----
@@ -238,7 +242,7 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         if b.is_empty() {
             continue;
         }
-        let text = truncate_chars(&format!("Blocked: {}", b), 160);
+        let text = truncate_words(&format!("Blocked: {}", b), 160);
         let ev = evidence(events, |e| {
             e.kind == "tool_error" || Some(&e.id) == first_prompt_id.as_ref()
         });
@@ -246,6 +250,7 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
     }
     let question_prompt_ids: HashSet<String> = prompts
         .iter()
+        .filter(|e| !is_subagent_event(e))
         .filter(|e| {
             prompt_text(e)
                 .map(|t| t.contains('?'))
@@ -258,7 +263,7 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
         if q.is_empty() {
             continue;
         }
-        let text = truncate_chars(&format!("Open: {}", q), 160);
+        let text = truncate_words(&format!("Open: {}", q), 120);
         let ev = if question_prompt_ids.is_empty() {
             evidence(events, |e| e.kind == "prompt")
         } else {
@@ -285,7 +290,7 @@ pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput])
 
     let mut built: Vec<(ProjectReport, usize)> = Vec::new();
     for (project, group) in groups {
-        let count = group.len();
+        let mut count = 0usize;
         let mut pr = ProjectReport {
             project,
             completed: Vec::new(),
@@ -294,11 +299,18 @@ pub fn build_daily_report(date: &str, timezone: &str, sessions: &[SessionInput])
         };
         for input in group {
             let b = session_bullets(input);
+            // Trivial / empty sessions do not contribute a project section or count.
+            if b.completed.is_empty() && b.in_progress.is_empty() && b.loose_ends.is_empty() {
+                continue;
+            }
+            count += 1;
             pr.completed.extend(b.completed);
             pr.in_progress.extend(b.in_progress);
             pr.loose_ends.extend(b.loose_ends);
         }
-        built.push((pr, count));
+        if count > 0 {
+            built.push((pr, count));
+        }
     }
 
     // Order: projects with a completed bullet first, then session count desc,
@@ -650,11 +662,13 @@ mod tests {
         let input = error_question_session();
         let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
         let p = &report.projects[0];
-        // No completed bullet because the session has errors.
+        // No completed bullet because the session has blockers and no completion signal.
         assert!(p.completed.is_empty());
+        // In progress only carries the pure-edit bullet, never the blocker.
         assert_eq!(p.in_progress.len(), 1);
-        assert_eq!(p.in_progress[0].text, "Blocked: permission denied");
-        assert_eq!(p.in_progress[0].event_ids, vec!["evt_e1"]);
+        assert_eq!(p.in_progress[0].text, "In progress: Why does auth fail?");
+        assert_eq!(p.in_progress[0].event_ids, vec!["evt_p4", "evt_w5"]);
+        assert!(!p.in_progress.iter().any(|b| b.text.starts_with("Blocked:")));
         assert_eq!(p.loose_ends.len(), 2);
         assert_eq!(p.loose_ends[0].text, "Blocked: permission denied");
         assert_eq!(
@@ -726,7 +740,14 @@ mod tests {
     fn projects_order_completed_first_then_count_then_name() {
         let mut no_complete = SessionInput {
             session: mk_session("ses_n1", Some("p_none"), summary("alpha", "Only notes", "Worked on alpha")),
-            events: vec![],
+            events: vec![mk_event(
+                "evt_n1",
+                "prompt",
+                "Only notes",
+                "2026-12-25T02:00:00Z",
+                json!({}),
+                Some("p_none"),
+            )],
         };
         no_complete.session.summary.as_mut().unwrap().blockers = vec!["stuck".to_string()];
         let mut no_complete2 = no_complete.clone();
@@ -756,17 +777,30 @@ mod tests {
 
     #[test]
     fn projects_order_ties_put_unassigned_last() {
+        let prompt_and_text = |id: &str, title: &str, project: Option<&str>| {
+            vec![
+                mk_event(id, "prompt", title, "2026-12-25T02:00:00Z", json!({}), project),
+                mk_event(
+                    &format!("{id}_t"),
+                    "assistant_text",
+                    "Done",
+                    "2026-12-25T02:01:00Z",
+                    json!({}),
+                    project,
+                ),
+            ]
+        };
         let s1 = SessionInput {
             session: mk_session("ses_1", Some("p1"), summary("zeta", "Do z", "Worked on zeta")),
-            events: vec![mk_event("evt_1", "prompt", "Do z", "2026-12-25T02:00:00Z", json!({}), Some("p1"))],
+            events: prompt_and_text("evt_1", "Do z", Some("p1")),
         };
         let s2 = SessionInput {
             session: mk_session("ses_2", None, summary("ignored", "Do a", "Worked on a")),
-            events: vec![mk_event("evt_2", "prompt", "Do a", "2026-12-25T02:00:00Z", json!({}), None)],
+            events: prompt_and_text("evt_2", "Do a", None),
         };
         let s3 = SessionInput {
             session: mk_session("ses_3", Some("p3"), summary("alpha", "Do b", "Worked on b")),
-            events: vec![mk_event("evt_3", "prompt", "Do b", "2026-12-25T02:00:00Z", json!({}), Some("p3"))],
+            events: prompt_and_text("evt_3", "Do b", Some("p3")),
         };
         let report = build_daily_report("2026-12-25", "UTC", &[s1, s2, s3]);
         let names: Vec<&str> = report.projects.iter().map(|p| p.project.as_str()).collect();
@@ -775,11 +809,11 @@ mod tests {
         // Same session count, completed-first tiebreak.
         let s4 = SessionInput {
             session: mk_session("ses_4", Some("p4"), summary("beta", "Do c", "Worked on c")),
-            events: vec![],
+            events: prompt_and_text("evt_4", "Do c", Some("p4")),
         };
         let s5 = SessionInput {
             session: mk_session("ses_5", Some("p5"), summary("delta", "Do d", "Worked on d")),
-            events: vec![],
+            events: prompt_and_text("evt_5", "Do d", Some("p5")),
         };
         let report2 = build_daily_report("2026-12-25", "UTC", &[s4, s5]);
         assert_eq!(report2.projects.len(), 2);
@@ -833,7 +867,7 @@ mod tests {
             "## beta\n",
             "\n",
             "### In progress\n",
-            "- Blocked: permission denied [dddd7777]\n",
+            "- In progress: Why does auth fail? [dddd7777]\n",
             "\n",
             "### Loose ends\n",
             "- Blocked: permission denied [dddd7777]\n",
@@ -971,5 +1005,176 @@ mod tests {
         let text = &report.projects[0].completed[0].text;
         assert!(!text.contains("abcdefghijklmnop"), "{text}");
         assert!(text.contains("[REDACTED]"), "{text}");
+    }
+
+    #[test]
+    fn trivial_sessions_are_skipped_entirely() {
+        let mut error_summary = summary("ghost", "Run glob", "Worked on ghost");
+        error_summary.blockers = vec!["glob failed".to_string()];
+        let error_only = SessionInput {
+            session: mk_session("ses_t1", Some("p_t1"), error_summary),
+            events: vec![mk_event(
+                "evt_t1",
+                "tool_error",
+                "glob failed",
+                "2026-12-25T07:00:00Z",
+                json!({}),
+                Some("p_t1"),
+            )],
+        };
+        let reads_only = SessionInput {
+            session: mk_session("ses_t2", Some("p_t2"), summary("ghost2", "Read files", "Worked on ghost2")),
+            events: vec![mk_event(
+                "evt_t2",
+                "file_read",
+                "/repo/a.rs",
+                "2026-12-25T07:10:00Z",
+                json!({"file_path": "/repo/a.rs"}),
+                Some("p_t2"),
+            )],
+        };
+        let status_only = SessionInput {
+            session: mk_session("ses_t3", Some("p_t3"), summary("ghost3", "Check status", "Worked on ghost3")),
+            events: vec![mk_event(
+                "evt_t3",
+                "git_status",
+                "Uncommitted changes in 1 file",
+                "2026-12-25T07:20:00Z",
+                json!({"files": ["a.rs"]}),
+                Some("p_t3"),
+            )],
+        };
+
+        // Only trivial sessions → no projects and the no-activity line.
+        let report = build_daily_report(
+            "2026-12-25",
+            "UTC",
+            &[error_only.clone(), reads_only.clone(), status_only.clone()],
+        );
+        assert!(report.projects.is_empty());
+        assert_eq!(
+            report.markdown,
+            "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+        );
+
+        // Trivial sessions are not counted or shown alongside real ones.
+        let report = build_daily_report(
+            "2026-12-25",
+            "UTC",
+            &[commit_session(), error_only, reads_only, status_only],
+        );
+        let names: Vec<&str> = report.projects.iter().map(|p| p.project.as_str()).collect();
+        assert_eq!(names, vec!["acme"]);
+    }
+
+    #[test]
+    fn blocked_bullets_only_appear_in_loose_ends() {
+        let mut s = summary("beta", "Fix auth", "Worked on beta");
+        s.blockers = vec!["permission denied".to_string()];
+        let input = SessionInput {
+            session: mk_session("ses_blk1", Some("p_b"), s),
+            events: vec![
+                mk_event("evt_pb", "prompt", "Fix auth", "2026-12-25T08:00:00Z", json!({}), Some("p_b")),
+                mk_event("evt_eb", "tool_error", "permission denied", "2026-12-25T08:05:00Z", json!({}), Some("p_b")),
+            ],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert!(p.completed.is_empty());
+        assert!(p.in_progress.is_empty());
+        assert_eq!(p.loose_ends.len(), 1);
+        assert_eq!(p.loose_ends[0].text, "Blocked: permission denied");
+        assert_eq!(p.loose_ends[0].event_ids, vec!["evt_pb", "evt_eb"]);
+        assert_eq!(report.markdown.matches("Blocked: permission denied").count(), 1);
+        assert!(!report.markdown.contains("### In progress"));
+    }
+
+    #[test]
+    fn assistant_text_with_blocker_is_not_completed() {
+        let mut s = summary("beta", "Fix auth", "Done");
+        s.blockers = vec!["tests failed".to_string()];
+        let input = SessionInput {
+            session: mk_session("ses_blk2", Some("p_b"), s),
+            events: vec![
+                mk_event("evt_pb2", "prompt", "Fix auth", "2026-12-25T08:00:00Z", json!({}), Some("p_b")),
+                mk_event("evt_tb2", "assistant_text", "Done", "2026-12-25T08:02:00Z", json!({}), Some("p_b")),
+                mk_event("evt_eb2", "tool_error", "tests failed", "2026-12-25T08:05:00Z", json!({}), Some("p_b")),
+            ],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert!(p.completed.is_empty());
+        assert!(p.in_progress.is_empty());
+        assert_eq!(p.loose_ends.len(), 1);
+        assert_eq!(p.loose_ends[0].text, "Blocked: tests failed");
+        assert_eq!(report.markdown.matches("Blocked: tests failed").count(), 1);
+    }
+
+    #[test]
+    fn commit_session_with_blocker_is_completed_and_loose_end() {
+        let mut input = commit_session();
+        input.events.push(mk_event(
+            "evt_err_last",
+            "tool_error",
+            "push rejected",
+            "2026-12-25T02:40:00Z",
+            json!({}),
+            Some("proj_a"),
+        ));
+        input.session.summary.as_mut().unwrap().blockers = vec!["push rejected".to_string()];
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(
+            p.completed[0].text,
+            "Fix the login bug — committed 1: fix: login redirect"
+        );
+        assert!(p.in_progress.is_empty());
+        assert_eq!(p.loose_ends.len(), 1);
+        assert_eq!(p.loose_ends[0].text, "Blocked: push rejected");
+    }
+
+    #[test]
+    fn single_file_status_uses_singular() {
+        let events = vec![
+            mk_event("evt_p_s", "prompt", "Work", "2026-12-25T02:00:00Z", json!({}), Some("p")),
+            mk_event("evt_c_s", "git_commit", "feat: base", "2026-12-25T02:10:00Z", json!({}), Some("p")),
+            mk_event(
+                "evt_s_s",
+                "git_status",
+                "Uncommitted changes in 1 file",
+                "2026-12-25T02:20:00Z",
+                json!({"files": ["a.rs"]}),
+                Some("p"),
+            ),
+        ];
+        let input = SessionInput {
+            session: mk_session("ses_1", Some("p"), summary("acme", "Work", "Committed 1: feat: base")),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        assert_eq!(
+            report.projects[0].in_progress[0].text,
+            "Uncommitted changes in 1 file"
+        );
+    }
+
+    #[test]
+    fn completed_outcome_truncates_at_word_boundary() {
+        let outcome = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega one two three four five six seven eight nine ten";
+        let events = vec![
+            mk_event("evt_p_w", "prompt", "Fix", "2026-12-25T02:00:00Z", json!({}), Some("p")),
+            mk_event("evt_t_w", "assistant_text", outcome, "2026-12-25T02:01:00Z", json!({}), Some("p")),
+        ];
+        let input = SessionInput {
+            session: mk_session("ses_w", Some("p"), summary("acme", "Fix", outcome)),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let text = &report.projects[0].completed[0].text;
+        assert!(text.chars().count() <= 200, "{text}");
+        assert!(text.ends_with('…'), "{text}");
+        let last_word = text.trim_end_matches('…').split_whitespace().last().unwrap();
+        assert!(outcome.split_whitespace().any(|w| w == last_word), "cut word {last_word:?} in {text}");
     }
 }
