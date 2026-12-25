@@ -1,6 +1,9 @@
 //! `recap timeline [--since D] [--until D]`.
+//!
+//! Collects the whole range once, then prints per-day sessions with event and
+//! commit counts (and evidence lines under `--raw`).
 
-use crate::commands::{collect_window, local_day_window, validate_range, QueryOpts};
+use crate::commands::{collect_range, local_day_window, validate_range, QueryOpts};
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Event, Session};
@@ -19,16 +22,25 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         today,
     )?;
 
-    // Resolve the project filter lazily: on a fresh DB the project may only be
-    // seeded by the first day's collection.
-    let mut filter_id: Option<String> = None;
-    let mut filter_resolved = opts.project.is_none();
-    if let Some(name) = opts.project.as_deref() {
-        if let Some(project) = db.find_project(name)? {
-            filter_id = Some(project.id);
-            filter_resolved = true;
-        }
+    let after_until = until
+        .succ_opt()
+        .ok_or_else(|| anyhow::anyhow!("date out of range: {until}"))?;
+    let range_start = local_day_window(since, cfg)?.start_utc;
+    let range_end = local_day_window(after_until, cfg)?.start_utc;
+    let warnings = collect_range(cfg, db, range_start, range_end).await?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
     }
+
+    // Resolve the project filter after collection: on a fresh DB the project may
+    // only have been seeded by this run's collectors.
+    let filter_id: Option<String> = match opts.project.as_deref() {
+        Some(name) => match db.find_project(name)? {
+            Some(project) => Some(project.id),
+            None => anyhow::bail!("project '{name}' not found (try `recap projects`)"),
+        },
+        None => None,
+    };
 
     let mut json_days: Vec<serde_json::Value> = Vec::new();
     let mut printed_any = false;
@@ -36,24 +48,6 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
 
     loop {
         let win = local_day_window(date, cfg)?;
-        let warnings = collect_window(cfg, db, win.start_utc, win.end_utc).await?;
-        for warning in &warnings {
-            eprintln!("warning: {warning}");
-        }
-
-        if !filter_resolved {
-            let name = opts.project.as_deref().unwrap_or_default();
-            match db.find_project(name)? {
-                Some(project) => {
-                    filter_id = Some(project.id);
-                    filter_resolved = true;
-                }
-                None => {
-                    anyhow::bail!("project '{name}' not found (try `recap projects`)");
-                }
-            }
-        }
-
         let start_s = format_rfc3339(win.start_utc);
         let end_s = format_rfc3339(win.end_utc);
         let events = db.events_between(&start_s, &end_s)?;
@@ -81,6 +75,8 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
                     let sess_events = events_in_order(session, &by_id);
                     let project = project_label(session, &names);
                     let goal = session_goal(&sess_events);
+                    let event_count = session.event_ids.len();
+                    let commit_count = commit_count(&sess_events);
                     let events_json: Vec<serde_json::Value> = sess_events
                         .iter()
                         .map(|ev| {
@@ -101,6 +97,8 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
                         "goal": goal,
                         "event_ids": session.event_ids,
                         "events": events_json,
+                        "event_count": event_count,
+                        "commit_count": commit_count,
                     })
                 })
                 .collect();
@@ -117,12 +115,16 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
                 let goal = session_goal(&sess_events);
                 let start = local_hhmm(&session.started_at, win.tz);
                 let end = local_hhmm(&session.ended_at, win.tz);
+                let event_count = session.event_ids.len();
+                let commits = commit_count(&sess_events);
                 println!(
-                    "{}–{}  {}  {}  [{}]",
+                    "{}–{}  {}  {}  ({} events, {} commits)  [{}]",
                     start,
                     end,
                     project,
                     goal,
+                    event_count,
+                    commits,
                     short_id(&session.id)
                 );
                 if opts.raw {
@@ -163,6 +165,11 @@ fn events_in_order(session: &Session, by_id: &HashMap<String, Event>) -> Vec<Eve
         .iter()
         .filter_map(|id| by_id.get(id).cloned())
         .collect()
+}
+
+/// Number of commit events in a session.
+fn commit_count(events: &[Event]) -> usize {
+    events.iter().filter(|e| e.kind == "git_commit").count()
 }
 
 fn project_label(session: &Session, names: &HashMap<String, String>) -> String {
