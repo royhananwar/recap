@@ -55,7 +55,9 @@ recap doctor                    # resolved source paths, DB status, collector st
 recap config                    # effective configuration
 ```
 
-Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--since <date>`, `--until <date>`.
+Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--verbose` (`-v`), `--since <date>`, `--until <date>`.
+
+`--verbose` prints what the LLM phrasing provider is doing on stderr (stdout stays the clean report): the provider/model/endpoint header, each session phrasing request with its goal preview and elapsed time, the report phrasing call and how many bullets were rephrased, repair retries, and the exact fallback reason when a call fails. When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider).
 
 `[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
 
@@ -66,6 +68,7 @@ recap llm connect                 # paste your key (hidden input; piped input wo
 recap llm status                  # provider, model, key source, Go usage meters (5h / weekly / monthly)
 recap today                       # phrased summaries (deterministic text if anything fails)
 recap today --no-llm              # force deterministic output for this run
+recap today --verbose             # show LLM activity on stderr (provider, per-call timings, fallbacks)
 recap llm disconnect              # remove the stored key, back to deterministic
 ```
 

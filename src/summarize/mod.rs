@@ -109,20 +109,26 @@ impl Summarizer for DisabledSummarizer {
 ///
 /// `force_deterministic` is the `--no-llm` switch: it bypasses any phrasing
 /// provider (including `opencode-go` / `local`) and uses deterministic output.
-pub fn build_summarizer_with(cfg: &Config, force_deterministic: bool) -> Arc<dyn Summarizer> {
+pub fn build_summarizer_with(
+    cfg: &Config,
+    force_deterministic: bool,
+    verbose: bool,
+) -> Arc<dyn Summarizer> {
     if force_deterministic {
         return deterministic::build(cfg);
     }
     match cfg.summarizer.provider.trim().to_ascii_lowercase().as_str() {
-        "opencode-go" | "local" | "openai-compatible" => Arc::new(llm::LlmSummarizer::from_config(cfg)),
+        "opencode-go" | "local" | "openai-compatible" => {
+            Arc::new(llm::LlmSummarizer::from_config_verbose(cfg, verbose))
+        }
         // "deterministic", "disabled" and unknown providers keep the offline behavior.
         _ => deterministic::build(cfg),
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // used by tests/builders; CLI uses build_summarizer_with
 pub fn build_summarizer(cfg: &Config) -> Arc<dyn Summarizer> {
-    build_summarizer_with(cfg, false)
+    build_summarizer_with(cfg, false, false)
 }
 
 #[cfg(test)]

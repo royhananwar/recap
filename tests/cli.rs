@@ -1105,3 +1105,133 @@ fn llm_http_failure_falls_back_to_deterministic() {
     assert_eq!(mock.chat_request_count(), 3, "2 sessions + 1 report attempt");
     assert!(!stderr.contains("oc_sk_test_fake_key_123"), "API key leaked into stderr");
 }
+
+#[test]
+fn verbose_shows_llm_activity_on_stderr() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let mock = MockLlm::start(standard_llm_handler());
+    let key = "oc_sk_test_fake_key_123";
+
+    let output = env
+        .cmd(&["today", "--verbose"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", key)
+        .output()
+        .expect("run recap today --verbose");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "stderr:\n{stderr}");
+
+    // stdout stays the clean phrased report: no debug lines, no duplicated logs.
+    assert!(stdout.contains("Polished Shipped demo-repo work — committed 1: feat: add billing retry"));
+    assert!(!stdout.contains("llm: "), "verbose logs must go to stderr only:\n{stdout}");
+
+    // stderr: provider header, per-session phrasing lines with timings, report line.
+    assert!(
+        stderr.contains("llm: provider opencode-go · model deepseek-v4.1-flash · endpoint http://127.0.0.1:"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("· reasoning off"), "stderr:\n{stderr}");
+    assert_eq!(
+        stderr.matches("llm: session ").filter(|_| true).count(),
+        4,
+        "expected 2 start + 2 ok lines (one pair per session):\n{stderr}"
+    );
+    assert!(
+        stderr.contains("phrasing: \"feat: add billing retry\""),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("phrasing: \"Fix the login redirect\""),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("ok in "), "elapsed time missing:\n{stderr}");
+    assert!(
+        stderr.contains("→ goal \"Shipped demo-repo work\""),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("llm: report phrasing 2 bullet(s)"), "stderr:\n{stderr}");
+    assert!(stderr.contains("llm: report ok in "), "stderr:\n{stderr}");
+    assert!(stderr.contains("(2/2 bullets rephrased)"), "stderr:\n{stderr}");
+    // The verbose stream never contains the API key or fallback warnings on success.
+    assert!(!stderr.contains(key), "API key leaked into verbose output");
+    assert!(!stderr.contains("warning: llm:"), "no fallback expected:\n{stderr}");
+
+    // Without --verbose none of this is printed.
+    let quiet = env
+        .cmd(&["today"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", key)
+        .output()
+        .unwrap();
+    assert!(!stderr_of(&quiet).contains("llm: "), "verbose logs must be opt-in");
+}
+
+#[test]
+fn verbose_explains_when_no_llm_is_used() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+
+    // Deterministic provider (default): one line explaining no LLM calls happen.
+    let output = env.cmd(&["today", "--verbose"]).output().unwrap();
+    let stderr = stderr_of(&output);
+    assert!(output.status.success());
+    assert!(
+        stderr.contains("llm: provider deterministic (no LLM calls"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("llm: session "), "no session calls expected:\n{stderr}");
+
+    // --no-llm: explicit skip notice even when a provider is configured.
+    append_go_summarizer(&env);
+    let output = env.cmd(&["today", "--verbose", "--no-llm"]).output().unwrap();
+    let stderr = stderr_of(&output);
+    assert!(output.status.success());
+    assert!(
+        stderr.contains("llm: skipped (--no-llm; using deterministic summaries)"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("llm: session "), "no session calls expected:\n{stderr}");
+
+    // Off by default: plain `recap today` prints no llm: lines at all.
+    let output = env.cmd(&["today", "--no-llm"]).output().unwrap();
+    assert!(!stderr_of(&output).contains("llm: "), "verbose must be opt-in");
+}
+
+#[test]
+fn verbose_shows_fallback_reason_and_timing() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let failing = |_path: &str, _body: &str| -> (u16, String) {
+        (500, json!({"error": {"message": "upstream down"}}).to_string())
+    };
+    let mock = MockLlm::start(failing);
+
+    let output = env
+        .cmd(&["today", "--verbose"])
+        .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+        .env("RECAP_KEYCHAIN_DISABLE", "1")
+        .env("OPENCODE_API_KEY", "oc_sk_test_fake_key_123")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("llm: provider opencode-go"), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("request failed in ") && stderr.contains("HTTP 500: upstream down → deterministic fallback"),
+        "session failure line missing:\n{stderr}"
+    );
+    assert!(stderr.contains("llm: report request failed in "), "report failure line missing:\n{stderr}");
+    // 2 sessions + 1 report each log their own fallback with timing.
+    assert_eq!(stderr.matches("→ deterministic fallback").count(), 3, "stderr:\n{stderr}");
+    // Fallback warnings still appear (once per category).
+    assert_eq!(stderr.matches("warning: llm:").count(), 2, "stderr:\n{stderr}");
+}

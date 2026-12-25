@@ -16,8 +16,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default OpenAI-compatible base URL for OpenCode Go.
 pub const OPENCODE_GO_DEFAULT_ENDPOINT: &str = "https://opencode.ai/inference/go/openai/v1";
@@ -741,6 +742,9 @@ pub struct LlmSummarizer {
     session_id: String,
     warned: Mutex<HashSet<String>>,
     client: reqwest::Client,
+    /// `--verbose`: log each LLM request/outcome to stderr.
+    verbose: bool,
+    intro_done: AtomicBool,
 }
 
 impl LlmSummarizer {
@@ -749,6 +753,7 @@ impl LlmSummarizer {
         endpoint: String,
         model: String,
         api_key: Option<String>,
+        verbose: bool,
     ) -> Self {
         LlmSummarizer {
             provider,
@@ -758,10 +763,20 @@ impl LlmSummarizer {
             session_id: daily_session_id(),
             warned: Mutex::new(HashSet::new()),
             client: build_http_client(),
+            verbose,
+            intro_done: AtomicBool::new(false),
         }
     }
 
+    /// Provider from `[summarizer]` without verbose activity logging.
+    #[allow(dead_code)] // convenience wrapper; the CLI uses `from_config_verbose`
     pub fn from_config(cfg: &Config) -> Self {
+        Self::from_config_verbose(cfg, false)
+    }
+
+    /// Provider from `[summarizer]`; with `verbose`, each LLM call and outcome
+    /// is logged to stderr (prefixed `llm:`).
+    pub fn from_config_verbose(cfg: &Config, verbose: bool) -> Self {
         let provider = cfg.summarizer.provider.trim().to_ascii_lowercase();
         let endpoint = if provider == "opencode-go" {
             opencode_go_base()
@@ -783,7 +798,7 @@ impl LlmSummarizer {
             .map(str::to_string)
             .unwrap_or_else(|| OPENCODE_GO_DEFAULT_MODEL.to_string());
         let api_key = resolve_api_key(cfg).map(|k| k.key);
-        Self::build(provider, endpoint, model, api_key)
+        Self::build(provider, endpoint, model, api_key, verbose)
     }
 
     #[cfg(test)]
@@ -793,6 +808,7 @@ impl LlmSummarizer {
             endpoint.trim().trim_end_matches('/').to_string(),
             model.trim().to_string(),
             api_key.map(str::to_string),
+            false,
         )
     }
 
@@ -802,6 +818,29 @@ impl LlmSummarizer {
                 eprintln!("warning: llm: {msg} — using deterministic text");
             }
         }
+    }
+
+    /// `--verbose` activity line (stderr, never stdout so reports stay pipeable).
+    fn vlog(&self, msg: &str) {
+        if self.verbose {
+            eprintln!("llm: {msg}");
+        }
+    }
+
+    /// One-time verbose header describing what provider/model is called.
+    fn vintro(&self) {
+        if !self.verbose || self.intro_done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let reasoning = if self.provider == "opencode-go" {
+            " · reasoning off"
+        } else {
+            ""
+        };
+        eprintln!(
+            "llm: provider {} · model {} · endpoint {}{}",
+            self.provider, self.model, self.endpoint, reasoning
+        );
     }
 
     fn missing_config_reason(&self) -> Option<String> {
@@ -915,23 +954,41 @@ impl Summarizer for LlmSummarizer {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "Unassigned".to_string());
         let mut det = summarize_session_rule(&input.session, &input.events, &project);
+        let sid = crate::util::short_id(&input.session.id);
+
+        self.vintro();
+        self.vlog(&format!(
+            "session {sid} [{project}] phrasing: \"{}\"",
+            truncate_chars(&det.goal, 60)
+        ));
 
         if let Some(reason) = self.missing_config_reason() {
             self.warn_once("config", &reason);
+            self.vlog(&format!("session {sid} skipped: {reason} → deterministic"));
             return Ok(det);
         }
 
+        let started = Instant::now();
         let messages = session_request_messages(&det);
         let reply = match self.chat(&messages).await {
             Ok(r) => r,
             Err(e) => {
+                self.vlog(&format!(
+                    "session {sid} request failed in {:.2}s: {e} → deterministic fallback",
+                    started.elapsed().as_secs_f64()
+                ));
                 self.warn_once("session", &e.to_string());
                 return Ok(det);
             }
         };
+        let mut repaired = false;
         let parsed = match parse_session_rephrase(&reply) {
             Ok(pair) => Ok(pair),
             Err(_) => {
+                repaired = true;
+                self.vlog(&format!(
+                    "session {sid} reply was not valid JSON → repair retry"
+                ));
                 let repair = session_repair_request_messages(&det, &reply);
                 match self.chat(&repair).await {
                     Ok(reply2) => parse_session_rephrase(&reply2)
@@ -944,15 +1001,24 @@ impl Summarizer for LlmSummarizer {
             Ok((goal, outcome)) => {
                 det.goal = goal;
                 det.outcome = outcome;
+                let after = if repaired { " (after repair)" } else { "" };
+                self.vlog(&format!(
+                    "session {sid} ok{after} in {:.2}s → goal \"{}\"",
+                    started.elapsed().as_secs_f64(),
+                    truncate_chars(&det.goal, 70)
+                ));
                 Ok(det)
             }
             Err(e) => {
+                self.vlog(&format!(
+                    "session {sid} failed in {:.2}s: {e} → deterministic fallback",
+                    started.elapsed().as_secs_f64()
+                ));
                 self.warn_once("session", &e.to_string());
                 Ok(det)
             }
         }
     }
-
     async fn summarize_report(&self, input: ReportInput) -> Result<String> {
         let mut report =
             crate::report::daily::build_daily_report(&input.date, &input.timezone, &input.sessions);
@@ -965,8 +1031,11 @@ impl Summarizer for LlmSummarizer {
         if count == 0 {
             return Ok(false);
         }
+        self.vintro();
+        self.vlog(&format!("report phrasing {count} bullet(s)"));
         if let Some(reason) = self.missing_config_reason() {
             self.warn_once("config", &reason);
+            self.vlog(&format!("report skipped: {reason} → deterministic"));
             return Ok(false);
         }
         let limit = count.min(40);
@@ -976,27 +1045,43 @@ impl Summarizer for LlmSummarizer {
             .map(|b| b.text.clone())
             .collect();
 
+        let started = Instant::now();
         let messages = report_request_messages(&texts);
         let reply = match self.chat(&messages).await {
             Ok(r) => r,
             Err(e) => {
+                self.vlog(&format!(
+                    "report request failed in {:.2}s: {e} → deterministic fallback",
+                    started.elapsed().as_secs_f64()
+                ));
                 self.warn_once("report", &e.to_string());
                 return Ok(false);
             }
         };
+        let mut repaired = false;
         let new_texts = match parse_report_rephrase(&reply, limit) {
             Ok(v) => v,
             Err(_) => {
+                repaired = true;
+                self.vlog("report reply was not valid JSON → repair retry");
                 let repair = report_repair_request_messages(&texts, &reply);
                 match self.chat(&repair).await {
                     Ok(reply2) => match parse_report_rephrase(&reply2, limit) {
                         Ok(v) => v,
                         Err(_) => {
+                            self.vlog(&format!(
+                                "report failed in {:.2}s: invalid JSON reply after retry → deterministic fallback",
+                                started.elapsed().as_secs_f64()
+                            ));
                             self.warn_once("report", "invalid JSON reply after retry");
                             return Ok(false);
                         }
                     },
                     Err(e) => {
+                        self.vlog(&format!(
+                            "report repair request failed in {:.2}s: {e} → deterministic fallback",
+                            started.elapsed().as_secs_f64()
+                        ));
                         self.warn_once("report", &e.to_string());
                         return Ok(false);
                     }
@@ -1012,6 +1097,11 @@ impl Summarizer for LlmSummarizer {
             bullet.text = truncate_words(text, 180);
         }
         report.markdown = crate::report::daily::render_plain(report);
+        let after = if repaired { " (after repair)" } else { "" };
+        self.vlog(&format!(
+            "report ok{after} in {:.2}s ({limit}/{count} bullets rephrased)",
+            started.elapsed().as_secs_f64()
+        ));
         Ok(true)
     }
 }

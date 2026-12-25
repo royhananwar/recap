@@ -23,6 +23,9 @@ pub struct Cli {
     /// Machine-readable output
     #[arg(long, global = true)]
     pub json: bool,
+    /// Show what the optional LLM phrasing provider is doing (provider, each request/outcome, timing, fallbacks) on stderr
+    #[arg(long, short = 'v', global = true)]
+    pub verbose: bool,
     /// Start date (YYYY-MM-DD) for range commands
     #[arg(long, global = true, value_name = "DATE")]
     pub since: Option<String>,

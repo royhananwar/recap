@@ -420,7 +420,27 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         other => {
             let mut db = Db::open(&config::db_path())?;
-            let summarizer = build_summarizer_with(&cfg, opts.no_llm);
+            let summarizer = build_summarizer_with(&cfg, opts.no_llm, cli.verbose);
+            // With --verbose, say why no LLM activity lines will follow when the
+            // selected provider never calls a model (or `--no-llm` skipped it).
+            if cli.verbose
+                && matches!(
+                    &other,
+                    None | Some(Command::Today) | Some(Command::Day { .. }) | Some(Command::Reindex)
+                )
+            {
+                if opts.no_llm {
+                    eprintln!("llm: skipped (--no-llm; using deterministic summaries)");
+                } else {
+                    match cfg.summarizer.provider.trim().to_ascii_lowercase().as_str() {
+                        "deterministic" => eprintln!(
+                            "llm: provider deterministic (no LLM calls; run `recap llm connect` to enable phrasing)"
+                        ),
+                        "disabled" => eprintln!("llm: provider disabled (timeline only)"),
+                        _ => {}
+                    }
+                }
+            }
             match other {
                 None | Some(Command::Today) => {
                     let today = today_local(&cfg)?;
