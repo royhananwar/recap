@@ -81,23 +81,6 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
         }
     }
 
-    // Pass 1: anything that lives inside (or is) a git repository seeds that
-    // repository's root. `upsert_project_by_root` reuses existing projects, so
-    // renames and aliases survive re-seeding. Resolve the distinct repo roots
-    // first so worktree canonicalization runs once per repo, not per file.
-    let mut repo_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for path in &candidates {
-        if let Some(root) = git_root_for(path) {
-            repo_roots.insert(root);
-        }
-    }
-    for root in repo_roots {
-        // Linked worktrees collapse into the main repository's project.
-        let root = canonical_repo_root(&root).unwrap_or(root);
-        let root = normalize_path(&root);
-        db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
-    }
-
     // Compare paths after `canonicalize` so case-insensitive filesystems
     // (`~/projects` vs `~/Projects`) and symlinks compare equal.
     let canon = |p: &Path| -> PathBuf {
@@ -106,18 +89,6 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
             .unwrap_or_else(|_| normalize_path(p))
     };
     let home = canon(&home_dir());
-    let mut existing_roots: Vec<PathBuf> = db
-        .list_projects()?
-        .iter()
-        .filter_map(|p| {
-            p.root_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(|r| canon(Path::new(r)))
-        })
-        .collect();
-
     let tmp_dir = canon(&std::env::temp_dir());
     let is_noise_dir = |dir: &Path| -> bool {
         // Hidden folders and Library/Downloads under the home directory.
@@ -135,12 +106,45 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
                 return true;
             }
         }
-        // Temporary directories (macOS /var/folders is a symlink to /private/var/folders).
-        let s = dir.to_string_lossy();
-        s.starts_with("/private/var/folders")
-            || s.starts_with("/var/folders")
-            || is_path_under(dir, &tmp_dir)
+        // Scratch folders the OpenCode tool creates under the system temp dir
+        // (e.g. /var/folders/.../T/opencode/e2e) are not work projects. Other
+        // temp locations are left alone (test sandboxes and scratch repos).
+        is_path_under(dir, &tmp_dir.join("opencode"))
     };
+
+    // Pass 1: anything that lives inside (or is) a git repository seeds that
+    // repository's root. `upsert_project_by_root` reuses existing projects, so
+    // renames and aliases survive re-seeding. Resolve the distinct repo roots
+    // first so worktree canonicalization runs once per repo, not per file.
+    let mut repo_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in &candidates {
+        if let Some(root) = git_root_for(path) {
+            repo_roots.insert(root);
+        }
+    }
+    for root in repo_roots {
+        // Linked worktrees collapse into the main repository's project.
+        let root = canonical_repo_root(&root).unwrap_or(root);
+        let root = normalize_path(&root);
+        // Tool-managed repos under dotfiles (e.g. ~/.nvm, ~/.config/...) are
+        // never work projects, even though they are real git repositories.
+        if is_noise_dir(&root) {
+            continue;
+        }
+        db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
+    }
+
+    let mut existing_roots: Vec<PathBuf> = db
+        .list_projects()?
+        .iter()
+        .filter_map(|p| {
+            p.root_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| canon(Path::new(r)))
+        })
+        .collect();
 
     // Pass 2: plain (non-git) project folders referenced as a working directory.
     for path in &dir_candidates {
@@ -461,6 +465,33 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// Temporary work directory under `$HOME` (non-hidden) so it is not
+    /// treated as tool-managed noise by project seeding. Cleaned up on drop.
+    struct TestWorkDir(PathBuf);
+    impl TestWorkDir {
+        fn new() -> Self {
+            let unique = format!(
+                "recap-test-work-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let dir = home_dir().join(unique);
+            fs::create_dir_all(&dir).unwrap();
+            TestWorkDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestWorkDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn make_event(
         id: &str,
         source: &str,
@@ -510,7 +541,7 @@ mod tests {
 
     #[test]
     fn seeds_git_repo_root_from_nested_cwd_and_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestWorkDir::new();
         let repo = tmp.path().join("repo");
         touch_git(&repo);
         let deep = repo.join("src").join("deep");
@@ -543,7 +574,7 @@ mod tests {
 
     #[test]
     fn seeds_repos_from_git_scan_roots_without_events() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestWorkDir::new();
         let scan = tmp.path().join("code");
         let alpha = scan.join("alpha");
         let beta = scan.join("group").join("beta");
@@ -565,7 +596,7 @@ mod tests {
 
     #[test]
     fn does_not_seed_parent_folder_holding_repos() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestWorkDir::new();
         let parent = tmp.path().join("projects");
         let alpha = parent.join("alpha");
         let beta = parent.join("beta");
@@ -682,7 +713,7 @@ mod tests {
 
     #[test]
     fn reseed_preserves_renamed_project_and_aliases() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestWorkDir::new();
         let repo = tmp.path().join("repo");
         touch_git(&repo);
         let db = Db::open_in_memory().unwrap();
@@ -711,7 +742,7 @@ mod tests {
 
     #[test]
     fn seeded_projects_have_parseable_timestamps() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestWorkDir::new();
         let repo = tmp.path().join("repo");
         touch_git(&repo);
         let db = Db::open_in_memory().unwrap();
