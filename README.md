@@ -6,14 +6,32 @@ This build covers **M1 + M2** of the PRD: CLI, config, SQLite store, Claude Code
 
 ## Install
 
+Requires macOS, Rust (`cargo`/`rustc` from https://rustup.rs) and `git`.
+
 ```bash
 cd ~/projects/recap
-cargo build --release
-cargo install --path .        # puts `recap` in ~/.cargo/bin
-# or run directly: ./target/release/recap
+make install                  # builds release and installs to ~/.local/bin/recap
+recap --version
+recap doctor
 ```
 
-Requires macOS (path resolution is Linux-friendly) and the `git` binary.
+`make install` runs `./install.sh`, which builds with `cargo build --release --locked`
+and installs the binary with mode 0755. To install elsewhere:
+
+```bash
+make install INSTALL_DIR=/usr/local/bin     # any directory on your PATH
+./install.sh --prefix /path/to/bin          # or call the script directly
+```
+
+To remove it:
+
+```bash
+make uninstall                              # removes the binary only
+make uninstall UNINSTALL_ARGS=--purge       # also deletes ~/.config/recap and ~/.local/share/recap
+```
+
+`make build`, `make test` and `make check` wrap the cargo commands. Running
+`./target/release/recap` without installing also works.
 
 ## Usage
 
