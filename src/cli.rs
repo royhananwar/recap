@@ -125,7 +125,9 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
-const VALUE_FLAGS: &[&str] = &["--project", "--since", "--until"];
+const VALUE_FLAGS: &[&str] = &[
+    "--project", "--since", "--until", "--before", "--format", "--output", "-o", "--model",
+];
 
 /// Preprocess argv so a bare date (`recap 2026-12-18`, `recap --raw 2026-12-18`)
 /// becomes the hidden `day <date>` subcommand.
@@ -163,6 +165,12 @@ pub fn preprocess_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsStrin
             i += 1;
             continue;
         }
+        // Once a real subcommand is seen, later free arguments (e.g. a date
+        // after `recap export 2026-12-18` or a value of an option) are never
+        // rewritten into the hidden `day` subcommand.
+        if KNOWN_SUBCOMMANDS.contains(&s.as_ref()) {
+            inserted = true;
+        }
         out.push(arg.clone());
         i += 1;
     }
@@ -194,6 +202,37 @@ mod tests {
         let out = preprocess_args(os(&["recap", "--raw", "--project", "billing", "2026-12-18"]));
         let strs: Vec<String> = out.iter().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(strs, vec!["recap", "--raw", "--project", "billing", "day", "2026-12-18"]);
+    }
+
+    #[test]
+    fn arguments_after_subcommands_are_not_rewritten() {
+        for argv in [
+            vec!["recap", "export", "2026-12-18"],
+            vec!["recap", "purge", "--before", "2026-11-01"],
+            vec!["recap", "export", "2026-12-18", "-o", "2026-12-18"],
+        ] {
+            let out = preprocess_args(os(&argv));
+            let strs: Vec<String> = out.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            assert_eq!(strs, argv, "must stay untouched");
+        }
+    }
+
+    #[test]
+    fn clap_parses_purge_and_export_arguments() {
+        let cli = Cli::try_parse_from(preprocess_args(os(&["recap", "purge", "--before", "2026-11-01"]))).unwrap();
+        match cli.command {
+            Some(Command::Purge { before }) => assert_eq!(before.as_deref(), Some("2026-11-01")),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(preprocess_args(os(&["recap", "export", "2026-12-18", "-o", "out.md"]))).unwrap();
+        match cli.command {
+            Some(Command::Export { format, date, output }) => {
+                assert_eq!(format, "markdown");
+                assert_eq!(date.as_deref(), Some("2026-12-18"));
+                assert_eq!(output.as_deref(), Some("out.md"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

@@ -42,18 +42,28 @@ recap today --raw               # expand each bullet into its source events (wit
 recap today --json              # machine-readable report with session_ids / event_ids
 recap today --project recap     # limit to one project
 
-recap timeline                  # chronological sessions for today
+recap week                      # weekly report: themes, projects/outcomes, recurring blockers, next week
+recap week --since 2026-12-01 --until 2026-12-07
+recap standup                   # yesterday, today and blockers
+recap export                    # today's markdown report to stdout
+recap export 2026-12-18 -o recap-2026-12-18.md
+recap export --since 2026-12-22 --until 2026-12-28 -o week.md
+
+recap timeline                  # chronological sessions for today (events + commits per session)
 recap timeline --since 2026-12-01 --until 2026-12-07
 
 recap projects                  # list inferred/seeded projects
 recap project alias billing-api acme/billing
 recap project rename proj_123 "Billing API"
 
-recap reindex                   # rebuild the last 30 days (idempotent)
+recap reindex                   # rebuild the last 30 days (idempotent; one collector pass, no LLM calls)
 recap reindex --since 2026-12-01 --until 2026-12-25
+recap purge --before 2026-11-01 # delete events, sessions and summaries older than a date
 recap doctor                    # resolved source paths, DB status, collector state
 recap config                    # effective configuration
 ```
+
+Range commands (`week`, `timeline`, `reindex`, ranged `export`) run every collector **once** for the whole range, so GitLab/Claude/OpenCode are queried a single time. `week` and `standup` are deterministic (they never call an LLM); `export` of a single day uses the LLM recap when enabled. `purge --before <date>` deletes activity strictly before local midnight of that date in the configured timezone.
 
 Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--verbose` (`-v`), `--since <date>`, `--until <date>`.
 
@@ -78,8 +88,6 @@ recap llm disconnect              # remove the stored key, back to deterministic
 - **What is sent:** only those structured facts (per project: session ids, time ranges, goal/outcome text, up to 12 commit subjects, up to 10 file basenames, up to 5 commands, up to 8 GitLab activity titles, blockers, questions). No raw transcripts, prompts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` and `x-opencode-session` as OpenCode Go requires. Reasoning is disabled (`reasoning_effort: "none"`) so the model answers directly.
 - **Fallback:** any failure (no key, 401/403, 429 limits, timeout, bad JSON twice) prints one `warning: llm: …` line and keeps the deterministic report; commands never fail because of the LLM. `--no-llm` skips the call entirely.
 - **Config:** `[summarizer] provider = "opencode-go"` (or `"local"` for any OpenAI-compatible endpoint such as Ollama/LM Studio with `endpoint` + `model`), `endpoint`, `model`, optional `api_key_env`. `provider = "deterministic"` (default) never makes network calls.
-
-`recap week`, `recap standup`, and `recap export` are planned for later milestones (M4/M6) and currently exit with a notice.
 
 **M3 (GitLab):** GitLab activity is collected through your existing `glab` CLI login (`glab api events` + `glab api projects/<id>`), producing `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events that appear as `GitLab: …` bullets under each project. It is **opt-in** because it uses the network:
 

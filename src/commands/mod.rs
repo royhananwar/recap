@@ -232,6 +232,7 @@ pub async fn collect_range(
 }
 
 /// One-day alias of [`collect_range`] (kept for the day pipeline and old callers).
+#[allow(dead_code)]
 pub async fn collect_window(
     cfg: &Config,
     db: &mut Db,
