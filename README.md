@@ -1,6 +1,6 @@
 # Recap
 
-Reconstruct your workday from tools you already use. Recap reads local Claude Code and OpenCode sessions, Git activity, and (opt-in) GitLab activity, groups them into work sessions, infers projects, and generates concise, evidence-backed daily summaries — local-first, no API key, no LLM required.
+Reconstruct your workday from tools you already use. Recap reads local Claude Code and OpenCode sessions, Git activity, and (opt-in) GitLab activity, groups them into work sessions, infers projects, and generates concise, evidence-backed daily summaries — local-first by default, no API key needed, no LLM required (optional LLM phrasing via OpenCode Go when you add a key).
 
 This build covers **M1 + M2 + M3 (narrow)**: CLI, config, SQLite store, Claude Code + OpenCode + Git collectors, GitLab activity via `glab` (opt-in), project inference, sessionization, and deterministic daily summaries with evidence IDs. Chrome history and Jira are deferred.
 
@@ -59,7 +59,24 @@ Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--since <date>
 
 `[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
 
-`recap week`, `recap standup`, and `recap export` are planned for later milestones (M4/M6) and currently exit with a notice. The optional local-LLM phrasing upgrade is M5; summaries are always deterministic in this build.
+**Optional LLM phrasing — OpenCode Go (M5):** summaries are deterministic by default. To have a model rephrase them into cleaner prose, paste an OpenCode Go API key once:
+
+```bash
+recap llm connect                 # paste your key (hidden input; piped input works too)
+recap llm status                  # provider, model, key source, Go usage meters (5h / weekly / monthly)
+recap today                       # phrased summaries (deterministic text if anything fails)
+recap today --no-llm              # force deterministic output for this run
+recap llm disconnect              # remove the stored key, back to deterministic
+```
+
+- **Model:** `deepseek-v4.1-flash` by default (zero data retention, no training, Chat Completions). Change it by editing `[summarizer] model` in `~/.config/recap/config.toml`, or `recap llm connect --model <id>` on connect.
+- **Key storage:** macOS Keychain (service `recap-opencode-go`), or `OPENCODE_API_KEY` in the environment; a `0600` key file in `~/.config/recap/` is used when Keychain is unavailable (`RECAP_KEYCHAIN_DISABLE=1` disables Keychain). The key never appears in config.toml, logs, or output.
+- **How it's used:** the LLM only rewrites text — per-session `goal`/`outcome` and report bullet wording. Structure, file/command lists, blockers, open questions, confidence, and all evidence IDs stay deterministic. Requests are strict JSON, validated; invalid replies are retried once with a repair prompt, then fall back to deterministic text.
+- **What is sent:** only the structured summary (goal, outcome, project, up to 8 file paths, up to 5 commands, blockers, questions, bullet texts). No raw transcripts, prompts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` and `x-opencode-session` as OpenCode Go requires.
+- **Fallback:** any failure (no key, 401/403, 429 limits, timeout, bad JSON) prints one `warning: llm: …` line and uses deterministic text; commands never fail because of the LLM.
+- **Config:** `[summarizer] provider = "opencode-go"` (or `"local"` for any OpenAI-compatible endpoint such as Ollama/LM Studio with `endpoint` + `model`), `endpoint`, `model`, optional `api_key_env`. `provider = "deterministic"` (default) never makes network calls.
+
+`recap week`, `recap standup`, and `recap export` are planned for later milestones (M4/M6) and currently exit with a notice.
 
 **M3 (GitLab):** GitLab activity is collected through your existing `glab` CLI login (`glab api events` + `glab api projects/<id>`), producing `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events that appear as `GitLab: …` bullets under each project. It is **opt-in** because it uses the network:
 
@@ -93,12 +110,13 @@ Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR`, `CLAUDE_CONFIG_DIR`
 
 ## Privacy
 
-- No network calls are made unless the opt-in GitLab collector is enabled (`[collectors.gitlab] enabled = true`).
+- No network calls are made unless the opt-in GitLab collector is enabled (`[collectors.gitlab] enabled = true`) or an LLM phrasing provider is connected (`[summarizer] provider = "opencode-go" | "local"`).
 - Recap reads only what it needs from each source:
   - Claude Code: only `user`/`assistant` transcript lines; `thinking` blocks, system prompts, tool definitions, and model parameters are ignored.
   - OpenCode: `project`, sessions, messages, and tool/text parts; credentials and other tables are never read.
   - Git: `git log` (metadata + changed files), `git status`, and the `origin` remote URL.
   - GitLab (opt-in): only your own activity events via `glab api` — no repository contents; the `glab` CLI supplies the credentials from its own keyring/config, Recap never stores tokens.
+  - LLM phrasing (opt-in, OpenCode Go): only structured summaries (goal, outcome, project, short file/command lists, blockers, open questions, report bullet texts) are sent to `https://opencode.ai/inference/go`. No raw prompts, transcripts, payloads, or file contents. The API key is stored in macOS Keychain (or env / 0600 key file), never in config.toml or logs; `recap llm disconnect` removes it, `--no-llm` disables phrasing per run.
   - Chrome and Jira are not read at all in this build.
 - Common secrets (API keys, tokens, bearer headers, passwords, URL credentials, private keys) are redacted from stored titles/payloads and from rendered output.
 - Chrome history, cookies, passwords, form data, downloads, and private browsing are never touched.
