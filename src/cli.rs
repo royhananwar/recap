@@ -63,14 +63,27 @@ pub enum Command {
         #[command(subcommand)]
         command: LlmCommand,
     },
-    /// Weekly report (planned for M4)
+    /// Delete collected activity older than a date (local midnight, configured timezone)
+    Purge {
+        /// Delete events, sessions and summaries strictly before this date (YYYY-MM-DD)
+        #[arg(long, value_name = "DATE")]
+        before: Option<String>,
+    },
+    /// Weekly report grouped by project and outcome (default: this week, Mon–Sun)
     Week,
-    /// Standup summary (planned for M4)
+    /// Standup summary: yesterday, today and blockers
     Standup,
-    /// Export a report (planned for M6)
+    /// Export a report as markdown (default: today's report to stdout)
     Export {
+        /// Output format (only "markdown" is supported)
         #[arg(long, default_value = "markdown")]
         format: String,
+        /// Date to export (YYYY-MM-DD; default: today). With --since/--until exports each day in the range.
+        #[arg(value_name = "DATE")]
+        date: Option<String>,
+        /// Write the markdown to a file instead of stdout
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: Option<String>,
     },
 }
 

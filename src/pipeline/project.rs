@@ -186,6 +186,14 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
     db.list_projects()
 }
 
+/// Give unassigned ambient events (e.g. prose replies from an OpenCode session
+/// launched outside a repo) the project that most of their native session's
+/// events belong to. Returns the number of events changed.
+/// (Stub — implemented by the quality-debt task.)
+pub fn inherit_session_projects(_db: &Db, _events: &mut [Event]) -> Result<usize> {
+    Ok(0)
+}
+
 /// Project roots that still exist on disk and contain a `.git` entry.
 #[allow(dead_code)]
 pub fn git_roots_of_projects(projects: &[Project]) -> Vec<PathBuf> {

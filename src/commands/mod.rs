@@ -3,10 +3,14 @@
 pub mod config_cmd;
 pub mod day;
 pub mod doctor;
+pub mod export;
 pub mod llm;
 pub mod projects;
+pub mod purge;
 pub mod reindex;
+pub mod standup;
 pub mod timeline;
+pub mod week;
 
 use crate::cli::{Cli, Command, ProjectCommand};
 use crate::collectors::{self, CollectOutcome, CollectRequest};
@@ -125,10 +129,13 @@ async fn run_fallible_collector(
     Ok(())
 }
 
-/// Run all enabled collectors for `[start, end)`, seed projects, infer project
-/// assignments and set collector state. Returns warnings; per-source failures
-/// are isolated so one broken source never aborts the rest.
-pub async fn collect_window(
+/// Run every enabled collector ONCE for `[start, end)`, seed projects, infer
+/// project assignments (plus session-level inheritance for ambient agent
+/// events) and record collector state. Range commands (reindex, timeline,
+/// week, standup, export ranges) call this once for the whole range instead of
+/// per day, so network collectors such as GitLab are queried a single time.
+/// Returns warnings; per-source failures are isolated.
+pub async fn collect_range(
     cfg: &Config,
     db: &mut Db,
     start: DateTime<Utc>,
@@ -216,23 +223,39 @@ pub async fn collect_window(
     // `infer_projects` persists assignments to the DB itself; reload later to see them.
     let mut events = db.events_between(&start_s, &end_s)?;
     let _ = infer_projects(db, &mut events)?;
+    // Ambient events (e.g. prose replies from an OpenCode session launched in
+    // ~/projects that otherwise edits a repo) inherit the project most of
+    // their native session belongs to.
+    let _ = crate::pipeline::project::inherit_session_projects(db, &mut events)?;
 
     Ok(warnings)
 }
 
-/// Collect, sessionize, summarize and persist one day, then build its report.
-///
-/// Returns `(report, window_events, warnings)`. When `project_filter` is set,
-/// only that project's section remains in the returned report and its markdown.
-pub async fn build_day_report(
+/// One-day alias of [`collect_range`] (kept for the day pipeline and old callers).
+pub async fn collect_window(
     cfg: &Config,
     db: &mut Db,
-    win: &DayWindow,
-    summarizer: &dyn Summarizer,
-    project_filter: Option<&str>,
-) -> Result<(DailyReport, Vec<Event>, Vec<String>)> {
-    let warnings = collect_window(cfg, db, win.start_utc, win.end_utc).await?;
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    collect_range(cfg, db, start, end).await
+}
 
+/// Sessionize and summarize one local day from events already stored in the
+/// DB (no collection). `summarizer` drives session summaries and the optional
+/// LLM recap composition (`compose_report` is a no-op for deterministic
+/// providers). With `persist`, the day's session rows are replaced in the DB.
+/// `summaries` rows are left to the caller (canonical `daily_{date}` upsert).
+///
+/// Returns `(report, session inputs, day events)`.
+pub async fn summarize_day_from_db(
+    cfg: &Config,
+    db: &mut Db,
+    date: NaiveDate,
+    summarizer: &dyn Summarizer,
+    persist: bool,
+) -> Result<(DailyReport, Vec<SessionInput>, Vec<Event>)> {
+    let win = local_day_window(date, cfg)?;
     let start_s = format_rfc3339(win.start_utc);
     let end_s = format_rfc3339(win.end_utc);
     let events = db.events_between(&start_s, &end_s)?;
@@ -248,6 +271,7 @@ pub async fn build_day_report(
         .collect();
 
     let mut sessions = sessionize(&events, cfg.general.session_gap_minutes);
+    let mut inputs: Vec<SessionInput> = Vec::with_capacity(sessions.len());
     for session in &mut sessions {
         let session_events: Vec<Event> = session
             .event_ids
@@ -259,8 +283,7 @@ pub async fn build_day_report(
             .as_ref()
             .and_then(|id| project_names.get(id))
             .cloned();
-        // Hand the resolved project name to the summarizer (deterministic
-        // outcome fallback + LLM phrasing prompt) before summarizing.
+        // Hand the resolved project name to the summarizer before summarizing.
         let mut session_for_input = session.clone();
         if let Some(name) = &project_name {
             session_for_input.summary = Some(crate::models::SessionSummary {
@@ -268,38 +291,53 @@ pub async fn build_day_report(
                 ..Default::default()
             });
         }
-        let input = SessionInput {
-            session: session_for_input,
-            events: session_events,
-        };
-        let mut summary = summarizer.summarize_session(input).await?;
+        let mut summary = summarizer
+            .summarize_session(SessionInput {
+                session: session_for_input,
+                events: session_events.clone(),
+            })
+            .await?;
         if let Some(name) = project_name {
             summary.project = name;
         } else if summary.project.trim().is_empty() {
             summary.project = "Unassigned".to_string();
         }
         session.summary = Some(summary);
+        inputs.push(SessionInput {
+            session: session.clone(),
+            events: session_events,
+        });
     }
 
-    let inputs: Vec<SessionInput> = sessions
-        .iter()
-        .map(|session| {
-            let session_events: Vec<Event> = session
-                .event_ids
-                .iter()
-                .filter_map(|id| by_id.get(id).cloned())
-                .collect();
-            SessionInput {
-                session: session.clone(),
-                events: session_events,
-            }
-        })
-        .collect();
+    if persist {
+        db.replace_sessions_for_range(&start_s, &end_s, &sessions)?;
+    }
 
-    db.replace_sessions_for_range(&start_s, &end_s, &sessions)?;
+    let date_str = date.format("%Y-%m-%d").to_string();
+    let mut report = build_daily_report(&date_str, &win.tz_name, &inputs);
+    // M5: the LLM collates ALL session facts for the day and writes the
+    // human-language recap in one call (evidence refs preserved). Deterministic
+    // providers are a no-op here; any failure keeps the deterministic report.
+    let _ = summarizer.compose_report(&mut report, &inputs).await;
+    Ok((report, inputs, events))
+}
 
+/// Collect, sessionize, summarize and persist one day, then build its report.
+///
+/// Returns `(report, window_events, warnings)`. When `project_filter` is set,
+/// only that project's section remains in the returned report and its markdown.
+pub async fn build_day_report(
+    cfg: &Config,
+    db: &mut Db,
+    win: &DayWindow,
+    summarizer: &dyn Summarizer,
+    project_filter: Option<&str>,
+) -> Result<(DailyReport, Vec<Event>, Vec<String>)> {
+    let warnings = collect_range(cfg, db, win.start_utc, win.end_utc).await?;
+
+    let start_s = format_rfc3339(win.start_utc);
+    let end_s = format_rfc3339(win.end_utc);
     let date_str = win.date.format("%Y-%m-%d").to_string();
-    let projects = db.list_projects()?;
     let is_disabled = cfg.summarizer.provider.eq_ignore_ascii_case("disabled");
     let model_label = if is_disabled {
         "disabled"
@@ -311,33 +349,53 @@ pub async fn build_day_report(
         }
     };
 
-    let mut report = if is_disabled {
+    let (mut report, events) = if is_disabled {
         // Disabled mode only generates a timeline, phrased by the summarizer.
+        let events = db.events_between(&start_s, &end_s)?;
+        let sessions = sessionize(&events, cfg.general.session_gap_minutes);
+        let by_id: HashMap<String, Event> = events
+            .iter()
+            .map(|ev| (ev.id.clone(), ev.clone()))
+            .collect();
+        let inputs: Vec<SessionInput> = sessions
+            .into_iter()
+            .map(|session| {
+                let session_events: Vec<Event> = session
+                    .event_ids
+                    .iter()
+                    .filter_map(|id| by_id.get(id).cloned())
+                    .collect();
+                SessionInput {
+                    session,
+                    events: session_events,
+                }
+            })
+            .collect();
+        let projects = db.list_projects()?;
         let markdown = summarizer
             .summarize_report(ReportInput {
                 date: date_str.clone(),
                 timezone: win.tz_name.clone(),
                 period_start: start_s.clone(),
                 period_end: end_s.clone(),
-                projects: projects.clone(),
-                sessions: inputs.clone(),
+                projects,
+                sessions: inputs,
             })
             .await?;
-        DailyReport {
-            date: date_str.clone(),
-            timezone: win.tz_name.clone(),
-            generated_at: crate::util::now_rfc3339(),
-            projects: Vec::new(),
-            markdown,
-        }
+        (
+            DailyReport {
+                date: date_str.clone(),
+                timezone: win.tz_name.clone(),
+                generated_at: crate::util::now_rfc3339(),
+                projects: Vec::new(),
+                markdown,
+            },
+            events,
+        )
     } else {
-        let mut built = build_daily_report(&date_str, &win.tz_name, &inputs);
-        // M5: the LLM collates ALL session facts for the day and writes the
-        // human-language recap in one call (evidence refs preserved). The
-        // deterministic provider is a no-op; any failure keeps deterministic
-        // text. Sessions/file lists etc. stay deterministic for --raw/--json.
-        let _ = summarizer.compose_report(&mut built, &inputs).await;
-        built
+        let (report, _inputs, events) =
+            summarize_day_from_db(cfg, db, win.date, summarizer, true).await?;
+        (report, events)
     };
 
     if let Some(filter) = project_filter {
@@ -383,15 +441,10 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Some(Command::Config) => config_cmd::run(&cfg, &cfg_path),
-        Some(Command::Week) => anyhow::bail!(
-            "recap week is planned for a later milestone (see the Recap PRD)."
-        ),
-        Some(Command::Standup) => anyhow::bail!(
-            "recap standup is planned for a later milestone (see the Recap PRD)."
-        ),
-        Some(Command::Export { .. }) => anyhow::bail!(
-            "recap export is planned for a later milestone (see the Recap PRD)."
-        ),
+        Some(Command::Purge { before }) => {
+            let db = Db::open(&config::db_path())?;
+            purge::run(&cfg, &db, before.as_deref(), opts.json)
+        }
         Some(Command::Doctor) => {
             let db = Db::open(&config::db_path())?;
             doctor::run(&cfg, &cfg_path, cfg_created, &db)
@@ -461,14 +514,38 @@ pub async fn run(cli: Cli) -> Result<()> {
                     let today = today_local(&cfg)?;
                     reindex::run(&cfg, &mut db, summarizer.as_ref(), &opts, today).await
                 }
+                Some(Command::Week) => {
+                    let today = today_local(&cfg)?;
+                    week::run(&cfg, &mut db, &opts, today).await
+                }
+                Some(Command::Standup) => {
+                    let today = today_local(&cfg)?;
+                    standup::run(&cfg, &mut db, &opts, today).await
+                }
+                Some(Command::Export {
+                    format,
+                    date,
+                    output,
+                }) => {
+                    let today = today_local(&cfg)?;
+                    export::run(
+                        &cfg,
+                        &mut db,
+                        summarizer.as_ref(),
+                        &opts,
+                        &format,
+                        date.as_deref(),
+                        output.as_deref(),
+                        today,
+                    )
+                    .await
+                }
                 Some(Command::Config)
                 | Some(Command::Doctor)
                 | Some(Command::Projects)
                 | Some(Command::Project { .. })
                 | Some(Command::Llm { .. })
-                | Some(Command::Week)
-                | Some(Command::Standup)
-                | Some(Command::Export { .. }) => unreachable!("handled above"),
+                | Some(Command::Purge { .. }) => unreachable!("handled above"),
             }
         }
     }
