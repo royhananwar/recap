@@ -546,10 +546,9 @@ impl MockLlm {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => handle_llm_conn(stream, &handler, &reqs),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(StdDuration::from_millis(5));
-                    }
-                    Err(_) => break,
+                    // Transient accept errors (e.g. ECONNABORTED under load) must
+                    // not kill the mock server; keep serving until stopped.
+                    Err(_) => thread::sleep(StdDuration::from_millis(5)),
                 }
             }
         });
@@ -597,6 +596,8 @@ fn handle_llm_conn<F>(mut stream: TcpStream, handler: &Arc<F>, reqs: &Arc<Mutex<
 where
     F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
 {
+    // Accepted sockets must be blocking for the read loop below.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
