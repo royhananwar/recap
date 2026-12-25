@@ -65,6 +65,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_root ON projects(root_path) WHERE
 "#,
 ];
 
+/// Rows removed by [`Db::purge_before`].
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PurgeCounts {
+    pub events: usize,
+    pub sessions: usize,
+    pub summaries: usize,
+    pub session_events: usize,
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -495,6 +504,7 @@ impl Db {
     }
 
     /// Sessions with `started_at` in `[start, end)`, chronologically, with event ids attached.
+    #[allow(dead_code)]
     pub fn sessions_between(&self, start: &str, end: &str) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, started_at, ended_at, project_id, summary_json, created_at
@@ -527,6 +537,60 @@ impl Db {
             s.event_ids = ids.collect::<rusqlite::Result<Vec<_>>>()?;
         }
         Ok(sessions)
+    }
+
+    // --------------------------------------------------------------- purge
+
+    /// Delete events with `started_at < cutoff`, their `session_events` rows,
+    /// any sessions left with no events after that (or that ended before the
+    /// cutoff), their orphaned `session_events`, and summaries with
+    /// `period_end <= cutoff`. Runs as one transaction.
+    ///
+    /// Takes `&self` (an unchecked transaction) so the CLI can pass the shared
+    /// DB handle it opened for read-only commands.
+    pub fn purge_before(&self, cutoff: &str) -> Result<PurgeCounts> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        // 1. Links pointing at events that are about to be deleted. Must happen
+        //    before step 3 so sessions whose events are all old look empty.
+        let se_for_events = tx.execute(
+            "DELETE FROM session_events
+             WHERE event_id IN (SELECT id FROM events WHERE started_at < ?1)",
+            params![cutoff],
+        )?;
+        // 2. The old events themselves.
+        let events = tx.execute(
+            "DELETE FROM events WHERE started_at < ?1",
+            params![cutoff],
+        )?;
+        // 3. Sessions that ended before the cutoff, or have no events left.
+        let sessions = tx.execute(
+            "DELETE FROM sessions
+             WHERE ended_at < ?1
+                OR NOT EXISTS (
+                    SELECT 1 FROM session_events se WHERE se.session_id = sessions.id
+                )",
+            params![cutoff],
+        )?;
+        // 4. Links belonging to the sessions deleted in step 3.
+        let se_for_sessions = tx.execute(
+            "DELETE FROM session_events
+             WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_events.session_id)",
+            [],
+        )?;
+        // 5. Summaries whose reporting period ended at or before the cutoff.
+        let summaries = tx.execute(
+            "DELETE FROM summaries WHERE period_end <= ?1",
+            params![cutoff],
+        )?;
+
+        tx.commit()?;
+        Ok(PurgeCounts {
+            events,
+            sessions,
+            summaries,
+            session_events: se_for_events + se_for_sessions,
+        })
     }
 
     // -------------------------------------------------------------- summaries
@@ -768,5 +832,148 @@ mod tests {
                 & 0o777;
             assert_eq!(dmode, 0o700);
         }
+    }
+
+    fn sample_session(id: &str, started: &str, ended: &str, event_ids: &[&str]) -> Session {
+        Session {
+            id: id.to_string(),
+            started_at: started.to_string(),
+            ended_at: ended.to_string(),
+            project_id: None,
+            summary: None,
+            created_at: now_rfc3339(),
+            event_ids: event_ids.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn row_count(db: &Db, table: &str, filter: &str) -> i64 {
+        db.conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table} {filter}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn purge_before_deletes_old_rows_and_is_idempotent() {
+        let mut db = Db::open_in_memory().unwrap();
+        let cutoff = "2026-12-01T00:00:00Z";
+
+        let old1 = sample_event("evt_old1", "2026-11-30T10:00:00Z");
+        let old2 = sample_event("evt_old2", "2026-11-30T23:30:00Z");
+        let new = sample_event("evt_new", "2026-12-02T10:00:00Z");
+        db.upsert_events(&[old1, old2, new]).unwrap();
+
+        db.replace_sessions_for_range(
+            "2026-11-01T00:00:00Z",
+            "2026-12-31T00:00:00Z",
+            &[
+                // Ended before the cutoff with an old event.
+                sample_session(
+                    "ses_old_ended",
+                    "2026-11-30T10:00:00Z",
+                    "2026-11-30T11:30:00Z",
+                    &["evt_old1"],
+                ),
+                // Crosses the cutoff but only held an old event → no events left.
+                sample_session(
+                    "ses_dangling",
+                    "2026-11-30T23:00:00Z",
+                    "2026-12-01T01:00:00Z",
+                    &["evt_old2"],
+                ),
+                // Fresh session: kept with its event link.
+                sample_session(
+                    "ses_new",
+                    "2026-12-02T10:00:00Z",
+                    "2026-12-02T11:00:00Z",
+                    &["evt_new"],
+                ),
+                // Never had events → removed as empty.
+                sample_session(
+                    "ses_empty",
+                    "2026-12-02T11:00:00Z",
+                    "2026-12-02T12:00:00Z",
+                    &[],
+                ),
+                // Ended before cutoff yet links a fresh event: the fresh event
+                // stays, but the session and its orphaned link go.
+                sample_session(
+                    "ses_stale",
+                    "2026-11-30T11:00:00Z",
+                    "2026-11-30T12:00:00Z",
+                    &["evt_new"],
+                ),
+            ],
+        )
+        .unwrap();
+
+        db.upsert_summary(
+            "sum_old",
+            "daily",
+            "2026-11-30T00:00:00Z",
+            "2026-11-30T23:59:59Z",
+            "# old",
+            None,
+        )
+        .unwrap();
+        db.upsert_summary(
+            "sum_exact",
+            "daily",
+            "2026-11-30T00:00:00Z",
+            cutoff,
+            "# exact",
+            None,
+        )
+        .unwrap();
+        db.upsert_summary(
+            "sum_new",
+            "daily",
+            "2026-12-02T00:00:00Z",
+            "2026-12-02T23:59:59Z",
+            "# new",
+            None,
+        )
+        .unwrap();
+
+        let counts = db.purge_before(cutoff).unwrap();
+        assert_eq!(
+            counts,
+            PurgeCounts {
+                events: 2,
+                sessions: 4,
+                summaries: 2,
+                // 2 links to old events + 1 orphaned link of ses_stale.
+                session_events: 3,
+            }
+        );
+
+        // Remaining state.
+        assert_eq!(row_count(&db, "events", ""), 1);
+        assert_eq!(db.get_event("evt_new").unwrap().unwrap().id, "evt_new");
+        let sessions = db
+            .sessions_between("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "ses_new");
+        assert_eq!(sessions[0].event_ids, vec!["evt_new"]);
+        assert_eq!(row_count(&db, "session_events", ""), 1);
+        let remaining_links = row_count(
+            &db,
+            "session_events",
+            "WHERE session_id = 'ses_new' AND event_id = 'evt_new'",
+        );
+        assert_eq!(remaining_links, 1);
+        assert_eq!(db.get_summary("sum_old").unwrap(), None);
+        assert_eq!(db.get_summary("sum_exact").unwrap(), None);
+        assert_eq!(db.get_summary("sum_new").unwrap().as_deref(), Some("# new"));
+
+        // Idempotent: a second purge deletes nothing.
+        let again = db.purge_before(cutoff).unwrap();
+        assert_eq!(again, PurgeCounts::default());
+        assert_eq!(row_count(&db, "events", ""), 1);
+        assert_eq!(row_count(&db, "sessions", ""), 1);
+        assert_eq!(row_count(&db, "session_events", ""), 1);
+        assert_eq!(row_count(&db, "summaries", ""), 1);
     }
 }
