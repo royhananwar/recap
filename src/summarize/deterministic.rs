@@ -30,6 +30,61 @@ fn clean(s: &str, max: usize) -> String {
     truncate_chars(&one_line(&redact_secrets(s)), max)
 }
 
+/// Single-line, redacted, word-boundary-truncated text.
+fn clean_words(s: &str, max: usize) -> String {
+    truncate_words(&one_line(&redact_secrets(s)), max)
+}
+
+/// Truncate to at most `max` characters without cutting a word in half.
+/// Prefers cutting back to the last whitespace (and trimming trailing
+/// punctuation) before appending `…`; falls back to char truncation when the
+/// text has no whitespace within the limit.
+pub(crate) fn truncate_words(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max - 1).collect();
+    match head.rfind(char::is_whitespace) {
+        Some(idx) => {
+            let cut = head[..idx]
+                .trim_end_matches(|c: char| c == ';' || c == ',' || c == '.' || c.is_whitespace());
+            if cut.is_empty() {
+                // Only leading whitespace before the limit: fall back to chars.
+                let mut out = head;
+                out.push('…');
+                out
+            } else {
+                format!("{cut}…")
+            }
+        }
+        None => {
+            let mut out = head;
+            out.push('…');
+            out
+        }
+    }
+}
+
+/// True when the event comes from a subagent transcript/session.
+pub(crate) fn is_subagent_event(e: &Event) -> bool {
+    e.payload()
+        .get("is_subagent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// First non-empty `session_title` payload string across events, cleaned.
+pub(crate) fn session_title(events: &[Event]) -> Option<String> {
+    events
+        .iter()
+        .filter_map(|e| e.payload_str("session_title"))
+        .map(|s| clean(&s, 160))
+        .find(|s| !s.is_empty())
+}
+
 fn title_of(e: &Event) -> Option<String> {
     e.title
         .as_deref()
@@ -71,6 +126,14 @@ fn base_name(path: &str) -> String {
     }
 }
 
+/// Event kinds that indicate productive work followed a tool error.
+fn is_success_work_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "file_write" | "file_read" | "command" | "tool_call" | "git_commit" | "assistant_text"
+    )
+}
+
 /// Unique file paths contributed by `events`, preserving first-seen order.
 fn unique_files(events: &[&Event]) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -93,15 +156,22 @@ pub fn summarize_session_rule(
     let _ = session;
 
     let prompts: Vec<&Event> = events.iter().filter(|e| e.kind == "prompt").collect();
+    let top_prompts: Vec<&Event> = prompts
+        .iter()
+        .copied()
+        .filter(|e| !is_subagent_event(e))
+        .collect();
     let commits: Vec<&Event> = events.iter().filter(|e| e.kind == "git_commit").collect();
     let writes: Vec<&Event> = events.iter().filter(|e| e.kind == "file_write").collect();
     let reads: Vec<&Event> = events.iter().filter(|e| e.kind == "file_read").collect();
     let commands: Vec<&Event> = events.iter().filter(|e| e.kind == "command").collect();
-    let errors: Vec<&Event> = events.iter().filter(|e| e.kind == "tool_error").collect();
     let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
 
-    // Goal: first prompt, else first commit subject, else first edited file, else generic.
-    let goal = if let Some(p) = prompts.iter().find_map(|e| prompt_text(e)) {
+    // Goal: session title, else first top-level prompt, else first commit
+    // subject, else first edited file, else generic.
+    let goal = if let Some(title) = session_title(events) {
+        title
+    } else if let Some(p) = top_prompts.iter().find_map(|e| prompt_text(e)) {
         clean(&first_line(&p), 160)
     } else if let Some(c) = commits.iter().find_map(|e| title_of(e)) {
         clean(&c, 160)
@@ -120,7 +190,7 @@ pub fn summarize_session_rule(
         let subjects: Vec<String> = commits
             .iter()
             .filter_map(|e| title_of(e))
-            .map(|t| clean(&first_line(&t), 120))
+            .map(|t| clean_words(&first_line(&t), 120))
             .filter(|s| !s.is_empty())
             .collect();
         let raw = if subjects.is_empty() {
@@ -128,9 +198,9 @@ pub fn summarize_session_rule(
         } else {
             format!("Committed {}: {}", commits.len(), subjects.join("; "))
         };
-        truncate_chars(&redact_secrets(&raw), 160)
+        truncate_words(&one_line(&redact_secrets(&raw)), 160)
     } else if let Some(t) = texts.iter().rev().filter_map(|e| assistant_text(e)).next() {
-        clean(&first_line(&t), 160)
+        clean_words(&first_line(&t), 160)
     } else if !writes.is_empty() {
         let files = unique_files(&writes);
         let n = if files.is_empty() {
@@ -144,7 +214,7 @@ pub fn summarize_session_rule(
         } else {
             format!("Modified {} files: {}", n, names.join(", "))
         };
-        truncate_chars(&redact_secrets(&raw), 160)
+        truncate_words(&one_line(&redact_secrets(&raw)), 160)
     } else {
         format!("Worked on {}", redact_secrets(project_name))
     };
@@ -184,10 +254,10 @@ pub fn summarize_session_rule(
         }
     }
 
-    // Open questions: prompts containing '?', first line ≤120, capped at 3.
+    // Open questions: top-level prompts containing '?', first line ≤120, capped at 3.
     let mut seen_q = HashSet::new();
     let mut open_questions = Vec::new();
-    for e in &prompts {
+    for e in &top_prompts {
         let text = prompt_text(e);
         let is_question = text.as_deref().map(|t| t.contains('?')).unwrap_or(false)
             || e.payload_str("text")
@@ -206,10 +276,21 @@ pub fn summarize_session_rule(
         }
     }
 
-    // Blockers: first lines of tool_error titles, ≤120, capped at 3.
+    // Blockers: first lines of top-level tool_error events that were NOT
+    // recovered — an error followed later by successful work is a retry, not
+    // a blocker. Errors that end the session remain blockers.
     let mut seen_b = HashSet::new();
     let mut blockers = Vec::new();
-    for e in &errors {
+    for (idx, e) in events.iter().enumerate() {
+        if e.kind != "tool_error" || is_subagent_event(e) {
+            continue;
+        }
+        let recovered = events[idx + 1..]
+            .iter()
+            .any(|later| is_success_work_kind(&later.kind));
+        if recovered {
+            continue;
+        }
         let raw = title_of(e).or_else(|| {
             e.payload_str("error")
                 .map(|s| s.trim().to_string())
@@ -570,5 +651,212 @@ mod tests {
         assert!(md.contains("## recap"), "{md}");
         assert!(md.contains("- Ship it — Shipped the release [abcdef01]"), "{md}");
         assert!(md.ends_with('\n'));
+    }
+
+    #[test]
+    fn session_title_wins_as_goal() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("let's build this PRD"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("Summary text"),
+                json!({"session_title": "Refactor billing\nretry flow", "text": "Summary text"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Refactor billing retry flow");
+    }
+
+    #[test]
+    fn session_title_is_redacted_and_bounded() {
+        let long_title = format!("Use API_KEY=supersecretvalue123 {}", "word ".repeat(60));
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("raw prompt"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("done"),
+                json!({"session_title": long_title}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.goal.chars().count() <= 160, "{:?}", s.goal);
+        assert!(!s.goal.contains("supersecretvalue123"), "{}", s.goal);
+        assert!(s.goal.contains("[REDACTED]"), "{}", s.goal);
+    }
+
+    #[test]
+    fn subagent_prompts_are_ignored_for_goal_questions_and_blockers() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Fix login"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "prompt",
+                Some("You are a subagent spawned by another session?"),
+                json!({"is_subagent": true}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_3",
+                "tool_error",
+                Some("subagent failure"),
+                json!({"is_subagent": true}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Fix login");
+        assert!(s.open_questions.is_empty(), "{:?}", s.open_questions);
+        assert!(s.blockers.is_empty(), "{:?}", s.blockers);
+    }
+
+    #[test]
+    fn subagent_prompt_never_becomes_goal_when_no_top_level_prompt() {
+        let events = vec![mk_event(
+            "evt_1",
+            "prompt",
+            Some("You are a subagent..."),
+            json!({"is_subagent": true}),
+            Some("p"),
+        )];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Work on 1 events");
+        assert!(s.open_questions.is_empty());
+    }
+
+    #[test]
+    fn top_level_questions_only() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Why does auth fail?"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "prompt",
+                Some("Subagent question?"),
+                json!({"is_subagent": true}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.open_questions, vec!["Why does auth fail?"]);
+    }
+
+    #[test]
+    fn recovered_mid_session_errors_are_not_blockers() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Fix parser"), json!({}), Some("p")),
+            mk_event("evt_2", "tool_error", Some("edit failed: not found"), json!({}), Some("p")),
+            mk_event(
+                "evt_3",
+                "file_write",
+                Some("/repo/src/parser.rs"),
+                json!({"file_path": "/repo/src/parser.rs"}),
+                Some("p"),
+            ),
+            mk_event("evt_4", "assistant_text", Some("Fixed the parser"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.blockers.is_empty(), "{:?}", s.blockers);
+        assert_eq!(s.outcome, "Fixed the parser");
+    }
+
+    #[test]
+    fn terminal_error_remains_blocker() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Fix parser"), json!({}), Some("p")),
+            mk_event("evt_2", "assistant_text", Some("Almost done"), json!({}), Some("p")),
+            mk_event("evt_3", "tool_error", Some("Error: permission denied"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.blockers, vec!["Error: permission denied"]);
+        assert_eq!(s.outcome, "Almost done");
+    }
+
+    #[test]
+    fn error_followed_only_by_prompt_remains_blocker() {
+        let events = vec![
+            mk_event("evt_1", "tool_error", Some("glob failed"), json!({}), Some("p")),
+            mk_event("evt_2", "prompt", Some("Try again"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.blockers, vec!["glob failed"]);
+    }
+
+    #[test]
+    fn every_success_kind_recovers_an_earlier_error() {
+        for kind in [
+            "file_write",
+            "file_read",
+            "command",
+            "tool_call",
+            "git_commit",
+            "assistant_text",
+        ] {
+            let events = vec![
+                mk_event("evt_1", "prompt", Some("Do work"), json!({}), Some("p")),
+                mk_event("evt_2", "tool_error", Some("transient failure"), json!({}), Some("p")),
+                mk_event("evt_3", kind, Some("ok"), json!({}), Some("p")),
+            ];
+            let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+            assert!(s.blockers.is_empty(), "kind {kind}: {:?}", s.blockers);
+        }
+    }
+
+    #[test]
+    fn truncate_words_prefers_word_boundaries() {
+        assert_eq!(truncate_words("hello world", 20), "hello world");
+        assert_eq!(truncate_words("hello world", 8), "hello…");
+        assert_eq!(truncate_words("commit fixes; tests pass", 18), "commit fixes…");
+        assert_eq!(truncate_words("xxxxxxxxxx", 5), "xxxx…");
+        assert_eq!(truncate_words("abc", 0), "");
+        let t = truncate_words("one two three four", 12);
+        assert!(t.chars().count() <= 12, "{t}");
+        assert!(t.ends_with('…'), "{t}");
+    }
+
+    #[test]
+    fn outcome_truncation_stays_on_word_boundary() {
+        let subject = format!("feat: {}", "word ".repeat(20).trim());
+        let events = vec![
+            mk_event("evt_1", "git_commit", Some(subject.as_str()), json!({}), Some("p")),
+            mk_event("evt_2", "git_commit", Some(subject.as_str()), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.outcome.chars().count() <= 160, "{:?}", s.outcome);
+        assert!(s.outcome.ends_with('…'), "{:?}", s.outcome);
+        let last = s.outcome
+            .trim_end_matches('…')
+            .split_whitespace()
+            .last()
+            .unwrap();
+        assert_eq!(last, "word", "{:?}", s.outcome);
+    }
+
+    #[test]
+    fn assistant_outcome_truncates_at_word_boundary() {
+        let text = "alpha ".repeat(50);
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Do it"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some(text.trim()),
+                json!({"text": text.trim()}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.outcome.chars().count() <= 160, "{:?}", s.outcome);
+        assert!(s.outcome.ends_with('…'), "{:?}", s.outcome);
+        assert_eq!(
+            s.outcome
+                .trim_end_matches('…')
+                .split_whitespace()
+                .last()
+                .unwrap(),
+            "alpha"
+        );
     }
 }
