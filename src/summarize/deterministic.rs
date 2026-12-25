@@ -76,6 +76,12 @@ pub(crate) fn is_subagent_event(e: &Event) -> bool {
         .unwrap_or(false)
 }
 
+/// True for tool-activity events from external work-tool collectors
+/// (GitLab today, Jira in the future).
+pub(crate) fn is_tool_activity(e: &Event) -> bool {
+    e.kind.starts_with("gitlab_") || e.kind.starts_with("jira_")
+}
+
 /// First non-empty `session_title` payload string across events, cleaned.
 pub(crate) fn session_title(events: &[Event]) -> Option<String> {
     events
@@ -168,7 +174,8 @@ pub fn summarize_session_rule(
     let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
 
     // Goal: session title, else first top-level prompt, else first commit
-    // subject, else first edited file, else generic.
+    // subject, else first edited file, else first tool-activity title, else
+    // generic.
     let goal = if let Some(title) = session_title(events) {
         title
     } else if let Some(p) = top_prompts.iter().find_map(|e| prompt_text(e)) {
@@ -181,6 +188,12 @@ pub fn summarize_session_rule(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "file".to_string());
         clean(&format!("Edit {}", name), 160)
+    } else if let Some(t) = events
+        .iter()
+        .filter(|e| is_tool_activity(e))
+        .find_map(|e| title_of(e))
+    {
+        clean(&first_line(&t), 160)
     } else {
         format!("Work on {} events", events.len())
     };
@@ -216,7 +229,16 @@ pub fn summarize_session_rule(
         };
         truncate_words(&one_line(&redact_secrets(&raw)), 160)
     } else {
-        format!("Worked on {}", redact_secrets(project_name))
+        let activity = events.iter().filter(|e| is_tool_activity(e)).count();
+        if activity > 0 {
+            format!(
+                "{} tool activity item{}",
+                activity,
+                if activity == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Worked on {}", redact_secrets(project_name))
+        }
     };
 
     // Files touched: writes first, then reads; unique full paths, capped at 20.
@@ -864,6 +886,49 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(last, "word", "{:?}", s.outcome);
+    }
+
+    #[test]
+    fn is_tool_activity_kinds() {
+        let activity = |kind: &str| {
+            mk_event("evt_1", kind, None, json!({}), None)
+        };
+        assert!(is_tool_activity(&activity("gitlab_push")));
+        assert!(is_tool_activity(&activity("gitlab_mr")));
+        assert!(is_tool_activity(&activity("jira_issue")));
+        assert!(!is_tool_activity(&activity("git_commit")));
+        assert!(!is_tool_activity(&activity("prompt")));
+        assert!(!is_tool_activity(&activity("gitlab")));
+    }
+
+    #[test]
+    fn activity_only_session_goal_and_outcome() {
+        let events = vec![
+            mk_event(
+                "evt_1",
+                "gitlab_push",
+                Some("pushed to royhananwar/ledgerly:main"),
+                json!({"project_path": "royhananwar/ledgerly"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_2",
+                "gitlab_mr",
+                Some("accepted MR !7: Add billing retry"),
+                json!({"project_path": "royhananwar/ledgerly"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "ledgerly");
+        assert_eq!(s.goal, "pushed to royhananwar/ledgerly:main");
+        assert_eq!(s.outcome, "2 tool activity items");
+        assert_eq!(s.confidence, 1.0);
+        assert!(s.blockers.is_empty());
+        assert!(s.open_questions.is_empty());
+        assert!(s.files_touched.is_empty());
+
+        let one = summarize_session_rule(&mk_session("ses_x", Some("p")), &events[..1], "ledgerly");
+        assert_eq!(one.outcome, "1 tool activity item");
     }
 
     #[test]
