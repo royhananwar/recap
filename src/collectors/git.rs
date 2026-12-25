@@ -163,6 +163,12 @@ pub fn collect(
                             "files": files,
                             "repo_root": repo_root,
                         });
+                        let file_count = lines.len();
+                        let status_title = if file_count == 1 {
+                            "Uncommitted changes in 1 file".to_string()
+                        } else {
+                            format!("Uncommitted changes in {file_count} files")
+                        };
                         outcome.events.push(Event {
                             id,
                             source: "git".to_string(),
@@ -170,7 +176,7 @@ pub fn collect(
                             started_at: status_stamp.clone(),
                             ended_at: None,
                             project_id: None,
-                            title: Some(format!("Uncommitted changes in {} files", lines.len())),
+                            title: Some(status_title),
                             payload_json: payload.to_string(),
                             confidence: 0.0,
                             created_at: now.clone(),
@@ -715,7 +721,7 @@ mod tests {
         assert_eq!(status.ended_at, None);
         assert_eq!(
             status.title.as_deref(),
-            Some("Uncommitted changes in 1 files")
+            Some("Uncommitted changes in 1 file")
         );
 
         let repo_root = normalize_path(&repo).to_string_lossy().into_owned();
@@ -741,6 +747,33 @@ mod tests {
         assert_eq!(first.events[0].kind, "git_commit");
         assert_eq!(first.events[1].kind, "git_status");
         assert_eq!(first.cursor.as_deref(), Some(status.started_at.as_str()));
+    }
+
+    #[test]
+    fn dirty_tree_title_pluralizes_multiple_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-20T10:00:00Z");
+        std::fs::write(repo.join("dirty-one.txt"), "x").unwrap();
+        std::fs::write(repo.join("dirty-two.txt"), "y").unwrap();
+
+        let now = chrono::Utc::now();
+        let request = CollectRequest {
+            start: now - Duration::hours(6),
+            end: now + Duration::hours(6),
+        };
+        // Mark the repo touched so a dirty snapshot is emitted without in-window commits.
+        let outcome = collect(&Config::default(), &request, &[repo.clone()], &[repo]);
+        let status = outcome
+            .events
+            .iter()
+            .find(|e| e.kind == "git_status")
+            .expect("dirty repo should emit git_status");
+        assert_eq!(
+            status.title.as_deref(),
+            Some("Uncommitted changes in 2 files")
+        );
     }
 
     #[test]

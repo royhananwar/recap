@@ -24,6 +24,7 @@ const PROMPT_TITLE_MAX: usize = 200;
 const ASSISTANT_TITLE_MAX: usize = 280;
 const PATH_OR_COMMAND_MAX: usize = 120;
 const PAYLOAD_TEXT_MAX: usize = 2000;
+const SESSION_TITLE_MAX: usize = 160;
 
 pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     let path = cfg.opencode_db_path().ok_or_else(|| {
@@ -214,6 +215,10 @@ struct SessionCtx {
     session_id: String,
     directory: String,
     project_dir: String,
+    /// Redacted, single-line, ≤160-char session title; empty when absent.
+    session_title: String,
+    /// True when the session has a non-empty parent (delegated/subagent).
+    is_subagent: bool,
 }
 
 impl SessionCtx {
@@ -232,7 +237,19 @@ impl SessionCtx {
             session_id,
             directory,
             project_dir,
+            session_title: String::new(),
+            is_subagent: false,
         }
+    }
+
+    /// Attach session metadata read from the `session`/`session_v2` row.
+    /// `title` is redacted and truncated; `parent_id` only matters as non-empty.
+    fn with_session_meta(mut self, title: Option<&str>, parent_id: Option<&str>) -> Self {
+        self.session_title = clean_title(title.unwrap_or(""), SESSION_TITLE_MAX);
+        self.is_subagent = parent_id
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        self
     }
 }
 
@@ -276,6 +293,14 @@ fn push_event(
     payload.insert(
         "opencode_schema".to_string(),
         Value::String(schema.to_string()),
+    );
+    payload.insert(
+        "session_title".to_string(),
+        Value::String(ctx.session_title.clone()),
+    );
+    payload.insert(
+        "is_subagent".to_string(),
+        Value::Bool(ctx.is_subagent),
     );
     for (key, value) in extra {
         payload.insert(key.to_string(), value);
@@ -526,33 +551,51 @@ struct PartRow {
 fn collect_v2(conn: &Connection, tables: &HashSet<String>, acc: &mut Accumulator) -> Result<()> {
     let has_project = tables.contains("project");
     let has_part = tables.contains("session_part");
-
-    let session_sql = if has_project {
-        "SELECT s.id, COALESCE(s.directory, ''), COALESCE(pr.worktree, '') \
-         FROM session_v2 s LEFT JOIN project pr ON pr.id = s.project_id \
-         WHERE s.time_updated >= ?1 AND s.time_created < ?2 \
-         ORDER BY s.time_created ASC, s.id ASC"
+    let session_cols = table_columns(conn, "session_v2")?;
+    let title_expr = if session_cols.contains("title") {
+        "COALESCE(s.title, '')"
     } else {
-        "SELECT s.id, COALESCE(s.directory, ''), '' \
-         FROM session_v2 s \
+        "''"
+    };
+    let parent_expr = if session_cols.contains("parent_id") {
+        "COALESCE(s.parent_id, '')"
+    } else {
+        "''"
+    };
+    let (dir_expr, worktree_expr, join_clause) = if has_project {
+        (
+            "COALESCE(s.directory, '')",
+            "COALESCE(pr.worktree, '')",
+            "LEFT JOIN project pr ON pr.id = s.project_id",
+        )
+    } else {
+        ("COALESCE(s.directory, '')", "''", "")
+    };
+
+    let session_sql = format!(
+        "SELECT s.id, {dir_expr}, {worktree_expr}, {title_expr}, {parent_expr} \
+         FROM session_v2 s {join_clause} \
          WHERE s.time_updated >= ?1 AND s.time_created < ?2 \
          ORDER BY s.time_created ASC, s.id ASC"
-    };
-    let sessions: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare(session_sql)?;
+    );
+    let sessions: Vec<(String, String, String, String, String)> = {
+        let mut stmt = conn.prepare(&session_sql)?;
         let rows = stmt.query_map(params![acc.start_ms, acc.end_ms], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for (session_id, directory, worktree) in sessions {
+    for (session_id, directory, worktree, title, parent_id) in sessions {
         acc.v2_sessions.insert(session_id.clone());
-        let ctx = SessionCtx::new(session_id, directory, worktree);
+        let ctx = SessionCtx::new(session_id, directory, worktree)
+            .with_session_meta(Some(&title), Some(&parent_id));
         collect_v2_session(conn, has_part, &ctx, acc)?;
     }
     Ok(())
@@ -810,23 +853,35 @@ fn collect_legacy(
     } else {
         "''"
     };
+    let title_expr = if session_cols.contains("title") {
+        "COALESCE(s.title, '')"
+    } else {
+        "''"
+    };
+    let parent_expr = if session_cols.contains("parent_id") {
+        "COALESCE(s.parent_id, '')"
+    } else {
+        "''"
+    };
     let join_clause = if join_project {
         "LEFT JOIN project pr ON pr.id = s.project_id"
     } else {
         ""
     };
     let session_sql = format!(
-        "SELECT s.id, {dir_expr}, {wt_expr} FROM session s {join_clause} \
+        "SELECT s.id, {dir_expr}, {wt_expr}, {title_expr}, {parent_expr} FROM session s {join_clause} \
          WHERE s.time_updated >= ?1 AND s.time_created < ?2 \
          ORDER BY s.time_created ASC, s.id ASC"
     );
-    let sessions: Vec<(String, String, String)> = {
+    let sessions: Vec<(String, String, String, String, String)> = {
         let mut stmt = conn.prepare(&session_sql)?;
         let rows = stmt.query_map(params![acc.start_ms, acc.end_ms], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -838,11 +893,12 @@ fn collect_legacy(
         "m.session_id = ?1"
     };
 
-    for (session_id, directory, worktree) in sessions {
+    for (session_id, directory, worktree, title, parent_id) in sessions {
         if acc.v2_sessions.contains(&session_id) {
             continue;
         }
-        let ctx = SessionCtx::new(session_id, directory, worktree);
+        let ctx = SessionCtx::new(session_id, directory, worktree)
+            .with_session_meta(Some(&title), Some(&parent_id));
         collect_legacy_session(conn, session_filter, &ctx, acc)?;
     }
     Ok(())
@@ -964,7 +1020,7 @@ mod tests {
     const PROJECT_DDL: &str = "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);";
     const V2_DDL: &str = r#"
         CREATE TABLE session_v2 (
-            id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT,
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER
         );
         CREATE TABLE session_message (
@@ -978,7 +1034,7 @@ mod tests {
     "#;
     const LEGACY_DDL: &str = r#"
         CREATE TABLE session (
-            id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT,
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT,
             time_created INTEGER, time_updated INTEGER
         );
         CREATE TABLE message (
@@ -1092,6 +1148,21 @@ mod tests {
             "INSERT INTO session (id, project_id, directory, time_created, time_updated) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, project_id, directory, created, updated],
+        )
+        .unwrap();
+    }
+
+    fn set_session_meta(
+        conn: &Connection,
+        table: &str,
+        id: &str,
+        title: Option<&str>,
+        parent_id: Option<&str>,
+    ) {
+        assert!(matches!(table, "session_v2" | "session"));
+        conn.execute(
+            &format!("UPDATE {table} SET title = ?1, parent_id = ?2 WHERE id = ?3"),
+            params![title, parent_id, id],
         )
         .unwrap();
     }
@@ -2038,5 +2109,318 @@ mod tests {
         assert_eq!(value, 7);
         drop(copy);
         drop(holder);
+    }
+
+    #[test]
+    fn v2_session_title_and_subagent_flag_are_stamped_on_all_events() {
+        let (_dir, path, conn) = open_temp_db("opencode.db", &format!("{PROJECT_DDL}\n{V2_DDL}"));
+        insert_project(&conn, "prj1", "/work/recap");
+
+        // Main session with a title and no parent.
+        insert_v2_session(
+            &conn,
+            "ses_main",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        set_session_meta(&conn, "session_v2", "ses_main", Some("Building PRD-Recap v0.2"), None);
+        insert_v2_message(
+            &conn,
+            "m_main_u",
+            "ses_main",
+            "user",
+            1,
+            ms(2026, 12, 25, 9, 5),
+            &json!({ "text": "Main prompt" }),
+        );
+        insert_v2_message(
+            &conn,
+            "m_main_a",
+            "ses_main",
+            "assistant",
+            2,
+            ms(2026, 12, 25, 9, 6),
+            &json!({
+                "content": [
+                    {"type": "tool", "id": "call_main", "name": "read",
+                     "state": {"status": "completed", "input": {"filePath": "/work/recap/a.rs"}}},
+                    {"type": "text", "text": "Main reply"}
+                ]
+            }),
+        );
+
+        // Delegated/subagent session: non-empty parent_id, no title.
+        insert_v2_session(
+            &conn,
+            "ses_sub",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        set_session_meta(&conn, "session_v2", "ses_sub", None, Some("ses_main"));
+        insert_v2_message(
+            &conn,
+            "m_sub_u",
+            "ses_sub",
+            "user",
+            1,
+            ms(2026, 12, 25, 9, 10),
+            &json!({ "text": "Delegated prompt" }),
+        );
+
+        // Title containing a fake secret must be redacted; long titles capped at 160 chars.
+        insert_v2_session(
+            &conn,
+            "ses_long_title",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        let long_title = format!("Building {}", "very long title ".repeat(30));
+        set_session_meta(&conn, "session_v2", "ses_long_title", Some(&long_title), None);
+        insert_v2_message(
+            &conn,
+            "m_long_u",
+            "ses_long_title",
+            "user",
+            1,
+            ms(2026, 12, 25, 9, 20),
+            &json!({ "text": "long title prompt" }),
+        );
+        drop(conn);
+
+        let outcome = collect_from_path(&path, &day_req(2026, 12, 25)).unwrap();
+        assert!(outcome.warnings.is_empty());
+
+        let main_events: Vec<&Event> = outcome
+            .events
+            .iter()
+            .filter(|e| e.payload_str("session_id").as_deref() == Some("ses_main"))
+            .collect();
+        assert_eq!(main_events.len(), 3);
+        for ev in &main_events {
+            assert_eq!(
+                ev.payload_str("session_title").as_deref(),
+                Some("Building PRD-Recap v0.2"),
+                "kind={}",
+                ev.kind
+            );
+            assert_eq!(ev.payload()["is_subagent"], false);
+        }
+
+        let sub_events: Vec<&Event> = outcome
+            .events
+            .iter()
+            .filter(|e| e.payload_str("session_id").as_deref() == Some("ses_sub"))
+            .collect();
+        assert_eq!(sub_events.len(), 1);
+        assert_eq!(sub_events[0].payload()["is_subagent"], true);
+        assert_eq!(sub_events[0].payload_str("session_title").as_deref(), Some(""));
+
+        let long_prompt = find_kind(&outcome.events, "prompt")
+            .into_iter()
+            .find(|e| e.payload_str("session_id").as_deref() == Some("ses_long_title"))
+            .unwrap();
+        let long_title_payload = long_prompt.payload_str("session_title").unwrap();
+        assert_eq!(long_title_payload.chars().count(), SESSION_TITLE_MAX);
+    }
+
+    #[test]
+    fn v2_secret_session_title_is_redacted_on_events() {
+        let (_dir, path, conn) = open_temp_db("opencode.db", &format!("{PROJECT_DDL}\n{V2_DDL}"));
+        insert_project(&conn, "prj1", "/work/recap");
+        insert_v2_session(
+            &conn,
+            "ses_secret",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+        set_session_meta(
+            &conn,
+            "session_v2",
+            "ses_secret",
+            Some(&format!("Fix auth with {secret} right now")),
+            None,
+        );
+        insert_v2_message(
+            &conn,
+            "m_sec_u",
+            "ses_secret",
+            "user",
+            1,
+            ms(2026, 12, 25, 9, 5),
+            &json!({ "text": "Prompt" }),
+        );
+        drop(conn);
+
+        let outcome = collect_from_path(&path, &day_req(2026, 12, 25)).unwrap();
+        assert_eq!(outcome.events.len(), 1);
+        let title = outcome.events[0].payload_str("session_title").unwrap();
+        assert!(!title.contains(secret), "secret leaked in session_title: {title}");
+        assert_eq!(title, "Fix auth with [REDACTED] right now");
+    }
+
+    #[test]
+    fn legacy_session_title_and_parent_flag_are_stamped() {
+        let (_dir, path, conn) =
+            open_temp_db("opencode.db", &format!("{PROJECT_DDL}\n{LEGACY_DDL}"));
+        insert_project(&conn, "prjL", "/work/legacy");
+        insert_legacy_session(
+            &conn,
+            "ses_legacy",
+            Some("prjL"),
+            "/work/legacy/app",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 11, 0),
+        );
+        set_session_meta(&conn, "session", "ses_legacy", Some("Refactor legacy parser"), None);
+        insert_legacy_message(&conn, "ml_u", "ses_legacy", "user", ms(2026, 12, 25, 9, 30));
+        insert_legacy_part(
+            &conn,
+            "pl_prompt",
+            "ml_u",
+            "ses_legacy",
+            ms(2026, 12, 25, 9, 30),
+            &json!({ "type": "text", "text": "Refactor the legacy parser" }),
+        );
+
+        insert_legacy_session(
+            &conn,
+            "ses_legacy_sub",
+            Some("prjL"),
+            "/work/legacy/app",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 11, 0),
+        );
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        set_session_meta(
+            &conn,
+            "session",
+            "ses_legacy_sub",
+            Some(&format!("Sub task {secret}")),
+            Some("ses_legacy"),
+        );
+        insert_legacy_message(&conn, "ml_sub", "ses_legacy_sub", "user", ms(2026, 12, 25, 9, 40));
+        insert_legacy_part(
+            &conn,
+            "pl_sub_prompt",
+            "ml_sub",
+            "ses_legacy_sub",
+            ms(2026, 12, 25, 9, 40),
+            &json!({ "type": "text", "text": "Sub prompt" }),
+        );
+        drop(conn);
+
+        let outcome = collect_from_path(&path, &day_req(2026, 12, 25)).unwrap();
+        let prompts = find_kind(&outcome.events, "prompt");
+        assert_eq!(prompts.len(), 2);
+
+        let main = prompts
+            .iter()
+            .find(|e| e.payload_str("session_id").as_deref() == Some("ses_legacy"))
+            .unwrap();
+        assert_eq!(main.payload_str("session_title").as_deref(), Some("Refactor legacy parser"));
+        assert_eq!(main.payload()["is_subagent"], false);
+        assert_eq!(main.payload()["opencode_schema"], "legacy");
+
+        let sub = prompts
+            .iter()
+            .find(|e| e.payload_str("session_id").as_deref() == Some("ses_legacy_sub"))
+            .unwrap();
+        assert_eq!(sub.payload()["is_subagent"], true);
+        let sub_title = sub.payload_str("session_title").unwrap();
+        assert!(!sub_title.contains(secret), "secret leaked in legacy session_title: {sub_title}");
+        assert_eq!(sub_title, "Sub task [REDACTED]");
+    }
+
+    #[test]
+    fn missing_session_meta_columns_fall_back_to_empty_title_and_main_flag() {
+        let v2_without_meta = r#"
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+        "#;
+        let (_dir, path, conn) =
+            open_temp_db("opencode.db", &format!("{PROJECT_DDL}\n{v2_without_meta}"));
+        insert_project(&conn, "prj1", "/work/recap");
+        insert_v2_session(
+            &conn,
+            "ses_nocols",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        insert_v2_message(
+            &conn,
+            "m_nocols",
+            "ses_nocols",
+            "user",
+            1,
+            ms(2026, 12, 25, 9, 5),
+            &json!({ "text": "No meta columns" }),
+        );
+        drop(conn);
+
+        let outcome = collect_from_path(&path, &day_req(2026, 12, 25)).unwrap();
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload_str("session_title").as_deref(), Some(""));
+        assert_eq!(outcome.events[0].payload()["is_subagent"], false);
+
+        let legacy_without_meta = r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                time_updated INTEGER, data TEXT
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+        "#;
+        let (_dir2, path2, conn2) =
+            open_temp_db("opencode.db", &format!("{PROJECT_DDL}\n{legacy_without_meta}"));
+        insert_project(&conn2, "prj1", "/work/recap");
+        insert_legacy_session(
+            &conn2,
+            "ses_legacy_nocols",
+            Some("prj1"),
+            "/work/recap",
+            ms(2026, 12, 25, 9, 0),
+            ms(2026, 12, 25, 10, 0),
+        );
+        insert_legacy_message(&conn2, "ml_nocols", "ses_legacy_nocols", "user", ms(2026, 12, 25, 9, 5));
+        insert_legacy_part(
+            &conn2,
+            "pl_nocols",
+            "ml_nocols",
+            "ses_legacy_nocols",
+            ms(2026, 12, 25, 9, 5),
+            &json!({ "type": "text", "text": "Legacy no meta columns" }),
+        );
+        drop(conn2);
+
+        let legacy_outcome = collect_from_path(&path2, &day_req(2026, 12, 25)).unwrap();
+        assert_eq!(legacy_outcome.events.len(), 1);
+        assert_eq!(
+            legacy_outcome.events[0].payload_str("session_title").as_deref(),
+            Some("")
+        );
+        assert_eq!(legacy_outcome.events[0].payload()["is_subagent"], false);
     }
 }

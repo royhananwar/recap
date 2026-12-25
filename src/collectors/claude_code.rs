@@ -64,7 +64,8 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
                 }
             }
         }
-        collect_file(path, req, &mut events, &mut seen, &mut warnings);
+        let is_subagent = path_is_subagent_transcript(path);
+        collect_file(path, req, is_subagent, &mut events, &mut seen, &mut warnings);
     }
 
     // Stable sort keeps file/line/block order for events sharing a timestamp.
@@ -78,9 +79,22 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     })
 }
 
+/// A transcript is a subagent transcript when one of its ancestor directory
+/// components is literally named `subagents` (real layout:
+/// `<project>/<session-uuid>/subagents/agent-xxxx.jsonl`).
+fn path_is_subagent_transcript(path: &Path) -> bool {
+    path.parent()
+        .map(|dir| {
+            dir.components()
+                .any(|c| c.as_os_str() == "subagents")
+        })
+        .unwrap_or(false)
+}
+
 fn collect_file(
     path: &Path,
     req: &CollectRequest,
+    is_subagent: bool,
     events: &mut Vec<Event>,
     seen: &mut HashSet<String>,
     warnings: &mut Vec<String>,
@@ -115,6 +129,7 @@ fn collect_file(
                 line_idx,
                 &file_stem,
                 &file_string,
+                is_subagent,
                 req,
                 events,
                 seen,
@@ -137,14 +152,17 @@ struct LineCtx<'a> {
     cwd: Option<&'a str>,
     git_branch: Option<&'a str>,
     file: &'a str,
+    is_subagent: bool,
     ts: DateTime<Utc>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_line(
     value: &Value,
     line_idx: usize,
     file_stem: &str,
     file: &str,
+    is_subagent: bool,
     req: &CollectRequest,
     events: &mut Vec<Event>,
     seen: &mut HashSet<String>,
@@ -195,6 +213,7 @@ fn process_line(
         cwd: value.get("cwd").and_then(|v| v.as_str()),
         git_branch: value.get("gitBranch").and_then(|v| v.as_str()),
         file,
+        is_subagent,
         ts,
     };
 
@@ -225,6 +244,7 @@ fn base_payload(ctx: &LineCtx, extra: Value) -> Value {
             .unwrap_or(Value::Null),
     );
     obj.insert("file".to_string(), Value::String(ctx.file.to_string()));
+    obj.insert("is_subagent".to_string(), Value::Bool(ctx.is_subagent));
     if let Value::Object(extra) = extra {
         for (k, v) in extra {
             obj.insert(k, v);
@@ -912,6 +932,73 @@ mod tests {
 
         let read = by_kind(&out.events, "file_read")[0];
         assert_eq!(read.payload()["tool_use_id"], "call_sub");
+
+        // Main transcript events are not flagged; subagent transcript events are.
+        let main_prompt = out
+            .events
+            .iter()
+            .find(|e| e.title.as_deref() == Some("Main prompt"))
+            .unwrap();
+        assert_eq!(main_prompt.payload()["is_subagent"], false);
+        assert_eq!(sub_prompt.payload()["is_subagent"], true);
+        assert_eq!(read.payload()["is_subagent"], true);
+    }
+
+    #[test]
+    fn subagent_flag_is_per_file_and_every_payload_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sid = "sess-flag";
+        let assistant_blocks = json!([
+            {"type": "text", "text": "Every payload carries the flag."},
+            {"type": "tool_use", "id": "call_flag", "name": "Bash", "input": {"command": "ls"}},
+            {"type": "tool_use", "id": "call_flag_read", "name": "Read", "input": {"file_path": "/repo/x.rs"}}
+        ]);
+        write_jsonl(
+            tmp.path(),
+            "proj/sess-flag.jsonl",
+            &[
+                user_line("2026-01-15T10:00:00Z", "u-main", sid, "Main prompt"),
+                assistant_line("2026-01-15T10:00:01Z", "a-main", sid, assistant_blocks.clone()),
+            ],
+        );
+        write_jsonl(
+            tmp.path(),
+            "proj/sess-flag/subagents/agent-a.jsonl",
+            &[
+                user_line("2026-01-15T10:01:00Z", "u-sub", sid, "Sub prompt"),
+                assistant_line("2026-01-15T10:01:01Z", "a-sub", sid, assistant_blocks),
+            ],
+        );
+
+        let out = collect(&cfg_for(tmp.path()), &window()).unwrap();
+        assert!(out.warnings.is_empty());
+        assert_eq!(out.events.len(), 8);
+        for ev in &out.events {
+            let p = ev.payload();
+            let is_sub_file = p["file"]
+                .as_str()
+                .unwrap()
+                .contains("/subagents/");
+            assert_eq!(
+                p["is_subagent"].as_bool(),
+                Some(is_sub_file),
+                "unexpected is_subagent for {}",
+                ev.id
+            );
+        }
+    }
+
+    #[test]
+    fn subagents_filename_does_not_mark_transcript_as_subagent() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_jsonl(
+            tmp.path(),
+            "proj/subagents.jsonl",
+            &[user_line("2026-01-15T10:00:00Z", "u-f", "sess-f", "File named subagents")],
+        );
+        let out = collect(&cfg_for(tmp.path()), &window()).unwrap();
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0].payload()["is_subagent"], false);
     }
 
     #[test]
