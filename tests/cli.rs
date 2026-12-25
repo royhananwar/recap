@@ -458,7 +458,10 @@ fn secrets_are_redacted() {
         &format!("curl -H 'Authorization: Bearer {FAKE_SECRET}' https://example.com"),
     );
 
-    // Act + Assert: neither --raw nor --json leaks the key, both show [REDACTED]
+    // Act + Assert: neither --raw nor --json leaks the key. The blocked Claude
+    // session and the titled OpenCode session no longer surface the secret
+    // text in the report at all, so redaction is verified where the value is
+    // actually stored: the events table must hold [REDACTED], not the key.
     let cases: [&[&str]; 2] = [&["today", "--raw"], &["today", "--json"]];
     for args in cases {
         let output = run_ok(&env, args);
@@ -468,18 +471,18 @@ fn secrets_are_redacted() {
             "secret leaked in `recap {}` output:\n{stdout}",
             args.join(" ")
         );
-        assert!(
-            stdout.contains("[REDACTED]"),
-            "expected [REDACTED] in `recap {}` output:\n{stdout}",
-            args.join(" ")
-        );
     }
 
-    // Assert: no full key stored in the events table
+    // Assert: no full key stored in the events table, and the stored rows were
+    // actually redacted (marker present) rather than merely dropped.
     assert_eq!(
         env.event_rows_containing(FAKE_SECRET),
         0,
         "secret leaked into the events table"
+    );
+    assert!(
+        env.event_rows_containing("[REDACTED]") > 0,
+        "expected stored events to contain redaction markers"
     );
 }
 

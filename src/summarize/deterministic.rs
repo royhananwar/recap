@@ -254,10 +254,21 @@ pub fn summarize_session_rule(
         }
     }
 
-    // Open questions: top-level prompts containing '?', first line ≤120, capped at 3.
+    // Open questions: top-level prompts containing '?' that were never followed
+    // by an assistant reply in the same session. A question the agent already
+    // answered is not an open question. First line ≤120, capped at 3.
     let mut seen_q = HashSet::new();
     let mut open_questions = Vec::new();
-    for e in &top_prompts {
+    for (idx, e) in events.iter().enumerate() {
+        if e.kind != "prompt" || is_subagent_event(e) {
+            continue;
+        }
+        let answered = events[idx + 1..]
+            .iter()
+            .any(|later| later.kind == "assistant_text" && !is_subagent_event(later));
+        if answered {
+            continue;
+        }
         let text = prompt_text(e);
         let is_question = text.as_deref().map(|t| t.contains('?')).unwrap_or(false)
             || e.payload_str("text")
@@ -503,6 +514,27 @@ mod tests {
         assert_eq!(s.open_questions, vec!["Why does auth fail?", "Try again?"]);
         assert_eq!(s.blockers, vec!["Error: permission denied"]);
         assert_eq!(s.confidence, 0.75);
+    }
+
+    #[test]
+    fn answered_question_is_not_open() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Why does auth fail?"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("Because the token expired."),
+                json!({}),
+                Some("p"),
+            ),
+            mk_event("evt_3", "prompt", Some("And what about logout?"), json!({}), Some("p")),
+            mk_event("evt_4", "tool_error", Some("permission denied"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        // The first question was answered by the agent; the second was not
+        // (a trailing tool error is not an answer).
+        assert_eq!(s.open_questions, vec!["And what about logout?"]);
+        assert_eq!(s.blockers, vec!["permission denied"]);
     }
 
     #[test]
