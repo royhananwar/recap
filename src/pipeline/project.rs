@@ -22,6 +22,8 @@ pub const W_CWD: f64 = 5.0;
 pub const W_GIT_ROOT: f64 = 5.0;
 /// Git remote URL alongside a matching repo root.
 pub const W_GIT_REMOTE: f64 = 4.0;
+/// GitLab project path (`project_path`) matches a project name/alias.
+pub const W_GITLAB_PROJECT: f64 = 5.0;
 /// Edited / read file path under a project root.
 pub const W_FILE_PATH: f64 = 4.0;
 /// Git branch mentions a project alias.
@@ -377,6 +379,35 @@ pub fn score_event(event: &Event, projects: &[Project]) -> Vec<(String, f64)> {
     }
     if let (Some(idx), Some(_remote)) = (repo_root_idx, payload_str(&payload, "remote_url")) {
         scores[idx] += W_GIT_REMOTE;
+    }
+
+    // GitLab project path: the full `group/sub/project` path or its last
+    // segment matches a project name/alias after slugifying (case-insensitive).
+    // Awarded once per project even if several terms match.
+    if let Some(raw) = payload_str(&payload, "project_path") {
+        let full_slug = slugify(raw);
+        let last_segment = raw
+            .split('/')
+            .map(str::trim)
+            .rev()
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let last_slug = slugify(last_segment);
+        if !full_slug.is_empty() || !last_slug.is_empty() {
+            for (idx, project) in projects.iter().enumerate() {
+                let matched = project_terms(project).any(|term| {
+                    let term_slug = slugify(term);
+                    if term_slug.is_empty() {
+                        return false;
+                    }
+                    (!full_slug.is_empty() && full_slug == term_slug)
+                        || (!last_slug.is_empty() && last_slug == term_slug)
+                });
+                if matched {
+                    scores[idx] += W_GITLAB_PROJECT;
+                }
+            }
+        }
     }
 
     // Edited / read file path: deepest project root containing it.
@@ -1015,6 +1046,127 @@ mod tests {
         assert_eq!(
             score_event(&ev, &projects),
             vec![("proj_a".to_string(), 0.0)]
+        );
+    }
+
+    // -------------------------------------------------------- gitlab project_path
+
+    #[test]
+    fn gitlab_project_path_matches_last_segment() {
+        let projects = vec![project_at("proj_l", "ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            Some("pushed to main"),
+            json!({ "project_path": "royhananwar/ledgerly" }),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), W_GITLAB_PROJECT)]
+        );
+    }
+
+    #[test]
+    fn gitlab_project_path_full_alias_match() {
+        let projects = vec![project_at(
+            "proj_b",
+            "Billing API",
+            "/work/billing",
+            &["acme/billing"],
+        )];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_other",
+            Some("pushed to main"),
+            json!({ "project_path": "acme/billing" }),
+        );
+        // Full path slug matches the alias slug once; "Billing API" slug
+        // ("billing-api") does not equal either path slug.
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_b".to_string(), W_GITLAB_PROJECT)]
+        );
+    }
+
+    #[test]
+    fn gitlab_project_path_subgroup_matches_last_segment() {
+        let projects = vec![project_at("proj_l", "ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            Some("pushed to main"),
+            json!({ "project_path": "group/sub/ledgerly" }),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), W_GITLAB_PROJECT)]
+        );
+    }
+
+    #[test]
+    fn gitlab_project_path_match_is_case_insensitive() {
+        let projects = vec![project_at("proj_l", "Ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            Some("pushed to main"),
+            json!({ "project_path": "royhananwar/ledgerly" }),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), W_GITLAB_PROJECT)]
+        );
+    }
+
+    #[test]
+    fn gitlab_project_path_unknown_scores_zero() {
+        let projects = vec![project_at("proj_l", "ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            Some("pushed to main"),
+            json!({ "project_path": "royhananwar/unrelated" }),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), 0.0)]
+        );
+    }
+
+    #[test]
+    fn gitlab_push_title_and_project_path_both_score() {
+        let projects = vec![project_at("proj_l", "ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            Some("pushed to royhananwar/ledgerly:main"),
+            json!({ "project_path": "royhananwar/ledgerly" }),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), W_GITLAB_PROJECT + W_TITLE)]
+        );
+    }
+
+    #[test]
+    fn gitlab_event_without_project_path_scores_zero() {
+        let projects = vec![project_at("proj_l", "ledgerly", "/work/ledgerly", &[])];
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_other",
+            Some("closed something"),
+            json!({}),
+        );
+        assert_eq!(
+            score_event(&ev, &projects),
+            vec![("proj_l".to_string(), 0.0)]
         );
     }
 

@@ -1,7 +1,9 @@
 //! Daily report builder + plain/raw renderers.
 
 use crate::models::{DailyReport, Event, ProjectReport, ReportBullet};
-use crate::summarize::deterministic::{is_subagent_event, session_title, truncate_words};
+use crate::summarize::deterministic::{
+    is_subagent_event, is_tool_activity, session_title, truncate_words,
+};
 use crate::summarize::SessionInput;
 use crate::util::{local_hhmm, now_rfc3339, one_line, parse_tz, redact_secrets, short_id};
 use chrono_tz::Tz;
@@ -101,13 +103,14 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
     let events = &input.events;
     let sid = session.id.as_str();
 
-    // Trivial sessions (no prompt, commit, assistant text, or edit — e.g. a
-    // lone failed glob or a few file reads) contribute nothing to the report.
+    // Trivial sessions (no prompt, commit, assistant text, edit, or tool
+    // activity — e.g. a lone failed glob or a few file reads) contribute
+    // nothing to the report.
     let trivial = !events.iter().any(|e| {
         matches!(
             e.kind.as_str(),
             "prompt" | "git_commit" | "assistant_text" | "file_write"
-        )
+        ) || is_tool_activity(e)
     });
     if trivial {
         return SessionBullets {
@@ -135,6 +138,12 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
             .iter()
             .filter(|e| !is_subagent_event(e))
             .find_map(|e| prompt_text(e))
+        {
+            truncate_words(&one_line(&redact_secrets(&first_line(&t))), 160)
+        } else if let Some(t) = events
+            .iter()
+            .filter(|e| is_tool_activity(e))
+            .find_map(|e| title_of(e))
         {
             truncate_words(&one_line(&redact_secrets(&first_line(&t))), 160)
         } else {
@@ -207,6 +216,35 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
             });
             completed.push(make_bullet(&truncate_words(&text, 200), sid, ev));
         }
+    }
+
+    // Tool activity (GitLab / Jira) from external collectors: append up to 5
+    // bullets in chronological order, each evidenced by its own event. Shown
+    // even when the session has blockers, since the activity itself completed.
+    let activity: Vec<&Event> = events.iter().filter(|e| is_tool_activity(e)).collect();
+    for e in activity.into_iter().take(5) {
+        if !events.iter().any(|x| x.id == e.id) {
+            continue;
+        }
+        let label = if e.kind.starts_with("gitlab_") {
+            "GitLab"
+        } else if e.kind.starts_with("jira_") {
+            "Jira"
+        } else {
+            "Activity"
+        };
+        let title = title_of(e)
+            .map(|t| one_line(&redact_secrets(&first_line(&t))))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                if label == "Activity" {
+                    e.kind.clone()
+                } else {
+                    format!("{label} activity")
+                }
+            });
+        let text = truncate_words(&format!("{label}: {title}"), 180);
+        completed.push(make_bullet(&text, sid, vec![e.id.clone()]));
     }
 
     // ---- In progress ----
@@ -1176,5 +1214,245 @@ mod tests {
         assert!(text.ends_with('…'), "{text}");
         let last_word = text.trim_end_matches('…').split_whitespace().last().unwrap();
         assert!(outcome.split_whitespace().any(|w| w == last_word), "cut word {last_word:?} in {text}");
+    }
+
+    // ------------------------------------------------------ tool activity bullets
+
+    fn activity_only_session() -> SessionInput {
+        let events = vec![
+            mk_event(
+                "evt_g1",
+                "gitlab_push",
+                "pushed to royhananwar/ledgerly:main",
+                "2026-12-25T09:00:00Z",
+                json!({"project_path": "royhananwar/ledgerly"}),
+                Some("p_ledgerly"),
+            ),
+            mk_event(
+                "evt_g2",
+                "gitlab_mr",
+                "accepted MR !7: Add billing retry",
+                "2026-12-25T09:10:00Z",
+                json!({"project_path": "royhananwar/ledgerly"}),
+                Some("p_ledgerly"),
+            ),
+        ];
+        SessionInput {
+            session: mk_session(
+                "ses_act1",
+                Some("p_ledgerly"),
+                summary("ledgerly", "pushed to royhananwar/ledgerly:main", "2 tool activity items"),
+            ),
+            events,
+        }
+    }
+
+    #[test]
+    fn activity_only_session_produces_completed_bullets() {
+        let input = activity_only_session();
+        let report = build_daily_report("2026-12-25", "UTC", std::slice::from_ref(&input));
+        assert_eq!(report.projects.len(), 1);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 2);
+        assert_eq!(p.completed[0].text, "GitLab: pushed to royhananwar/ledgerly:main");
+        assert_eq!(p.completed[0].event_ids, vec!["evt_g1"]);
+        assert_eq!(p.completed[0].session_ids, vec!["ses_act1"]);
+        assert_eq!(p.completed[1].text, "GitLab: accepted MR !7: Add billing retry");
+        assert_eq!(p.completed[1].event_ids, vec!["evt_g2"]);
+        assert!(p.in_progress.is_empty());
+        assert!(p.loose_ends.is_empty());
+        assert!(report.markdown.contains("- GitLab: pushed to royhananwar/ledgerly:main [act1"));
+    }
+
+    #[test]
+    fn activity_bullets_cap_at_five() {
+        let events: Vec<Event> = (0..7)
+            .map(|i| {
+                mk_event(
+                    &format!("evt_cap{i}"),
+                    "gitlab_issue",
+                    &format!("opened issue #{i}: Fix thing {i}"),
+                    &format!("2026-12-25T10:0{i}:00Z"),
+                    json!({"project_path": "royhananwar/ledgerly"}),
+                    Some("p_ledgerly"),
+                )
+            })
+            .collect();
+        let input = SessionInput {
+            session: mk_session(
+                "ses_cap",
+                Some("p_ledgerly"),
+                summary("ledgerly", "opened issue #0: Fix thing 0", "7 tool activity items"),
+            ),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 5);
+        assert_eq!(p.completed[0].text, "GitLab: opened issue #0: Fix thing 0");
+        assert_eq!(p.completed[4].text, "GitLab: opened issue #4: Fix thing 4");
+        assert!(p.in_progress.is_empty());
+    }
+
+    #[test]
+    fn mixed_session_commit_bullet_then_activity_bullets() {
+        let mut input = commit_session();
+        input.events.push(mk_event(
+            "evt_g_mix",
+            "gitlab_push",
+            "pushed to royhananwar/ledgerly:main",
+            "2026-12-25T02:40:00Z",
+            json!({"project_path": "royhananwar/ledgerly"}),
+            Some("proj_a"),
+        ));
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 2);
+        assert_eq!(
+            p.completed[0].text,
+            "Fix the login bug — committed 1: fix: login redirect"
+        );
+        assert_eq!(p.completed[0].event_ids, vec!["evt_p1", "evt_c1"]);
+        assert_eq!(p.completed[1].text, "GitLab: pushed to royhananwar/ledgerly:main");
+        assert_eq!(p.completed[1].event_ids, vec!["evt_g_mix"]);
+        assert!(p.in_progress.is_empty());
+    }
+
+    #[test]
+    fn jira_activity_uses_jira_label() {
+        let input = SessionInput {
+            session: mk_session(
+                "ses_jira",
+                Some("p_ledgerly"),
+                SessionSummary::default(),
+            ),
+            events: vec![mk_event(
+                "evt_j1",
+                "jira_issue",
+                "moved LED-12 to In Progress",
+                "2026-12-25T11:00:00Z",
+                json!({}),
+                Some("p_ledgerly"),
+            )],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "Jira: moved LED-12 to In Progress");
+        assert_eq!(p.completed[0].event_ids, vec!["evt_j1"]);
+        assert!(p.in_progress.is_empty());
+    }
+
+    #[test]
+    fn activity_title_is_redacted_truncated_and_has_fallback() {
+        let long = format!("pushed to royhananwar/ledgerly: {}", "word ".repeat(60));
+        let input = SessionInput {
+            session: mk_session("ses_long", Some("p_le"), summary("ledgerly", "", "")),
+            events: vec![
+                mk_event(
+                    "evt_l1",
+                    "gitlab_push",
+                    &long,
+                    "2026-12-25T11:00:00Z",
+                    json!({}),
+                    Some("p_le"),
+                ),
+                mk_event(
+                    "evt_l2",
+                    "gitlab_other",
+                    "use token=abcdefghijklmnop",
+                    "2026-12-25T11:05:00Z",
+                    json!({}),
+                    Some("p_le"),
+                ),
+                mk_event(
+                    "evt_l3",
+                    "gitlab_push",
+                    "",
+                    "2026-12-25T11:10:00Z",
+                    json!({}),
+                    Some("p_le"),
+                ),
+            ],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 3);
+        assert!(p.completed[0].text.chars().count() <= 180, "{}", p.completed[0].text);
+        assert!(p.completed[0].text.ends_with('…'), "{}", p.completed[0].text);
+        assert_eq!(p.completed[1].text, "GitLab: use token=[REDACTED]");
+        assert_eq!(p.completed[2].text, "GitLab: GitLab activity");
+    }
+
+    #[test]
+    fn failed_glob_tool_error_only_session_remains_trivial() {
+        let input = SessionInput {
+            session: mk_session(
+                "ses_glob",
+                Some("p_glob"),
+                {
+                    let mut s = summary("ghost", "glob", "Worked on ghost");
+                    s.blockers = vec!["glob failed".to_string()];
+                    s
+                },
+            ),
+            events: vec![mk_event(
+                "evt_glob",
+                "tool_error",
+                "glob failed",
+                "2026-12-25T12:00:00Z",
+                json!({}),
+                Some("p_glob"),
+            )],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        assert!(report.projects.is_empty());
+        assert_eq!(
+            report.markdown,
+            "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+        );
+    }
+
+    #[test]
+    fn blocked_session_with_gitlab_activity_shows_both() {
+        let mut s = summary("beta", "Fix auth", "Worked on beta");
+        s.blockers = vec!["push rejected".to_string()];
+        let input = SessionInput {
+            session: mk_session("ses_blk_gitlab", Some("p_bg"), s),
+            events: vec![
+                mk_event(
+                    "evt_bg_p",
+                    "prompt",
+                    "Fix auth",
+                    "2026-12-25T08:00:00Z",
+                    json!({}),
+                    Some("p_bg"),
+                ),
+                mk_event(
+                    "evt_bg_g",
+                    "gitlab_mr",
+                    "opened MR !9: Fix auth retry",
+                    "2026-12-25T08:02:00Z",
+                    json!({"project_path": "royhananwar/beta"}),
+                    Some("p_bg"),
+                ),
+                mk_event(
+                    "evt_bg_e",
+                    "tool_error",
+                    "push rejected",
+                    "2026-12-25T08:05:00Z",
+                    json!({}),
+                    Some("p_bg"),
+                ),
+            ],
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "GitLab: opened MR !9: Fix auth retry");
+        assert_eq!(p.completed[0].event_ids, vec!["evt_bg_g"]);
+        assert!(p.in_progress.is_empty());
+        assert_eq!(p.loose_ends.len(), 1);
+        assert_eq!(p.loose_ends[0].text, "Blocked: push rejected");
     }
 }
