@@ -311,6 +311,36 @@ fn branch_from_decorations(decorations: &str) -> String {
 }
 
 /// Best-effort remote URL for a repo: `origin` URL, else first `remote -v` line.
+/// Project path (e.g. `group/project`) of a repository's `origin` remote, if parseable.
+pub fn origin_project_path(root: &Path) -> Option<String> {
+    let url = run_git(root, &["remote", "get-url", "origin"]).ok()?;
+    remote_path_from_url(url.trim())
+}
+
+/// Extract `group/project` from an HTTPS or scp-style git remote URL.
+pub fn remote_path_from_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let rest = if let Some(idx) = url.find("://") {
+        url[idx + 3..].split_once('/')?.1
+    } else if let Some((_, after)) = url.split_once(':') {
+        // scp-like syntax: git@host:group/project.git
+        after
+    } else {
+        return None;
+    };
+    let rest = rest
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/');
+    if rest.is_empty() || !rest.contains('/') || rest.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
 fn detect_remote(root: &Path) -> String {
     if let Ok(out) = run_git(root, &["remote", "get-url", "origin"]) {
         let url = out.trim();
@@ -515,6 +545,29 @@ mod tests {
         assert_eq!(git_root_for(&nested), Some(normalize_path(&repo)));
         assert_eq!(git_root_for(&repo.join("src/main.rs")), Some(normalize_path(&repo)));
         assert_eq!(git_root_for(tmp.path()), None);
+    }
+
+    #[test]
+    fn remote_project_path_is_parsed_from_common_urls() {
+        assert_eq!(
+            remote_path_from_url("https://gitlab.com/royhananwar/calendar-weather-service.git").as_deref(),
+            Some("royhananwar/calendar-weather-service")
+        );
+        assert_eq!(
+            remote_path_from_url("git@gitlab.com:group/sub/project.git").as_deref(),
+            Some("group/sub/project")
+        );
+        assert_eq!(
+            remote_path_from_url("ssh://git@gitlab.com/group/proj.git").as_deref(),
+            Some("group/proj")
+        );
+        assert_eq!(
+            remote_path_from_url("https://user:token@gitlab.com/group/proj").as_deref(),
+            Some("group/proj")
+        );
+        assert_eq!(remote_path_from_url(""), None);
+        assert_eq!(remote_path_from_url("/local/path/repo"), None);
+        assert_eq!(remote_path_from_url("not a url"), None);
     }
 
     #[test]

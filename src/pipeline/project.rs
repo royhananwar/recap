@@ -6,7 +6,9 @@
 //! Confidence is `top / (top + runner_up)`; an event is assigned only when the
 //! confidence reaches [`ASSIGN_THRESHOLD`].
 
-use crate::collectors::git::{canonical_repo_root, discover_repos, git_root_for};
+use crate::collectors::git::{
+    canonical_repo_root, discover_repos, git_root_for, origin_project_path,
+};
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Event, Project};
@@ -133,7 +135,12 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
         if is_noise_dir(&root) {
             continue;
         }
-        db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
+        let project = db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
+        // Learn the repo's remote path (e.g. "group/project") as an alias so
+        // GitLab activity carrying that project_path resolves to this project.
+        if let Some(remote_path) = origin_project_path(&root) {
+            let _ = db.add_alias(&project.id, &remote_path);
+        }
     }
 
     let mut existing_roots: Vec<PathBuf> = db

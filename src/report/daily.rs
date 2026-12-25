@@ -222,9 +222,11 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
     // bullets in chronological order, each evidenced by its own event. Shown
     // even when the session has blockers, since the activity itself completed.
     let activity: Vec<&Event> = events.iter().filter(|e| is_tool_activity(e)).collect();
-    for e in activity.into_iter().take(5) {
-        if !events.iter().any(|x| x.id == e.id) {
-            continue;
+    let mut seen_activity: HashSet<String> = HashSet::new();
+    let mut emitted_activity = 0usize;
+    for e in activity {
+        if emitted_activity >= 5 {
+            break;
         }
         let label = if e.kind.starts_with("gitlab_") {
             "GitLab"
@@ -244,7 +246,13 @@ fn session_bullets(input: &SessionInput) -> SessionBullets {
                 }
             });
         let text = truncate_words(&format!("{label}: {title}"), 180);
+        // Identical activity (e.g. several pushes to the same branch with the
+        // same commit title) is collapsed to one bullet to keep the report readable.
+        if !seen_activity.insert(text.clone()) {
+            continue;
+        }
         completed.push(make_bullet(&text, sid, vec![e.id.clone()]));
+        emitted_activity += 1;
     }
 
     // ---- In progress ----
@@ -1262,6 +1270,36 @@ mod tests {
         assert!(p.in_progress.is_empty());
         assert!(p.loose_ends.is_empty());
         assert!(report.markdown.contains("- GitLab: pushed to royhananwar/ledgerly:main [act1"));
+    }
+
+    #[test]
+    fn identical_activity_bullets_are_collapsed() {
+        let events: Vec<Event> = (0..4)
+            .map(|i| {
+                mk_event(
+                    &format!("evt_dup{i}"),
+                    "gitlab_push",
+                    "pushed to royhananwar/ledgerly:main",
+                    &format!("2026-12-25T09:0{i}:00Z"),
+                    json!({"project_path": "royhananwar/ledgerly"}),
+                    Some("p_ledgerly"),
+                )
+            })
+            .collect();
+        let input = SessionInput {
+            session: mk_session(
+                "ses_dup",
+                Some("p_ledgerly"),
+                summary("ledgerly", "pushed to royhananwar/ledgerly:main", "4 tool activity items"),
+            ),
+            events,
+        };
+        let report = build_daily_report("2026-12-25", "UTC", &[input]);
+        let p = &report.projects[0];
+        assert_eq!(p.completed.len(), 1);
+        assert_eq!(p.completed[0].text, "GitLab: pushed to royhananwar/ledgerly:main");
+        // The first occurrence is kept as evidence.
+        assert_eq!(p.completed[0].event_ids, vec!["evt_dup0"]);
     }
 
     #[test]

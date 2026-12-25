@@ -7,7 +7,7 @@ use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
 use crate::models::Event;
 use crate::util::{
-    clean_title, format_rfc3339, now_rfc3339, parse_rfc3339, redact_secrets, sha256_hex,
+    clean_title, format_rfc3339, now_rfc3339, one_line, parse_rfc3339, redact_secrets, sha256_hex,
 };
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -296,14 +296,15 @@ fn normalize(raw: &RawEvent, project: Option<&ProjectInfo>) -> Event {
             insert_project_keys(&mut p, project_id, &project_path, &project_name);
             p.insert("ref".to_string(), Value::String(ref_name.clone()));
             p.insert("commit_count".to_string(), json!(commit_count));
-            p.insert("commit_title".to_string(), Value::String(commit_title));
+            p.insert("commit_title".to_string(), Value::String(commit_title.clone()));
             p.insert("commit_to".to_string(), Value::String(commit_to));
             insert_opt(&mut p, "url", url);
-            (
-                "gitlab_push",
-                format!("pushed to {project_path}:{ref_name}"),
-                p,
-            )
+            let push_title = if commit_title.trim().is_empty() {
+                format!("pushed to {project_path}:{ref_name}")
+            } else {
+                format!("pushed to {project_path}:{ref_name} — {}", one_line(&commit_title))
+            };
+            ("gitlab_push", push_title, p)
         } else if target_type == "MergeRequest" {
             let iid = json_i64(value.get("target_iid"))
                 .or_else(|| json_i64(value.get("target_id")))
@@ -716,7 +717,7 @@ esac
             .unwrap();
         assert_eq!(
             pushed_to.title.as_deref(),
-            Some("pushed to royhananwar/recap:main")
+            Some("pushed to royhananwar/recap:main — feat: gitlab collector")
         );
         let p = pushed_to.payload();
         assert_eq!(p["project_id"], 42);
@@ -738,7 +739,7 @@ esac
             .unwrap();
         assert_eq!(
             pushed_new.title.as_deref(),
-            Some("pushed to royhananwar/recap:HEAD")
+            Some("pushed to royhananwar/recap:HEAD — initial")
         );
         let p = pushed_new.payload();
         assert_eq!(p["ref"], "HEAD");
