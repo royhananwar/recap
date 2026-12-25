@@ -226,8 +226,9 @@ pub fn summarize_session_rule(
         }
     }
 
+    // No evidence means no confidence, not full confidence.
     let confidence = if events.is_empty() {
-        1.0
+        0.0
     } else {
         events
             .iter()
@@ -438,11 +439,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_events_confidence_is_one() {
+    fn empty_events_confidence_is_zero() {
         let s = summarize_session_rule(&mk_session("ses_x", None), &[], "proj");
         assert_eq!(s.goal, "Work on 0 events");
         assert_eq!(s.outcome, "Worked on proj");
-        assert_eq!(s.confidence, 1.0);
+        assert_eq!(s.confidence, 0.0);
         assert!(s.files_touched.is_empty());
     }
 

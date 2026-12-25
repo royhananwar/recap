@@ -101,11 +101,26 @@ fn redaction_patterns() -> &'static [(Regex, &'static str)] {
             (r"\bxox[baprs]-[A-Za-z0-9\-]{10,}", "[REDACTED]"),
             // Google API keys
             (r"\bAIza[0-9A-Za-z_\-]{30,}", "[REDACTED]"),
+            // GitLab / npm / PyPI tokens
+            (r"\bglpat-[A-Za-z0-9_\-]{16,}", "[REDACTED]"),
+            (r"\bnpm_[A-Za-z0-9]{30,}", "[REDACTED]"),
+            (r"\bpypi-[A-Za-z0-9_\-]{20,}", "[REDACTED]"),
+            // Bare JWTs
+            (
+                r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+                "[REDACTED]",
+            ),
             // Bearer headers
             (r"(?i)\b(bearer\s+)[A-Za-z0-9._\-]{12,}", "${1}[REDACTED]"),
-            // key=value / key: value secrets
+            // JSON-style secrets: {"password": "hunter2"}, "api_key": "abc123"
             (
-                r#"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd|pwd|client[_-]?secret)\s*[=:]\s*)['"]?[^\s'"]{4,}"#,
+                r#"(?i)(["'][A-Za-z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|token|secret|password|passwd|pwd|credential)[A-Za-z0-9_\-]*["']\s*:\s*)["'][^"']{4,}["']"#,
+                r#"${1}"[REDACTED]""#,
+            ),
+            // key=value / key: value secrets, including prefixed env names such as
+            // DATABASE_PASSWORD=..., MY_API_KEY=..., AWS_SECRET_ACCESS_KEY=...
+            (
+                r#"(?i)\b([A-Z0-9_\-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|token|secret|password|passwd|pwd|credential)[A-Z0-9_\-]*\s*[=:]\s*)['"]?[^\s'"]{4,}"#,
                 "${1}[REDACTED]",
             ),
             // Credentials in URLs
@@ -248,6 +263,17 @@ mod tests {
             ("export API_KEY=supersecretvalue123", "supersecretvalue123"),
             ("password: hunter2hunter2", "hunter2hunter2"),
             ("postgres://user:passw0rd@host/db", "passw0rd"),
+            ("export DATABASE_PASSWORD=hunter2secret", "hunter2secret"),
+            ("MY_API_KEY=abcd1234efgh", "abcd1234efgh"),
+            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI/K7MDENG"),
+            (r#"{"password": "hunter2secret", "user": "bob"}"#, "hunter2secret"),
+            (r##""api_key": "abcd1234efgh""##, "abcd1234efgh"),
+            (
+                "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            ),
+            ("gitlab glpat-abcdefghijklmnopqrst", "glpat-abcdefghijklmnopqrst"),
+            ("npm_abcdefghijklmnopqrstuvwxyz1234567890", "npm_abcdefghijklmnopqrstuvwxyz1234567890"),
         ];
         for (input, secret) in cases {
             let out = redact_secrets(input);

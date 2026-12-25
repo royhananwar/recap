@@ -83,14 +83,19 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
 
     // Pass 1: anything that lives inside (or is) a git repository seeds that
     // repository's root. `upsert_project_by_root` reuses existing projects, so
-    // renames and aliases survive re-seeding.
+    // renames and aliases survive re-seeding. Resolve the distinct repo roots
+    // first so worktree canonicalization runs once per repo, not per file.
+    let mut repo_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for path in &candidates {
         if let Some(root) = git_root_for(path) {
-            // Linked worktrees collapse into the main repository's project.
-            let root = canonical_repo_root(&root).unwrap_or(root);
-            let root = normalize_path(&root);
-            db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
+            repo_roots.insert(root);
         }
+    }
+    for root in repo_roots {
+        // Linked worktrees collapse into the main repository's project.
+        let root = canonical_repo_root(&root).unwrap_or(root);
+        let root = normalize_path(&root);
+        db.upsert_project_by_root(&root.to_string_lossy(), &basename(&root))?;
     }
 
     // Compare paths after `canonicalize` so case-insensitive filesystems
@@ -169,6 +174,7 @@ pub fn seed_projects(db: &Db, events: &[Event], cfg: &Config) -> Result<Vec<Proj
 }
 
 /// Project roots that still exist on disk and contain a `.git` entry.
+#[allow(dead_code)]
 pub fn git_roots_of_projects(projects: &[Project]) -> Vec<PathBuf> {
     let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
     for project in projects {
@@ -332,14 +338,24 @@ pub fn score_event(event: &Event, projects: &[Project]) -> Vec<(String, f64)> {
         .collect();
     let mut scores = vec![0.0f64; projects.len()];
 
-    // Source folder / cwd signals come from the agent collectors only.
+    // Source folder / cwd signal comes from the agent collectors only and is
+    // worth W_CWD once per event. OpenCode payloads repeat the same directory
+    // under `cwd`, `directory` and `project_dir`; award the weight once to the
+    // deepest matching project across those fields.
     if event.source == "claude_code" || event.source == "opencode" {
+        let mut best: Option<(usize, usize)> = None;
         for key in ["cwd", "directory", "project_dir"] {
             if let Some(raw) = payload_str(&payload, key) {
                 if let Some(idx) = deepest_project_for_path(Path::new(raw), &roots) {
-                    scores[idx] += W_CWD;
+                    let depth = normalize_path(Path::new(raw)).components().count();
+                    if best.map(|(d, _)| depth > d).unwrap_or(true) {
+                        best = Some((depth, idx));
+                    }
                 }
             }
+        }
+        if let Some((_, idx)) = best {
+            scores[idx] += W_CWD;
         }
     }
 
@@ -805,6 +821,29 @@ mod tests {
             score_event(&ev, &projects),
             vec![("proj_a".to_string(), W_GIT_ROOT + W_GIT_REMOTE)]
         );
+    }
+
+    #[test]
+    fn opencode_repeated_directory_fields_score_cwd_once() {
+        // OpenCode payloads carry cwd == directory and a project_dir worktree.
+        let projects = vec![
+            project_at("proj_a", "alpha", "/work/alpha", &[]),
+            project_at("proj_b", "beta", "/work/beta", &[]),
+        ];
+        let ev = make_event(
+            "evt_1",
+            "opencode",
+            "prompt",
+            Some("unrelated title"),
+            json!({
+                "cwd": "/work/alpha/src",
+                "directory": "/work/alpha/src",
+                "project_dir": "/work/alpha",
+            }),
+        );
+        let scored = score_event(&ev, &projects);
+        assert_eq!(scored[0], ("proj_a".to_string(), W_CWD));
+        assert_eq!(scored[1], ("proj_b".to_string(), 0.0));
     }
 
     #[test]

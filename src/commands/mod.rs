@@ -12,10 +12,10 @@ use crate::collectors::{self, CollectOutcome, CollectRequest};
 use crate::config::{self, Config};
 use crate::db::Db;
 use crate::models::{DailyReport, Event};
-use crate::pipeline::project::{git_roots_of_projects, infer_projects, seed_projects};
+use crate::pipeline::project::{infer_projects, seed_projects};
 use crate::pipeline::sessionize::sessionize;
 use crate::report::daily::{build_daily_report, render_plain};
-use crate::summarize::{build_summarizer, SessionInput, Summarizer};
+use crate::summarize::{build_summarizer, ReportInput, SessionInput, Summarizer};
 use crate::util::{
     format_rfc3339, local_day_start_utc, normalize_path, parse_date, parse_tz,
 };
@@ -162,14 +162,15 @@ pub async fn collect_window(
     let start_s = format_rfc3339(start);
     let end_s = format_rfc3339(end);
 
-    // Seed projects from everything collected so far (plus scan roots).
+    // Git candidates: repos touched by this window's agent activity plus repos
+    // under `scan_roots` (the latter may contribute commits, but only get a
+    // dirty-tree snapshot when touched or when they have commits in the window).
     let window_events = db.events_between(&start_s, &end_s)?;
-    let projects = seed_projects(db, &window_events, cfg)?;
+    let _projects = seed_projects(db, &window_events, cfg)?;
+    let touched = collectors::git::touched_repo_roots(&window_events);
+    let touched_set: BTreeSet<PathBuf> = touched.iter().cloned().collect();
 
-    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for root in git_roots_of_projects(&projects) {
-        roots.insert(normalize_path(&root));
-    }
+    let mut roots: BTreeSet<PathBuf> = touched_set.iter().cloned().collect();
     for root in collectors::git::discover_repos(&cfg.git_scan_roots()) {
         roots.insert(normalize_path(&root));
     }
@@ -181,8 +182,9 @@ pub async fn collect_window(
     if cfg.collectors.git.enabled && !roots.is_empty() {
         let cfg2 = cfg.clone();
         let req2 = req.clone();
+        let touched2 = touched.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
-            collectors::git::collect(&cfg2, &req2, &roots)
+            collectors::git::collect(&cfg2, &req2, &roots, &touched2)
         })
         .await
         {
@@ -275,7 +277,48 @@ pub async fn build_day_report(
     db.replace_sessions_for_range(&start_s, &end_s, &sessions)?;
 
     let date_str = win.date.format("%Y-%m-%d").to_string();
-    let mut report = build_daily_report(&date_str, &win.tz_name, &inputs);
+    let projects = db.list_projects()?;
+    let is_disabled = cfg.summarizer.provider.eq_ignore_ascii_case("disabled");
+    let model_label = if is_disabled { "disabled" } else { "deterministic" };
+
+    let mut report = if is_disabled {
+        // Disabled mode only generates a timeline, phrased by the summarizer.
+        let markdown = summarizer
+            .summarize_report(ReportInput {
+                date: date_str.clone(),
+                timezone: win.tz_name.clone(),
+                period_start: start_s.clone(),
+                period_end: end_s.clone(),
+                projects: projects.clone(),
+                sessions: inputs.clone(),
+            })
+            .await?;
+        DailyReport {
+            date: date_str.clone(),
+            timezone: win.tz_name.clone(),
+            generated_at: crate::util::now_rfc3339(),
+            projects: Vec::new(),
+            markdown,
+        }
+    } else {
+        let mut built = build_daily_report(&date_str, &win.tz_name, &inputs);
+        // The report's markdown comes from the Summarizer trait, so any future
+        // phrasing provider (M5) plugs in at exactly this point.
+        let markdown = summarizer
+            .summarize_report(ReportInput {
+                date: date_str.clone(),
+                timezone: win.tz_name.clone(),
+                period_start: start_s.clone(),
+                period_end: end_s.clone(),
+                projects: projects.clone(),
+                sessions: inputs.clone(),
+            })
+            .await?;
+        if !markdown.trim().is_empty() {
+            built.markdown = markdown;
+        }
+        built
+    };
 
     if let Some(filter) = project_filter {
         let project = db.find_project(filter)?.ok_or_else(|| {
@@ -287,14 +330,18 @@ pub async fn build_day_report(
         report.markdown = render_plain(&report);
     }
 
-    db.upsert_summary(
-        &format!("daily_{date_str}"),
-        "daily",
-        &start_s,
-        &end_s,
-        &report.markdown,
-        Some("deterministic"),
-    )?;
+    // Only the full, unfiltered report is persisted under `daily_{date}` so a
+    // `--project` view never clobbers the canonical summary.
+    if project_filter.is_none() {
+        db.upsert_summary(
+            &format!("daily_{date_str}"),
+            "daily",
+            &start_s,
+            &end_s,
+            &report.markdown,
+            Some(model_label),
+        )?;
+    }
 
     Ok((report, events, warnings))
 }

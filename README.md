@@ -39,6 +39,8 @@ recap config                    # effective configuration
 
 Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--since <date>`, `--until <date>`.
 
+`[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
+
 `recap week`, `recap standup`, and `recap export` are planned for later milestones (M4/M6) and currently exit with a notice. The Chrome collector is planned for M3. The optional local-LLM phrasing upgrade is M5; summaries are always deterministic in this build.
 
 ## How it works
@@ -47,7 +49,7 @@ Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--since <date>
 2. Enabled collectors read local history for that window (in parallel, failures isolated):
    - **Claude Code** — JSONL transcripts under `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), including `<session>/subagents/*.jsonl`. Prompts, assistant text excerpts, tool calls (read/edit/command/other), failed tool results.
    - **OpenCode** — the SQLite DB (`$OPENCODE_DB`, `$XDG_DATA_HOME/opencode/opencode.db`, `~/.local/share/opencode/opencode.db`, or macOS Application Support). Opens read-only and falls back to a temp snapshot copy when locked. Supports both the legacy (`session`/`message`/`part`) and v2 (`session_v2`/`session_message`/`session_part`) schemas.
-   - **Git** — repositories of projects touched in the window plus repos under `scan_roots`. Commits in the window (`git_commit`) and a dirty-tree snapshot (`git_status`). Linked worktrees collapse into the main repository.
+   - **Git** — repositories of projects touched in the window plus repos under `scan_roots`. Commits in the window (`git_commit`); a dirty-tree snapshot (`git_status`) is emitted only for repos you actually touched in the window or that have commits in the window, and only when the requested day contains the present (historical days never get a fabricated snapshot). Linked worktrees collapse into the main repository.
 3. Events are stored in SQLite (`~/.local/share/recap/recap.db`, WAL mode, owner-only permissions) with deterministic IDs, so re-running never duplicates anything.
 4. Projects are seeded from git roots, agent working directories, and `scan_roots`; events are scored against projects using the PRD weights (cwd/project folder 5, git root 5, git remote 4, edited file 4, branch 3, title 3, search query 2, doc domain 1). Confidence is `top / (top + runner_up)`; events are assigned only at ≥ 0.6.
 5. Events are grouped into sessions per project (new session after `session_gap_minutes` of inactivity, default 25).

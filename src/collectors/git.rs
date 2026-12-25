@@ -21,17 +21,39 @@ use std::process::Command;
 /// Roots that are missing, not directories, or have no `.git` entry are
 /// skipped silently. Genuine git failures (spawn error, non-zero exit) are
 /// reported through `outcome.warnings`; this function never returns `Err`.
-pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> CollectOutcome {
+/// `touched` lists repositories the user actually worked in during the window
+/// (derived from agent activity). A dirty-tree snapshot (`git_status`) is only
+/// emitted for touched repos, or for repos with commits inside the window.
+pub fn collect(
+    cfg: &Config,
+    req: &CollectRequest,
+    roots: &[PathBuf],
+    touched: &[PathBuf],
+) -> CollectOutcome {
     let _ = cfg;
     let mut outcome = CollectOutcome::default();
     let window_end = format_rfc3339(req.end);
     let now = now_rfc3339();
+    let now_utc = chrono::Utc::now();
+    // The dirty working tree only reflects "now", so a status snapshot is
+    // emitted only when the requested window actually contains the present.
+    // Historical windows never get a fabricated dirty-tree event.
+    let now_in_window = now_utc >= req.start && now_utc < req.end;
+    let status_stamp = format_rfc3339(now_utc);
+    let touched_canon: BTreeSet<PathBuf> = touched
+        .iter()
+        .filter(|r| r.is_dir())
+        .map(|r| canonical_repo_root(r).unwrap_or_else(|| normalize_path(r)))
+        .collect();
 
-    // Dedupe by normalized path; silently drop roots that are not repos.
-    let unique_roots: BTreeSet<PathBuf> = roots
+    // Dedupe by real path (keeping the first spelling, which matches the
+    // seeded project root); silently drop roots that are not repos.
+    let mut seen_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let unique_roots: Vec<PathBuf> = roots
         .iter()
         .map(|r| normalize_path(r))
         .filter(|r| r.is_dir() && r.join(".git").exists())
+        .filter(|r| seen_roots.insert(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())))
         .collect();
     let mut seen_commits: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -50,8 +72,10 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
         // attributed to the canonical repository root.
         let canonical = canonical_repo_root(&root).unwrap_or_else(|| root.clone());
         let repo_root = canonical.to_string_lossy().into_owned();
-        let remote_url = detect_remote(&canonical);
+        // Remote URLs may embed credentials (https://user:token@host/...).
+        let remote_url = redact_secrets(&detect_remote(&canonical));
         let root_key = root.to_string_lossy().into_owned();
+        let mut window_commits = 0usize;
 
         match run_git(
             &root,
@@ -68,6 +92,7 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
                     if author_dt < req.start || author_dt >= req.end {
                         continue;
                     }
+                    window_commits += 1;
                     if !seen_commits.insert(commit.hash.clone()) {
                         continue;
                     }
@@ -109,46 +134,53 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
                 .push(format!("git collector: {repo_root}: {err}")),
         }
 
-        match run_git(&root, &["status", "--porcelain"]) {
-            Ok(stdout) => {
-                let lines: Vec<&str> = stdout
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .collect();
-                if !lines.is_empty() {
-                    let files: Vec<String> = lines
-                        .iter()
-                        .map(|line| {
-                            let rest = line.get(3..).unwrap_or("").trim();
-                            // Renames are rendered as "old -> new"; keep the first path.
-                            rest.split(" -> ").next().unwrap_or(rest).trim().to_string()
-                        })
+        // Only repos with in-window commits or real agent activity get a
+        // dirty-tree snapshot; untouched scan-root repos stay out of the report.
+        let repo_touched = touched_canon.contains(&canonical);
+        if now_in_window && (repo_touched || window_commits > 0) {
+            match run_git(&root, &["status", "--porcelain"]) {
+                Ok(stdout) => {
+                    let lines: Vec<&str> = stdout
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
                         .collect();
-                    let id = format!(
-                        "evt_{}",
-                        &sha256_hex(&format!("git|status|{root_key}|{window_end}"))[..16]
-                    );
-                    let payload = serde_json::json!({
-                        "files": files,
-                        "repo_root": repo_root,
-                    });
-                    outcome.events.push(Event {
-                        id,
-                        source: "git".to_string(),
-                        kind: "git_status".to_string(),
-                        started_at: window_end.clone(),
-                        ended_at: None,
-                        project_id: None,
-                        title: Some(format!("Uncommitted changes in {} files", lines.len())),
-                        payload_json: payload.to_string(),
-                        confidence: 0.0,
-                        created_at: now.clone(),
-                    });
+                    if !lines.is_empty() {
+                        let files: Vec<String> = lines
+                            .iter()
+                            .map(|line| {
+                                let rest = line.get(3..).unwrap_or("").trim();
+                                // Renames are rendered as "old -> new"; keep the first path.
+                                rest.split(" -> ").next().unwrap_or(rest).trim().to_string()
+                            })
+                            .collect();
+                        // Stable per repo + window (so a day's snapshot id is stable),
+                        // stamped at collection time so it falls inside the window.
+                        let id = format!(
+                            "evt_{}",
+                            &sha256_hex(&format!("git|status|{root_key}|{window_end}"))[..16]
+                        );
+                        let payload = serde_json::json!({
+                            "files": files,
+                            "repo_root": repo_root,
+                        });
+                        outcome.events.push(Event {
+                            id,
+                            source: "git".to_string(),
+                            kind: "git_status".to_string(),
+                            started_at: status_stamp.clone(),
+                            ended_at: None,
+                            project_id: None,
+                            title: Some(format!("Uncommitted changes in {} files", lines.len())),
+                            payload_json: payload.to_string(),
+                            confidence: 0.0,
+                            created_at: now.clone(),
+                        });
+                    }
                 }
+                Err(err) => outcome
+                    .warnings
+                    .push(format!("git collector: {repo_root}: {err}")),
             }
-            Err(err) => outcome
-                .warnings
-                .push(format!("git collector: {repo_root}: {err}")),
         }
     }
 
@@ -157,6 +189,36 @@ pub fn collect(cfg: &Config, req: &CollectRequest, roots: &[PathBuf]) -> Collect
         .sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
     outcome.cursor = outcome.events.last().map(|e| e.started_at.clone());
     outcome
+}
+
+/// Canonical repository roots touched by a slice of events (agent working
+/// directories, edited/read files, git roots). Missing paths are ignored.
+pub fn touched_repo_roots(events: &[crate::models::Event]) -> Vec<PathBuf> {
+    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for event in events {
+        if event.source == "git" {
+            continue;
+        }
+        let payload = event.payload();
+        for key in ["cwd", "directory", "project_dir", "file_path"] {
+            let Some(raw) = payload.get(key).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let path = Path::new(raw);
+            if !path.is_absolute() {
+                continue;
+            }
+            if let Some(root) = git_root_for(path) {
+                let canonical = canonical_repo_root(&root).unwrap_or(root);
+                roots.insert(normalize_path(&canonical));
+            }
+        }
+    }
+    roots.into_iter().collect()
 }
 
 struct ParsedCommit {
@@ -308,6 +370,11 @@ pub fn git_root_for(path: &Path) -> Option<PathBuf> {
 /// `git_root_for` result when git cannot be queried.
 pub fn canonical_repo_root(path: &Path) -> Option<PathBuf> {
     let top = git_root_for(path)?;
+    // Normal repositories have a `.git` directory and are already canonical.
+    // Only linked worktrees (and submodules) use a `.git` file and need git.
+    if top.join(".git").is_dir() {
+        return Some(top);
+    }
     match run_git(&top, &["rev-parse", "--git-common-dir"]) {
         Ok(common) => {
             let common = common.trim();
@@ -512,8 +579,7 @@ mod tests {
         let outcome = collect(
             &cfg,
             &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
-            &[repo.clone()],
-        );
+            &[repo.clone()], &[]);
 
         assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
         assert_eq!(outcome.events.len(), 1, "events: {:?}", outcome.events);
@@ -567,8 +633,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
-            &[repo],
-        );
+            &[repo], &[]);
         assert_eq!(outcome.events.len(), 1);
         let payload = outcome.events[0].payload();
         assert_eq!(payload["message"].as_str().unwrap(), "subject line");
@@ -602,8 +667,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z"),
-            &[repo],
-        );
+            &[repo], &[]);
         assert_eq!(outcome.events.len(), 1);
         let ev = &outcome.events[0];
         let title = ev.title.as_deref().unwrap();
@@ -620,13 +684,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-24T10:00:00Z");
+        let now = chrono::Utc::now();
+        let commit_date = format_rfc3339(now - Duration::hours(1));
+        commit_files(&repo, &[("a.txt", "a")], "initial", &commit_date);
         std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
 
         let cfg = Config::default();
-        let request = req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z");
-        let first = collect(&cfg, &request, &[repo.clone()]);
-        let second = collect(&cfg, &request, &[repo.clone()]);
+        // The dirty tree reflects "now", so the snapshot is only emitted for a
+        // window that contains the present.
+        let request = CollectRequest {
+            start: now - Duration::hours(6),
+            end: now + Duration::hours(6),
+        };
+        let window_end = format_rfc3339(request.end);
+        let first = collect(&cfg, &request, &[repo.clone()], &[]);
+        let second = collect(&cfg, &request, &[repo.clone()], &[]);
 
         assert!(first.warnings.is_empty());
         let statuses: Vec<&Event> = first
@@ -637,7 +709,9 @@ mod tests {
         assert_eq!(statuses.len(), 1, "events: {:?}", first.events);
         let status = statuses[0];
         assert_eq!(status.source, "git");
-        assert_eq!(status.started_at, "2026-12-25T00:00:00Z");
+        let stamp = parse_rfc3339(&status.started_at).unwrap();
+        assert!(stamp >= request.start && stamp < request.end);
+        assert!(stamp >= now - Duration::seconds(1));
         assert_eq!(status.ended_at, None);
         assert_eq!(
             status.title.as_deref(),
@@ -647,7 +721,7 @@ mod tests {
         let repo_root = normalize_path(&repo).to_string_lossy().into_owned();
         let expected_id = format!(
             "evt_{}",
-            &sha256_hex(&format!("git|status|{repo_root}|2026-12-25T00:00:00Z"))[..16]
+            &sha256_hex(&format!("git|status|{repo_root}|{window_end}"))[..16]
         );
         assert_eq!(status.id, expected_id);
         let payload = status.payload();
@@ -662,11 +736,52 @@ mod tests {
             .expect("second collect should emit git_status");
         assert_eq!(second_status.id, status.id);
 
-        // Commit (Dec 24) comes before the status snapshot (window end).
+        // Commit (an hour ago) comes before the status snapshot (now).
         assert_eq!(first.events.len(), 2);
         assert_eq!(first.events[0].kind, "git_commit");
         assert_eq!(first.events[1].kind, "git_status");
-        assert_eq!(first.cursor.as_deref(), Some("2026-12-25T00:00:00Z"));
+        assert_eq!(first.cursor.as_deref(), Some(status.started_at.as_str()));
+    }
+
+    #[test]
+    fn untouched_dirty_repo_gets_status_only_when_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(&repo, &[("a.txt", "a")], "old commit", "2026-12-20T10:00:00Z");
+        std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
+
+        let now = chrono::Utc::now();
+        let request = CollectRequest {
+            start: now - Duration::hours(6),
+            end: now + Duration::hours(6),
+        };
+        // No commits in window, repo not touched by agent activity -> no snapshot.
+        let untouched = collect(&Config::default(), &request, &[repo.clone()], &[]);
+        assert!(untouched.events.is_empty(), "events: {:?}", untouched.events);
+
+        // Touched by agent activity -> dirty snapshot is included.
+        let touched = collect(&Config::default(), &request, &[repo.clone()], &[repo]);
+        assert_eq!(touched.events.len(), 1);
+        assert_eq!(touched.events[0].kind, "git_status");
+    }
+
+    #[test]
+    fn historical_window_never_emits_status_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit_files(&repo, &[("a.txt", "a")], "initial", "2026-12-20T10:00:00Z");
+        std::fs::write(repo.join("dirty.txt"), "uncommitted").unwrap();
+
+        let outcome = collect(
+            &Config::default(),
+            &req("2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z"),
+            &[repo], &[]);
+        assert!(outcome.warnings.is_empty());
+        assert!(outcome.events.iter().all(|e| e.kind != "git_status"));
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].kind, "git_commit");
     }
 
     #[test]
@@ -679,8 +794,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
-            &[repo],
-        );
+            &[repo], &[]);
         assert!(outcome.warnings.is_empty());
         assert_eq!(outcome.events.len(), 1);
         assert_eq!(outcome.events[0].kind, "git_commit");
@@ -697,8 +811,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
-            &[plain, missing],
-        );
+            &[plain, missing], &[]);
         assert!(outcome.events.is_empty());
         assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
         assert_eq!(outcome.cursor, None);
@@ -709,8 +822,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
-            &[],
-        );
+            &[], &[]);
         assert!(outcome.events.is_empty());
         assert!(outcome.warnings.is_empty());
         assert_eq!(outcome.cursor, None);
@@ -734,8 +846,7 @@ mod tests {
                 alpha.clone(),
                 alpha.join("."),
                 beta.clone(),
-            ],
-        );
+            ], &[]);
 
         assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
         assert_eq!(outcome.events.len(), 2, "events: {:?}", outcome.events);
@@ -761,8 +872,7 @@ mod tests {
         let outcome = collect(
             &Config::default(),
             &req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z"),
-            &[repo],
-        );
+            &[repo], &[]);
         assert_eq!(outcome.events.len(), 1);
         let payload = outcome.events[0].payload();
         assert_eq!(

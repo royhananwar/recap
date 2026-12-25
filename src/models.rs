@@ -82,6 +82,9 @@ pub struct ProjectReport {
 pub struct DailyReport {
     pub date: String,
     pub timezone: String,
+    /// Wall-clock generation time. Skipped in serialized output so `--json`
+    /// reports are byte-identical across runs.
+    #[serde(skip_serializing)]
     pub generated_at: String,
     pub projects: Vec<ProjectReport>,
     pub markdown: String,

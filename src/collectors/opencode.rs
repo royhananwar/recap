@@ -182,13 +182,12 @@ impl Accumulator {
     /// Part time wins when it is inside the window; otherwise fall back to the
     /// message time when that is inside the window. `None` means both are out.
     fn resolve_ts(&self, msg_ts: i64, part_ts: Option<i64>) -> Option<i64> {
-        if let Some(pt) = part_ts {
-            if self.in_window(pt) {
-                return Some(pt);
-            }
-        }
-        if self.in_window(msg_ts) {
-            Some(msg_ts)
+        // Canonical timestamp: the part's own time when it has one, else the
+        // message time. The same value is used for window filtering, so an
+        // event's timestamp never depends on which window happened to collect it.
+        let ts = part_ts.unwrap_or(msg_ts);
+        if self.in_window(ts) {
+            Some(ts)
         } else {
             None
         }
@@ -1482,7 +1481,8 @@ mod tests {
             ms(2026, 12, 24, 23, 0),
             ms(2026, 12, 25, 1, 0),
         );
-        // Message inside window, part timestamp is yesterday -> clamp to message time.
+        // Message inside window, part timestamp is yesterday.
+        // Canonical time = part time (23:50), so it belongs to Dec 24, not Dec 25.
         insert_v2_message(
             &conn,
             "m_in",
@@ -1537,7 +1537,7 @@ mod tests {
             "ses_clamp",
             "assistant",
             -1,
-            ms(2026, 12, 24, 22, 0),
+            ms(2026, 12, 23, 22, 0),
             &json!({ "content": [] }),
         );
         insert_v2_part(
@@ -1548,7 +1548,7 @@ mod tests {
             1,
             "tool",
             None,
-            ms(2026, 12, 24, 22, 5),
+            ms(2026, 12, 23, 22, 5),
             &json!({
                 "type": "tool", "name": "read",
                 "state": { "status": "completed", "input": { "filePath": "/work/recap/src/old.rs" } }
@@ -1557,13 +1557,8 @@ mod tests {
         drop(conn);
 
         let outcome = collect_from_path(&path, &day_req(2026, 12, 25)).unwrap();
-        let reads = find_kind(&outcome.events, "file_read");
-        assert_eq!(reads.len(), 1);
-        assert_eq!(
-            reads[0].payload_str("file_path").as_deref(),
-            Some("/work/recap/src/a.rs")
-        );
-        assert_eq!(reads[0].started_at, rfc(2026, 12, 25, 0, 30));
+        // p_late's canonical time (23:50 on Dec 24) is outside this window.
+        assert!(find_kind(&outcome.events, "file_read").is_empty());
         let writes = find_kind(&outcome.events, "file_write");
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].started_at, rfc(2026, 12, 25, 0, 10));
@@ -1571,6 +1566,18 @@ mod tests {
             .events
             .iter()
             .any(|e| e.payload_str("file_path").as_deref() == Some("/work/recap/src/old.rs")));
+
+        // The same event is collected on Dec 24 at its canonical part time,
+        // independent of which window collected it.
+        let prev_day = collect_from_path(&path, &day_req(2026, 12, 24)).unwrap();
+        let reads = find_kind(&prev_day.events, "file_read");
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            reads[0].payload_str("file_path").as_deref(),
+            Some("/work/recap/src/a.rs")
+        );
+        assert_eq!(reads[0].started_at, rfc(2026, 12, 24, 23, 50));
+        assert!(find_kind(&prev_day.events, "file_write").is_empty());
     }
 
     #[test]

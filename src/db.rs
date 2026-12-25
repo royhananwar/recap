@@ -326,8 +326,37 @@ impl Db {
             return Ok(existing);
         }
         let id = format!("proj_{}", &sha256_hex(root)[..12]);
+        // Seeded names are the folder basename, which can collide (e.g.
+        // ~/work/api and ~/personal/api). Disambiguate with the parent folder
+        // and never steal a name or alias already used by another project.
+        let others = self.list_projects()?;
+        let taken = |candidate: &str| -> bool {
+            others.iter().any(|p| {
+                p.id != id
+                    && (p.name.eq_ignore_ascii_case(candidate)
+                        || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(candidate)))
+            })
+        };
+        let mut final_name = name.to_string();
+        if taken(&final_name) {
+            let parent = Path::new(root)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let with_parent = if parent.is_empty() {
+                format!("{}-{}", name, &id[5..9])
+            } else {
+                format!("{}-{}", parent, name)
+            };
+            final_name = if taken(&with_parent) {
+                format!("{}-{}", with_parent, &id[5..9])
+            } else {
+                with_parent
+            };
+        }
         let alias = basename(Path::new(root));
-        let aliases = if alias.is_empty() || alias == name {
+        let aliases = if alias.is_empty() || alias == final_name || taken(&alias) {
             vec![]
         } else {
             vec![alias]
@@ -337,11 +366,11 @@ impl Db {
         self.conn.execute(
             "INSERT INTO projects (id, name, root_path, aliases_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO NOTHING",
-            params![id, name, root, aliases_json, now],
+            params![id, final_name, root, aliases_json, now],
         )?;
         Ok(Project {
             id,
-            name: name.to_string(),
+            name: final_name,
             root_path: Some(root.to_string()),
             aliases,
             created_at: now,

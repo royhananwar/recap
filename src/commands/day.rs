@@ -4,7 +4,7 @@ use crate::commands::{build_day_report, local_day_window, QueryOpts};
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::Event;
-use crate::report::daily::{render_plain, render_raw};
+use crate::report::daily::render_raw;
 use crate::summarize::Summarizer;
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -35,13 +35,18 @@ pub async fn run(
         // `--json` wins over `--raw`; the report JSON already carries ids.
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if opts.raw {
-        let events_by_id: HashMap<String, Event> = events
-            .into_iter()
-            .map(|ev| (ev.id.clone(), ev))
-            .collect();
-        print!("{}", render_raw(&report, &events_by_id, &win.tz_name));
+        // Timeline-only (disabled) reports have no per-bullet evidence sections.
+        if report.projects.is_empty() {
+            print!("{}", report.markdown);
+        } else {
+            let events_by_id: HashMap<String, Event> = events
+                .into_iter()
+                .map(|ev| (ev.id.clone(), ev))
+                .collect();
+            print!("{}", render_raw(&report, &events_by_id, &win.tz_name));
+        }
     } else {
-        print!("{}", render_plain(&report));
+        print!("{}", report.markdown);
     }
 
     Ok(())

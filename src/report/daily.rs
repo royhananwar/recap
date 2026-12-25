@@ -353,7 +353,7 @@ pub fn render_plain(report: &DailyReport) -> String {
         if p.completed.is_empty() && p.in_progress.is_empty() && p.loose_ends.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n## {}\n", p.project));
+        out.push_str(&format!("\n## {}\n", project_heading(&p.project)));
         let sections: [(&str, &Vec<ReportBullet>); 3] = [
             ("Completed", &p.completed),
             ("In progress", &p.in_progress),
@@ -373,53 +373,73 @@ pub fn render_plain(report: &DailyReport) -> String {
     out
 }
 
+/// Sanitized project heading: project names are user-controlled (renames) or
+/// derived from folder names, so keep them single-line and redacted.
+fn project_heading(name: &str) -> String {
+    let clean = one_line(&redact_secrets(name));
+    if clean.is_empty() {
+        "Unassigned".to_string()
+    } else {
+        clean
+    }
+}
+
 pub fn render_raw(
     report: &DailyReport,
     events: &HashMap<String, Event>,
     timezone: &str,
 ) -> String {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
-    let plain = render_plain(report);
-
-    // Map each rendered bullet line to its evidence event ids.
-    let mut evidence_by_line: HashMap<String, Vec<String>> = HashMap::new();
-    for p in &report.projects {
-        for b in p
-            .completed
-            .iter()
-            .chain(p.in_progress.iter())
-            .chain(p.loose_ends.iter())
-        {
-            evidence_by_line
-                .entry(bullet_line(b))
-                .or_insert_with(|| b.event_ids.clone());
-        }
+    let has_activity = report.projects.iter().any(|p| {
+        !p.completed.is_empty() || !p.in_progress.is_empty() || !p.loose_ends.is_empty()
+    });
+    let mut out = format!("# Recap — {} ({})\n", report.date, report.timezone);
+    if !has_activity {
+        out.push_str("\nNo activity recorded for this day.\n");
+        return out;
     }
 
-    let mut out = String::new();
-    for line in plain.lines() {
-        out.push_str(line);
+    // Walk the report structure directly (same order as `render_plain`) so
+    // identical-looking bullets in different sections keep their own evidence.
+    let push_bullet = |out: &mut String, b: &ReportBullet| {
+        out.push_str(&bullet_line(b));
         out.push('\n');
-        if !line.starts_with("- ") {
+        for id in &b.event_ids {
+            if let Some(ev) = events.get(id) {
+                let title = ev
+                    .title
+                    .as_deref()
+                    .map(|t| one_line(&redact_secrets(t)))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "(no title)".to_string());
+                out.push_str(&format!(
+                    "  - [{}] {} {}: {}\n",
+                    ev.id,
+                    local_hhmm(&ev.started_at, tz),
+                    ev.kind,
+                    title
+                ));
+            }
+        }
+    };
+
+    for p in &report.projects {
+        if p.completed.is_empty() && p.in_progress.is_empty() && p.loose_ends.is_empty() {
             continue;
         }
-        if let Some(ids) = evidence_by_line.get(line) {
-            for id in ids {
-                if let Some(ev) = events.get(id) {
-                    let title = ev
-                        .title
-                        .as_deref()
-                        .map(|t| one_line(&redact_secrets(t)))
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| "(no title)".to_string());
-                    out.push_str(&format!(
-                        "  - [{}] {} {}: {}\n",
-                        ev.id,
-                        local_hhmm(&ev.started_at, tz),
-                        ev.kind,
-                        title
-                    ));
-                }
+        out.push_str(&format!("\n## {}\n", project_heading(&p.project)));
+        let sections: [(&str, &Vec<ReportBullet>); 3] = [
+            ("Completed", &p.completed),
+            ("In progress", &p.in_progress),
+            ("Loose ends", &p.loose_ends),
+        ];
+        for (title, bullets) in sections {
+            if bullets.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("\n### {}\n", title));
+            for b in bullets {
+                push_bullet(&mut out, b);
             }
         }
     }

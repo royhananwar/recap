@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::models::Event;
 use crate::util::{
     clean_title, format_rfc3339, now_rfc3339, parse_rfc3339, redact_secrets, sha256_hex,
+    truncate_chars,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -52,6 +53,17 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     let mut seen: HashSet<String> = HashSet::new();
 
     for path in &files {
+        // A transcript's mtime is its last write, which is never earlier than
+        // its last event. Files untouched since before the window cannot
+        // contain in-window events, so skip parsing them entirely.
+        if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(modified) = meta.modified() {
+                let modified: chrono::DateTime<chrono::Utc> = modified.into();
+                if modified < req.start {
+                    continue;
+                }
+            }
+        }
         collect_file(path, req, &mut events, &mut seen, &mut warnings);
     }
 
@@ -300,7 +312,10 @@ fn emit_prompt(
     seen: &mut HashSet<String>,
 ) {
     let title = clean_title(text, 200);
-    let payload = base_payload(ctx, json!({ "text": redact_secrets(text) }));
+    // Cap the stored prompt excerpt so long prompts (and anything redaction
+    // missed) are not persisted or exported verbatim in full.
+    let excerpt = truncate_chars(&redact_secrets(text), 2000);
+    let payload = base_payload(ctx, json!({ "text": excerpt }));
     push_event(events, seen, ctx, block_idx, "prompt", title, payload);
 }
 

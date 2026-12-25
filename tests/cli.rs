@@ -247,10 +247,9 @@ fn rerun_is_deterministic_and_idempotent() {
     );
 }
 
-/// Known bug: `DailyReport.generated_at` is `now_rfc3339()` (wall-clock time),
-/// so `recap today --json` is not byte-identical when runs straddle a second.
+/// `generated_at` is omitted from serialized reports, so two runs produce
+/// byte-identical `--json` output even when they straddle a second.
 #[test]
-#[ignore = "bug: DailyReport.generated_at is wall-clock time, so `recap today --json` is not byte-identical across runs"]
 fn today_json_is_byte_identical_across_runs() {
     // Arrange
     let env = TestEnv::new();
