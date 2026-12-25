@@ -39,6 +39,7 @@ pub struct QueryOpts {
     pub no_llm: bool,
     pub since: Option<String>,
     pub until: Option<String>,
+    pub verbose: bool,
 }
 
 /// Half-open UTC window `[start_utc, end_utc)` covering one local calendar day.
@@ -435,6 +436,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         no_llm: cli.no_llm,
         since: cli.since.clone(),
         until: cli.until.clone(),
+        verbose: cli.verbose,
     };
     // `--no-llm` is accepted and effectively always on: this build only ships
     // the deterministic summarizer, so the flag never errors.
@@ -481,7 +483,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             if cli.verbose
                 && matches!(
                     &other,
-                    None | Some(Command::Today) | Some(Command::Day { .. }) | Some(Command::Reindex)
+                    None | Some(Command::Today)
+                        | Some(Command::Day { .. })
+                        | Some(Command::Reindex)
+                        | Some(Command::Week)
+                        | Some(Command::Standup)
                 )
             {
                 if opts.no_llm {

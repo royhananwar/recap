@@ -183,7 +183,7 @@ fn render_standup(report: &StandupReport, events: Option<&HashMap<String, Event>
     out
 }
 
-fn render_standup_plain(report: &StandupReport) -> String {
+pub fn render_standup_plain(report: &StandupReport) -> String {
     render_standup(report, None)
 }
 
@@ -207,9 +207,9 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
     let det = DeterministicSummarizer {
         timezone: tz_name.clone(),
     };
-    let (y_report, _y_inputs, y_events) =
+    let (y_report, y_inputs, y_events) =
         summarize_day_from_db(cfg, db, yesterday, &det, true).await?;
-    let (t_report, _t_inputs, t_events) =
+    let (t_report, t_inputs, t_events) =
         summarize_day_from_db(cfg, db, today, &det, true).await?;
 
     let mut yesterday_section = DaySection {
@@ -234,13 +234,26 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
     }
 
     let blockers = collect_blockers(&[&yesterday_section, &today_section]);
-    let report = StandupReport {
+    let mut report = StandupReport {
         date: today.format("%Y-%m-%d").to_string(),
         timezone: tz_name,
         yesterday: yesterday_section,
         today: today_section,
         blockers,
     };
+
+    // One-call LLM standup recap over both days' collated facts. Deterministic
+    // providers and `--no-llm` skip this silently; failures keep the report.
+    if !opts.no_llm {
+        let _ = crate::summarize::llm::compose_standup(
+            cfg,
+            &mut report,
+            &y_inputs,
+            &t_inputs,
+            opts.verbose,
+        )
+        .await;
+    }
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

@@ -10,8 +10,11 @@ use crate::commands::{
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::Event;
-use crate::report::weekly::{build_week_report, filter_week_report, render_week_raw};
+use crate::report::weekly::{
+    build_week_report, filter_week_report, render_week_plain, render_week_raw,
+};
 use crate::summarize::deterministic::DeterministicSummarizer;
+use crate::summarize::{llm, SessionInput};
 use anyhow::Result;
 use chrono::{Datelike, Duration, NaiveDate};
 use std::collections::HashMap;
@@ -58,6 +61,7 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         timezone: tz_name.clone(),
     };
     let mut days = Vec::new();
+    let mut all_inputs: Vec<SessionInput> = Vec::new();
     let mut events_by_id: HashMap<String, Event> = HashMap::new();
     let mut date = since;
     loop {
@@ -66,6 +70,7 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         for ev in events {
             events_by_id.insert(ev.id.clone(), ev);
         }
+        all_inputs.extend(inputs.iter().cloned());
         days.push((date.format("%Y-%m-%d").to_string(), report, inputs));
         if date == until {
             break;
@@ -82,11 +87,37 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         &days,
     );
 
+    // One-call LLM weekly recap over all the week's collated facts. Deterministic
+    // providers and `--no-llm` skip this silently; failures keep the report.
+    let composed = if !opts.no_llm {
+        llm::compose_week(cfg, &mut report, &all_inputs, opts.verbose).await
+    } else {
+        false
+    };
+
     if let Some(filter) = opts.project.as_deref() {
         let project = db.find_project(filter)?.ok_or_else(|| {
             anyhow::anyhow!("project '{filter}' not found (try `recap projects`)")
         })?;
+        let composed_theme = if composed {
+            report
+                .projects
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.project.eq_ignore_ascii_case(&project.name))
+                .and_then(|(i, _)| report.themes.get(i).cloned())
+        } else {
+            None
+        };
         filter_week_report(&mut report, &project.name);
+        // Keep the composed theme line for the filtered project instead of the
+        // deterministic theme that `filter_week_report` recomputes.
+        if let Some(theme) = composed_theme {
+            if report.themes.len() == 1 {
+                report.themes[0] = theme;
+                report.markdown = render_week_plain(&report);
+            }
+        }
     }
 
     if opts.json {

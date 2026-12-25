@@ -7,8 +7,10 @@
 
 use super::deterministic::{summarize_session_rule, truncate_words};
 use super::{ReportInput, SessionInput, Summarizer};
+use crate::commands::standup::{BlockerItem, DaySection, StandupReport};
 use crate::config::{config_dir, set_dir_permissions, set_file_permissions, Config};
 use crate::models::{DailyReport, Event, ReportBullet, SessionSummary};
+use crate::report::weekly::{NextItem, RecurringBlocker, WeekReport};
 use crate::util::{one_line, redact_secrets, sha256_hex, truncate_chars};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -542,9 +544,29 @@ Write the recap as a teammate would say it in standup: for each project, 1 to 4 
 Reply with ONLY a JSON object: {"projects":[{"project":"<exact project name>","bullets":[{"text":"...","sessions":["<session id>", ...]}]}]} containing one entry for every input project, each bullet citing the session id(s) its facts came from (ids exactly as given in "session"). No markdown fences, no commentary."#;
 const COMPOSE_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid recap JSON object of the shape {"projects":[{"project":"<name>","bullets":[{"text":"...","sessions":["<session id>"]}]}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
+const WEEK_SYSTEM_PROMPT: &str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]}.
+
+For each project write the weekly outcome as 1 to 4 standup-style bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE the week's sessions: group related commits, files and activity into themes, mention counts, names, files, commits or ticket/MR IDs only when accurate, and never invent facts. Also set a short theme phrase per project. List recurring blockers (at most 4; only ones present in the facts; omit or [] if none) and next-week items (at most 5; "continue" for unfinished or in-progress work, "follow_up" for open questions). Bullets must cite the session id(s) their facts came from, using the ids exactly as given in "session".
+
+Reply with ONLY a JSON object: {"projects":[{"project":"<exact name>","theme":"<short theme phrase, max 70 chars>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]} with one entry per input project. No markdown, no commentary."#;
+
+const WEEK_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid weekly recap JSON object of the shape {"projects":[{"project":"<exact name>","theme":"<short theme phrase>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
+const STANDUP_SYSTEM_PROMPT: &str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
+
+For yesterday and today write 1 to 3 short standup-style bullets per project (each at most 140 characters, one line, plain text, no markdown) summarising what was done or is in progress, grouping related commits, files and activity into themes; omit a project's entry only if it had nothing meaningful. For blockers, mention each real blocker or open question (at most 5), phrased naturally, with the project it belongs to and the session ids it came from; if none, return an empty blockers array. Use ONLY the facts; never invent numbers, names, or ticket IDs; keep names and IDs accurate.
+
+Reply with ONLY a JSON object: {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Bullet/blocker citations must use session ids exactly as given in "session". No markdown, no commentary."#;
+
+const STANDUP_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid standup JSON object of the shape {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[...],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Reply again with ONLY that JSON object, one entry per relevant project per day, bullets/blockers as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
 const COMPOSE_MAX_SESSIONS_PER_PROJECT: usize = 24;
+const COMPOSE_WEEK_MAX_SESSIONS_PER_PROJECT: usize = 28;
 const COMPOSE_MAX_COMMITS: usize = 12;
 const COMPOSE_MAX_BULLETS_PER_PROJECT: usize = 6;
+const COMPOSE_MAX_WEEK_BLOCKERS: usize = 5;
+const COMPOSE_MAX_NEXT_ITEMS: usize = 6;
+const COMPOSE_MAX_STANDUP_BLOCKERS: usize = 6;
 
 #[derive(Debug, Clone, Serialize)]
 struct Message {
@@ -580,6 +602,11 @@ struct ChatRequest<'a> {
 const GO_CHAT_MAX_TOKENS: u32 = 3000;
 /// Output budget for generic OpenAI-compatible (`local`) endpoints.
 const LOCAL_CHAT_MAX_TOKENS: u32 = 1500;
+/// Output budget for OpenCode Go compose calls (daily, weekly, standup): the
+/// model writes every project's human-language recap in one reply.
+const GO_COMPOSE_MAX_TOKENS: u32 = 8000;
+/// Output budget for `local` / `openai-compatible` compose calls.
+const LOCAL_COMPOSE_MAX_TOKENS: u32 = 3000;
 
 #[allow(dead_code)] // kept for the optional per-session phrasing path (production composes at report level)
 fn session_user_prompt(summary: &SessionSummary) -> String {
@@ -954,6 +981,45 @@ fn parse_narration(content: &str) -> Result<Vec<NarrationProject>> {
     Ok(out)
 }
 
+/// Resolve model bullets into evidence-bearing report bullets. Session
+/// citations are validated against `sessions`: unknown ids are dropped, and if
+/// none remain, every session of the project is cited. Event ids are the union
+/// of the cited sessions' evidence ids, deduped in order.
+fn resolve_cited_bullets(bullets: &[NarrationBullet], sessions: &[DigestSession]) -> Vec<ReportBullet> {
+    let mut out: Vec<ReportBullet> = Vec::new();
+    for b in bullets {
+        let mut refs: Vec<&DigestSession> = Vec::new();
+        for cited in &b.sessions {
+            if let Some(ds) = sessions.iter().find(|d| d.short == *cited) {
+                if !refs.iter().any(|r| r.full == ds.full) {
+                    refs.push(ds);
+                }
+            }
+        }
+        if refs.is_empty() {
+            refs = sessions.iter().collect();
+        }
+        let mut session_ids: Vec<String> = Vec::new();
+        let mut event_ids: Vec<String> = Vec::new();
+        for ds in refs {
+            if !session_ids.contains(&ds.full) {
+                session_ids.push(ds.full.clone());
+            }
+            for ev in &ds.evidence {
+                if !event_ids.contains(ev) {
+                    event_ids.push(ev.clone());
+                }
+            }
+        }
+        out.push(ReportBullet {
+            text: truncate_words(&b.text, 180),
+            session_ids,
+            event_ids,
+        });
+    }
+    out
+}
+
 /// Replace each project's deterministic bullets with the model's composed
 /// bullets. Session citations are validated against the digest's session ids
 /// for that project (unknown ids are dropped; if none remain, every session of
@@ -973,18 +1039,724 @@ fn apply_narration(
         let Some(narr) = narration.iter().find(|n| n.project.eq_ignore_ascii_case(&p.project)) else {
             continue;
         };
-        let mut bullets_out: Vec<ReportBullet> = Vec::new();
-        for b in &narr.bullets {
+        let bullets_out = resolve_cited_bullets(&narr.bullets, &digest_proj.sessions);
+        if bullets_out.is_empty() {
+            continue;
+        }
+        bullet_total += bullets_out.len();
+        p.completed = bullets_out;
+        p.in_progress.clear();
+        p.loose_ends.clear();
+        rewritten += 1;
+    }
+    (rewritten, bullet_total)
+}
+
+// ---------------------------------------------------------------------------
+// Weekly and standup composition: one call over collated facts per report
+// ---------------------------------------------------------------------------
+
+fn configured_provider_is_llm(cfg: &Config) -> bool {
+    matches!(
+        cfg.summarizer.provider.trim().to_ascii_lowercase().as_str(),
+        "opencode-go" | "local" | "openai-compatible"
+    )
+}
+
+fn clean_text(s: &str, max_chars: usize) -> Option<String> {
+    let t = one_line(&redact_secrets(s));
+    if t.is_empty() || t.chars().count() > max_chars {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+fn input_project(input: &SessionInput) -> String {
+    input
+        .session
+        .summary
+        .as_ref()
+        .map(|s| s.project.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "Unassigned".to_string())
+}
+
+/// Local `YYYY-MM-DD` of an ISO timestamp in `tz`, falling back to `fallback`
+/// when the timestamp cannot be parsed.
+fn input_local_date(ts: &str, tz: chrono_tz::Tz, fallback: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&tz).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Build per-project digest entries (JSON facts + session id/evidence mappings)
+/// for the given project names, pulling the matching inputs per project. Inputs
+/// are matched on the session summary's project (case-insensitive, "Unassigned"
+/// when empty). Each project is capped at 28 sessions — the most recent ones
+/// (tail of the chronological input list) so the end of the week/day is kept.
+fn digest_projects_for(
+    project_names: &[String],
+    fallback_date: &str,
+    tz: chrono_tz::Tz,
+    inputs: &[SessionInput],
+) -> (Vec<Value>, Vec<ProjectDigest>) {
+    let mut projects_json: Vec<Value> = Vec::new();
+    let mut projects: Vec<ProjectDigest> = Vec::new();
+    for name in project_names {
+        let matches: Vec<&SessionInput> = inputs
+            .iter()
+            .filter(|i| input_project(i).eq_ignore_ascii_case(name))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        let skip = matches
+            .len()
+            .saturating_sub(COMPOSE_WEEK_MAX_SESSIONS_PER_PROJECT);
+        let mut ds: Vec<DigestSession> = Vec::new();
+        let mut sessions_json: Vec<Value> = Vec::new();
+        for input in &matches[skip..] {
+            ds.push(DigestSession {
+                short: crate::util::short_id(&input.session.id),
+                full: input.session.id.clone(),
+                evidence: evidence_event_ids(input),
+            });
+            let date = input_local_date(&input.session.started_at, tz, fallback_date);
+            let mut digest = session_digest(input, tz);
+            if let Value::Object(map) = &mut digest {
+                map.insert("date".to_string(), Value::String(date));
+            }
+            sessions_json.push(digest);
+        }
+        if ds.is_empty() {
+            continue;
+        }
+        projects_json.push(json!({ "project": name, "sessions": sessions_json }));
+        projects.push(ProjectDigest {
+            name: name.clone(),
+            sessions: ds,
+        });
+    }
+    (projects_json, projects)
+}
+
+fn build_week_digest(week: &WeekReport, inputs: &[SessionInput]) -> (Value, Vec<ProjectDigest>) {
+    let tz = crate::util::parse_tz(&week.timezone).unwrap_or(chrono_tz::Tz::UTC);
+    let names: Vec<String> = week.projects.iter().map(|p| p.project.clone()).collect();
+    let (projects_json, projects) =
+        digest_projects_for(&names, &week.range_end, tz, inputs);
+    let digest = json!({
+        "range_start": week.range_start,
+        "range_end": week.range_end,
+        "timezone": week.timezone,
+        "projects": projects_json,
+    });
+    (digest, projects)
+}
+
+fn week_compose_request_messages(digest: &Value) -> Vec<Message> {
+    vec![
+        Message::new("system", WEEK_SYSTEM_PROMPT),
+        Message::new("user", digest.to_string()),
+    ]
+}
+
+fn week_repair_request_messages(digest: &Value, previous_reply: &str) -> Vec<Message> {
+    let mut messages = week_compose_request_messages(digest);
+    messages.push(Message::new(
+        "assistant",
+        truncate_chars(previous_reply, 4000),
+    ));
+    messages.push(Message::new("user", WEEK_REPAIR_PROMPT));
+    messages
+}
+
+struct WeekNarrationProject {
+    project: String,
+    theme: Option<String>,
+    bullets: Vec<NarrationBullet>,
+}
+
+struct WeekNarration {
+    projects: Vec<WeekNarrationProject>,
+    recurring_blockers: Option<Vec<String>>,
+    next_week: Option<Vec<NextItem>>,
+}
+
+fn parse_narration_bullets(items: &[Value]) -> Vec<NarrationBullet> {
+    let mut out = Vec::new();
+    for item in items.iter().take(COMPOSE_MAX_BULLETS_PER_PROJECT) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(text) = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|t| clean_text(t, 400))
+        else {
+            continue;
+        };
+        let sessions = obj
+            .get("sessions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(NarrationBullet { text, sessions });
+    }
+    out
+}
+
+/// Parse and validate a weekly compose reply. Malformed JSON, a missing
+/// projects array or zero usable bullets across all projects is an error
+/// (triggering one repair retry, then deterministic fallback). Invalid
+/// individual items are skipped leniently.
+fn parse_week_narration(content: &str) -> Result<WeekNarration> {
+    let body = json_object_slice(content).ok_or_else(|| anyhow!("reply is not a JSON object"))?;
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| anyhow!("reply is not a valid weekly recap JSON object: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow!("reply is not a JSON object"))?;
+    let projects_v = obj
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("reply had no projects array"))?;
+    let mut projects: Vec<WeekNarrationProject> = Vec::new();
+    let mut total_bullets = 0usize;
+    for entry in projects_v {
+        let Some(p) = entry.as_object() else {
+            continue;
+        };
+        let Some(name) = p
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|s| one_line(&redact_secrets(s)))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let theme = p
+            .get("theme")
+            .and_then(Value::as_str)
+            .and_then(|t| clean_text(t, 120));
+        let bullets = p
+            .get("bullets")
+            .and_then(Value::as_array)
+            .map(|arr| parse_narration_bullets(arr))
+            .unwrap_or_default();
+        total_bullets += bullets.len();
+        if theme.is_none() && bullets.is_empty() {
+            continue;
+        }
+        projects.push(WeekNarrationProject {
+            project: name,
+            theme,
+            bullets,
+        });
+    }
+    if projects.is_empty() || total_bullets == 0 {
+        bail!("reply contained no usable weekly recap bullets");
+    }
+    let recurring_blockers = obj
+        .get("recurring_blockers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| clean_text(s, 160))
+                .take(COMPOSE_MAX_WEEK_BLOCKERS)
+                .collect::<Vec<_>>()
+        });
+    let next_week = obj.get("next_week").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .take(COMPOSE_MAX_NEXT_ITEMS)
+            .filter_map(|item| {
+                let o = item.as_object()?;
+                let text = clean_text(o.get("text")?.as_str()?, 160)?;
+                let kind = match o.get("kind").and_then(Value::as_str) {
+                    Some("follow_up") => "follow_up",
+                    _ => "continue",
+                };
+                Some(NextItem {
+                    text,
+                    kind: kind.to_string(),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(WeekNarration {
+        projects,
+        recurring_blockers,
+        next_week,
+    })
+}
+
+/// Apply a parsed weekly narration to a clone of `week`. Returns the updated
+/// report, the number of projects rewritten (theme and/or outcomes), and the
+/// number of bullets written. Projects the model omitted keep deterministic
+/// text; an absent/empty blockers or next-week list keeps deterministic items.
+fn apply_week_narration(
+    week: &WeekReport,
+    digest_projects: &[ProjectDigest],
+    narration: &WeekNarration,
+) -> (WeekReport, usize, usize) {
+    let mut updated = week.clone();
+    let mut rewritten = 0usize;
+    let mut bullet_total = 0usize;
+    let mut themes: Vec<String> = Vec::with_capacity(updated.projects.len());
+    for (idx, p) in updated.projects.iter_mut().enumerate() {
+        let narr = narration
+            .projects
+            .iter()
+            .find(|n| n.project.eq_ignore_ascii_case(&p.project));
+        let mut touched = false;
+        let theme_line = match narr.and_then(|n| n.theme.as_ref()) {
+            Some(theme) => {
+                touched = true;
+                format!("{}: {}", p.project, theme)
+            }
+            None => week.themes.get(idx).cloned().unwrap_or_else(|| {
+                format!(
+                    "{}: {} session(s), {} commit(s) across {} day(s)",
+                    p.project, p.sessions, p.commits, p.days
+                )
+            }),
+        };
+        themes.push(theme_line);
+        if let Some(n) = narr {
+            if !n.bullets.is_empty() {
+                if let Some(dp) = digest_projects
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&p.project))
+                {
+                    let bullets_out = resolve_cited_bullets(&n.bullets, &dp.sessions);
+                    if !bullets_out.is_empty() {
+                        bullet_total += bullets_out.len();
+                        p.outcomes = bullets_out;
+                        touched = true;
+                    }
+                }
+            }
+        }
+        if touched {
+            rewritten += 1;
+        }
+    }
+    updated.themes = themes;
+
+    if let Some(list) = &narration.recurring_blockers {
+        if !list.is_empty() {
+            updated.recurring_blockers = list
+                .iter()
+                .map(|text| {
+                    let days = week
+                        .recurring_blockers
+                        .iter()
+                        .find(|b| b.text.eq_ignore_ascii_case(text))
+                        .map(|b| b.days)
+                        .unwrap_or(1);
+                    RecurringBlocker {
+                        text: text.clone(),
+                        days,
+                    }
+                })
+                .collect();
+        }
+    }
+    if let Some(list) = &narration.next_week {
+        if !list.is_empty() {
+            updated.next_week = list.clone();
+        }
+    }
+    (updated, rewritten, bullet_total)
+}
+
+/// LLM-compose the human-language weekly report from the week's collated facts
+/// (one call). Rewrites `week.themes`, `week.projects[..].outcomes`,
+/// `week.recurring_blockers`, `week.next_week` and `week.markdown` in place on
+/// success; returns false (deterministic report untouched) when the provider is
+/// not an LLM provider, lacks config, or fails.
+pub async fn compose_week(
+    cfg: &Config,
+    week: &mut WeekReport,
+    inputs: &[SessionInput],
+    verbose: bool,
+) -> bool {
+    if !configured_provider_is_llm(cfg) {
+        return false;
+    }
+    let (digest, projects) = build_week_digest(week, inputs);
+    if projects.is_empty() {
+        return false;
+    }
+    let llm = LlmSummarizer::from_config_verbose(cfg, verbose);
+    llm.vintro();
+    let session_total: usize = projects.iter().map(|p| p.sessions.len()).sum();
+    llm.vlog(&format!(
+        "compose: week {}→{}: {} project(s), {session_total} session(s) of facts for the weekly recap",
+        week.range_start,
+        week.range_end,
+        projects.len()
+    ));
+    if let Some(reason) = llm.missing_config_reason() {
+        llm.warn_once("config", &reason);
+        llm.vlog(&format!("compose skipped: {reason} → deterministic report"));
+        return false;
+    }
+    let budget = llm.compose_max_tokens();
+    let started = Instant::now();
+    let messages = week_compose_request_messages(&digest);
+    let reply = match llm.chat_with_budget(&messages, budget).await {
+        Ok(r) => r,
+        Err(e) => {
+            llm.vlog(&format!(
+                "compose request failed in {:.2}s: {e} → deterministic report",
+                started.elapsed().as_secs_f64()
+            ));
+            llm.warn_once("compose", &e.to_string());
+            return false;
+        }
+    };
+    let mut repaired = false;
+    let parsed = match parse_week_narration(&reply) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            repaired = true;
+            llm.vlog("compose reply was not the expected weekly recap JSON → repair retry");
+            let repair = week_repair_request_messages(&digest, &reply);
+            match llm.chat_with_budget(&repair, budget).await {
+                Ok(reply2) => parse_week_narration(&reply2)
+                    .map_err(|_| anyhow!("invalid JSON reply after retry")),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match parsed {
+        Ok(narration) => {
+            let (mut updated, rewritten, bullet_total) =
+                apply_week_narration(week, &projects, &narration);
+            if rewritten == 0 {
+                llm.vlog(&format!(
+                    "compose reply matched no known project in {:.2}s → deterministic report",
+                    started.elapsed().as_secs_f64()
+                ));
+                llm.warn_once("compose", "compose reply matched no known project");
+                return false;
+            }
+            updated.markdown = crate::report::weekly::render_week_plain(&updated);
+            let kept = projects.len().saturating_sub(rewritten);
+            if kept > 0 {
+                llm.vlog(&format!(
+                    "compose kept deterministic text for {kept} project(s)"
+                ));
+            }
+            let after = if repaired { " (after repair)" } else { "" };
+            llm.vlog(&format!(
+                "compose ok{after} in {:.2}s ({} project(s), {bullet_total} bullet(s), human-language weekly recap)",
+                started.elapsed().as_secs_f64(),
+                rewritten
+            ));
+            *week = updated;
+            true
+        }
+        Err(e) => {
+            llm.vlog(&format!(
+                "compose failed in {:.2}s: {e} → deterministic report",
+                started.elapsed().as_secs_f64()
+            ));
+            llm.warn_once("compose", &e.to_string());
+            false
+        }
+    }
+}
+
+struct StandupDigest {
+    value: Value,
+    yesterday: Vec<ProjectDigest>,
+    today: Vec<ProjectDigest>,
+}
+
+fn build_standup_digest(
+    report: &StandupReport,
+    yesterday_inputs: &[SessionInput],
+    today_inputs: &[SessionInput],
+) -> StandupDigest {
+    let tz = crate::util::parse_tz(&report.timezone).unwrap_or(chrono_tz::Tz::UTC);
+    let y_names: Vec<String> = report
+        .yesterday
+        .projects
+        .iter()
+        .map(|p| p.project.clone())
+        .collect();
+    let t_names: Vec<String> = report
+        .today
+        .projects
+        .iter()
+        .map(|p| p.project.clone())
+        .collect();
+    let (y_json, yesterday) =
+        digest_projects_for(&y_names, &report.yesterday.date, tz, yesterday_inputs);
+    let (t_json, today) =
+        digest_projects_for(&t_names, &report.today.date, tz, today_inputs);
+    let blockers_json: Vec<Value> = report
+        .blockers
+        .iter()
+        .map(|b| json!({ "project": b.project, "text": b.text }))
+        .collect();
+    let value = json!({
+        "date": report.date,
+        "timezone": report.timezone,
+        "yesterday": { "date": report.yesterday.date, "projects": y_json },
+        "today": { "date": report.today.date, "projects": t_json },
+        "blockers": blockers_json,
+    });
+    StandupDigest {
+        value,
+        yesterday,
+        today,
+    }
+}
+
+fn standup_compose_request_messages(digest: &Value) -> Vec<Message> {
+    vec![
+        Message::new("system", STANDUP_SYSTEM_PROMPT),
+        Message::new("user", digest.to_string()),
+    ]
+}
+
+fn standup_repair_request_messages(digest: &Value, previous_reply: &str) -> Vec<Message> {
+    let mut messages = standup_compose_request_messages(digest);
+    messages.push(Message::new(
+        "assistant",
+        truncate_chars(previous_reply, 4000),
+    ));
+    messages.push(Message::new("user", STANDUP_REPAIR_PROMPT));
+    messages
+}
+
+struct StandupBlockerReply {
+    text: String,
+    project: String,
+    sessions: Vec<String>,
+}
+
+struct StandupNarration {
+    yesterday: Vec<NarrationProject>,
+    today: Vec<NarrationProject>,
+    blockers: Option<Vec<StandupBlockerReply>>,
+}
+
+fn parse_standup_section(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<NarrationProject>> {
+    let items = match obj.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => bail!("\"{key}\" was not an array"),
+    };
+    let mut out: Vec<NarrationProject> = Vec::new();
+    for entry in items {
+        let Some(p) = entry.as_object() else {
+            continue;
+        };
+        let Some(name) = p
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|s| one_line(&redact_secrets(s)))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let bullets = p
+            .get("bullets")
+            .and_then(Value::as_array)
+            .map(|arr| parse_narration_bullets(arr))
+            .unwrap_or_default();
+        if bullets.is_empty() {
+            continue;
+        }
+        out.push(NarrationProject {
+            project: name,
+            bullets,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse and validate a standup compose reply. Malformed JSON or a reply with
+/// no usable section entry and no `blockers` array is an error (one repair
+/// retry, then deterministic fallback). Invalid items are skipped leniently.
+fn parse_standup_narration(content: &str) -> Result<StandupNarration> {
+    let body = json_object_slice(content).ok_or_else(|| anyhow!("reply is not a JSON object"))?;
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| anyhow!("reply is not a valid standup JSON object: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow!("reply is not a JSON object"))?;
+    let yesterday = parse_standup_section(obj, "yesterday")?;
+    let today = parse_standup_section(obj, "today")?;
+    let blockers = match obj.get("blockers") {
+        Some(Value::Array(arr)) => {
+            let mut out: Vec<StandupBlockerReply> = Vec::new();
+            for item in arr.iter().take(COMPOSE_MAX_STANDUP_BLOCKERS) {
+                let Some(b) = item.as_object() else {
+                    continue;
+                };
+                let Some(text) = b
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .and_then(|t| clean_text(t, 160))
+                else {
+                    continue;
+                };
+                let project = b
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(|p| one_line(&redact_secrets(p)))
+                    .unwrap_or_default();
+                let sessions = b
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(StandupBlockerReply {
+                    text,
+                    project,
+                    sessions,
+                });
+            }
+            Some(out)
+        }
+        // Absent or non-array: keep deterministic blockers.
+        _ => None,
+    };
+    if yesterday.is_empty() && today.is_empty() && blockers.is_none() {
+        bail!("reply contained no usable standup recap");
+    }
+    Ok(StandupNarration {
+        yesterday,
+        today,
+        blockers,
+    })
+}
+
+fn apply_standup_section(
+    section: &mut DaySection,
+    digest_projects: &[ProjectDigest],
+    narrations: &[NarrationProject],
+) -> (usize, usize) {
+    let mut rewritten = 0usize;
+    let mut bullet_total = 0usize;
+    for p in section.projects.iter_mut() {
+        let Some(narr) = narrations
+            .iter()
+            .find(|n| n.project.eq_ignore_ascii_case(&p.project))
+        else {
+            continue;
+        };
+        let Some(dp) = digest_projects
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(&p.project))
+        else {
+            continue;
+        };
+        if narr.bullets.is_empty() || dp.sessions.is_empty() {
+            continue;
+        }
+        let bullets_out = resolve_cited_bullets(&narr.bullets, &dp.sessions);
+        if bullets_out.is_empty() {
+            continue;
+        }
+        bullet_total += bullets_out.len();
+        p.completed = bullets_out;
+        p.in_progress.clear();
+        p.loose_ends.clear();
+        rewritten += 1;
+    }
+    (rewritten, bullet_total)
+}
+
+/// Apply a parsed standup narration to a clone of `report`. Returns the
+/// updated report, the number of projects rewritten across both sections, the
+/// number of bullets written, and whether the blockers list was rewritten.
+fn apply_standup_narration(
+    report: &StandupReport,
+    digest: &StandupDigest,
+    narration: &StandupNarration,
+) -> (StandupReport, usize, usize, bool) {
+    let mut updated = report.clone();
+    let (y_rewritten, y_bullets) = apply_standup_section(
+        &mut updated.yesterday,
+        &digest.yesterday,
+        &narration.yesterday,
+    );
+    let (t_rewritten, t_bullets) = apply_standup_section(
+        &mut updated.today,
+        &digest.today,
+        &narration.today,
+    );
+
+    let mut blockers_rewritten = false;
+    if let Some(list) = &narration.blockers {
+        blockers_rewritten = true;
+        let mut project_names: Vec<String> = Vec::new();
+        for p in updated
+            .yesterday
+            .projects
+            .iter()
+            .chain(updated.today.projects.iter())
+        {
+            if !project_names.iter().any(|n| n.eq_ignore_ascii_case(&p.project)) {
+                project_names.push(p.project.clone());
+            }
+        }
+        let all_sessions: Vec<&DigestSession> = digest
+            .yesterday
+            .iter()
+            .chain(digest.today.iter())
+            .flat_map(|d| d.sessions.iter())
+            .collect();
+        let mut out: Vec<BlockerItem> = Vec::new();
+        for b in list.iter().take(COMPOSE_MAX_STANDUP_BLOCKERS) {
+            let project = project_names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(&b.project))
+                .cloned()
+                .unwrap_or_else(|| "Unassigned".to_string());
+            let candidates: Vec<&DigestSession> = digest
+                .yesterday
+                .iter()
+                .chain(digest.today.iter())
+                .filter(|d| d.name.eq_ignore_ascii_case(&project))
+                .flat_map(|d| d.sessions.iter())
+                .collect();
+            let lookup_pool: &[&DigestSession] = if candidates.is_empty() {
+                &all_sessions
+            } else {
+                &candidates
+            };
             let mut refs: Vec<&DigestSession> = Vec::new();
             for cited in &b.sessions {
-                if let Some(ds) = digest_proj.sessions.iter().find(|d| d.short == *cited) {
+                if let Some(ds) = lookup_pool.iter().find(|d| d.short == *cited) {
                     if !refs.iter().any(|r| r.full == ds.full) {
                         refs.push(ds);
                     }
                 }
             }
-            if refs.is_empty() {
-                refs = digest_proj.sessions.iter().collect();
+            if refs.is_empty() && !candidates.is_empty() {
+                refs = candidates.clone();
             }
             let mut session_ids: Vec<String> = Vec::new();
             let mut event_ids: Vec<String> = Vec::new();
@@ -998,22 +1770,112 @@ fn apply_narration(
                     }
                 }
             }
-            bullets_out.push(ReportBullet {
-                text: truncate_words(&b.text, 180),
+            out.push(BlockerItem {
+                project,
+                text: b.text.clone(),
                 session_ids,
                 event_ids,
             });
         }
-        if bullets_out.is_empty() {
-            continue;
-        }
-        bullet_total += bullets_out.len();
-        p.completed = bullets_out;
-        p.in_progress.clear();
-        p.loose_ends.clear();
-        rewritten += 1;
+        updated.blockers = out;
     }
-    (rewritten, bullet_total)
+    (
+        updated,
+        y_rewritten + t_rewritten,
+        y_bullets + t_bullets,
+        blockers_rewritten,
+    )
+}
+
+/// LLM-compose the standup update from both days' collated facts (one call).
+/// Rewrites the day sections' composed bullets and the blockers list in place
+/// on success; returns false (deterministic report untouched) when the
+/// provider is not an LLM provider, lacks config, or fails.
+pub async fn compose_standup(
+    cfg: &Config,
+    report: &mut StandupReport,
+    yesterday_inputs: &[SessionInput],
+    today_inputs: &[SessionInput],
+    verbose: bool,
+) -> bool {
+    if !configured_provider_is_llm(cfg) {
+        return false;
+    }
+    let digest = build_standup_digest(report, yesterday_inputs, today_inputs);
+    if digest.yesterday.is_empty() && digest.today.is_empty() {
+        return false;
+    }
+    let llm = LlmSummarizer::from_config_verbose(cfg, verbose);
+    llm.vintro();
+    let y_sessions: usize = digest.yesterday.iter().map(|p| p.sessions.len()).sum();
+    let t_sessions: usize = digest.today.iter().map(|p| p.sessions.len()).sum();
+    llm.vlog(&format!(
+        "compose: standup {}: yesterday {y_sessions} session(s), today {t_sessions} session(s) of facts for the standup recap",
+        report.date
+    ));
+    if let Some(reason) = llm.missing_config_reason() {
+        llm.warn_once("config", &reason);
+        llm.vlog(&format!("compose skipped: {reason} → deterministic report"));
+        return false;
+    }
+    let budget = llm.compose_max_tokens();
+    let started = Instant::now();
+    let messages = standup_compose_request_messages(&digest.value);
+    let reply = match llm.chat_with_budget(&messages, budget).await {
+        Ok(r) => r,
+        Err(e) => {
+            llm.vlog(&format!(
+                "compose request failed in {:.2}s: {e} → deterministic report",
+                started.elapsed().as_secs_f64()
+            ));
+            llm.warn_once("compose", &e.to_string());
+            return false;
+        }
+    };
+    let mut repaired = false;
+    let parsed = match parse_standup_narration(&reply) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            repaired = true;
+            llm.vlog("compose reply was not the expected standup JSON → repair retry");
+            let repair = standup_repair_request_messages(&digest.value, &reply);
+            match llm.chat_with_budget(&repair, budget).await {
+                Ok(reply2) => parse_standup_narration(&reply2)
+                    .map_err(|_| anyhow!("invalid JSON reply after retry")),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match parsed {
+        Ok(narration) => {
+            let (updated, rewritten_projects, bullet_total, blockers_rewritten) =
+                apply_standup_narration(report, &digest, &narration);
+            if rewritten_projects == 0 && !blockers_rewritten {
+                llm.vlog(&format!(
+                    "compose reply matched no known project in {:.2}s → deterministic report",
+                    started.elapsed().as_secs_f64()
+                ));
+                llm.warn_once("compose", "compose reply matched no known project");
+                return false;
+            }
+            let after = if repaired { " (after repair)" } else { "" };
+            llm.vlog(&format!(
+                "compose ok{after} in {:.2}s ({} project(s), {bullet_total} bullet(s), human-language standup)",
+                started.elapsed().as_secs_f64(),
+                rewritten_projects
+            ));
+            *report = updated;
+            true
+        }
+        Err(e) => {
+            llm.vlog(&format!(
+                "compose failed in {:.2}s: {e} → deterministic report",
+                started.elapsed().as_secs_f64()
+            ));
+            llm.warn_once("compose", &e.to_string());
+            false
+        }
+    }
 }
 
 fn daily_session_id() -> String {
@@ -1181,13 +2043,26 @@ impl LlmSummarizer {
         serde_json::to_value(&body).map_err(|e| anyhow!("failed to encode chat request: {e}"))
     }
 
+    /// Output budget for compose calls (daily, weekly, standup).
+    fn compose_max_tokens(&self) -> u32 {
+        if self.provider == "opencode-go" {
+            GO_COMPOSE_MAX_TOKENS
+        } else {
+            LOCAL_COMPOSE_MAX_TOKENS
+        }
+    }
+
     async fn chat(&self, messages: &[Message]) -> Result<String> {
-        let is_go = self.provider == "opencode-go";
-        let max_tokens = if is_go {
+        let max_tokens = if self.provider == "opencode-go" {
             GO_CHAT_MAX_TOKENS
         } else {
             LOCAL_CHAT_MAX_TOKENS
         };
+        self.chat_with_budget(messages, max_tokens).await
+    }
+
+    async fn chat_with_budget(&self, messages: &[Message], max_tokens: u32) -> Result<String> {
+        let is_go = self.provider == "opencode-go";
         let mut reasoning_effort = if is_go { Some("none") } else { None };
         let url = chat_url(&self.endpoint);
         let mut body = self.chat_body(messages, max_tokens, reasoning_effort)?;
@@ -1289,8 +2164,9 @@ impl Summarizer for LlmSummarizer {
             return Ok(false);
         }
         let started = Instant::now();
+        let budget = self.compose_max_tokens();
         let messages = compose_request_messages(&digest);
-        let reply = match self.chat(&messages).await {
+        let reply = match self.chat_with_budget(&messages, budget).await {
             Ok(r) => r,
             Err(e) => {
                 self.vlog(&format!(
@@ -1308,7 +2184,7 @@ impl Summarizer for LlmSummarizer {
                 repaired = true;
                 self.vlog("compose reply was not the expected recap JSON → repair retry");
                 let repair = compose_repair_request_messages(&digest, &reply);
-                match self.chat(&repair).await {
+                match self.chat_with_budget(&repair, budget).await {
                     Ok(reply2) => parse_narration(&reply2)
                         .map_err(|_| anyhow!("invalid JSON reply after retry")),
                     Err(e) => Err(e),
@@ -2849,5 +3725,609 @@ mod tests {
         assert!(md.contains("[aaaaaaaa]"), "{md}");
         assert!(!md.contains("committed 2:"), "{md}");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    // ---- weekly / standup composition -------------------------------------
+
+    struct ComposeTestEnv {
+        _env: EnvRestore,
+        _tmp: tempfile::TempDir,
+        cfg: Config,
+    }
+
+    fn go_compose_env(server: &MockServer) -> ComposeTestEnv {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = EnvRestore::new();
+        env.set("RECAP_KEYCHAIN_DISABLE", "1");
+        env.set("RECAP_CONFIG_DIR", tmp.path().to_str().unwrap());
+        env.set("RECAP_OPENCODE_GO_BASE", &server.url());
+        env.set("OPENCODE_API_KEY", "oc_sk_compose_test");
+        let mut cfg = Config::default();
+        cfg.general.timezone = Some("UTC".to_string());
+        cfg.summarizer.provider = "opencode-go".to_string();
+        cfg.summarizer.model = Some("deepseek-v4.1-flash".to_string());
+        cfg.summarizer.endpoint = None;
+        ComposeTestEnv {
+            _env: env,
+            _tmp: tmp,
+            cfg,
+        }
+    }
+
+    fn session_at(
+        id: &str,
+        summary: SessionSummary,
+        started_at: &str,
+        ended_at: &str,
+    ) -> Session {
+        Session {
+            id: id.to_string(),
+            started_at: started_at.to_string(),
+            ended_at: ended_at.to_string(),
+            project_id: Some("proj_1".to_string()),
+            summary: Some(summary),
+            created_at: started_at.to_string(),
+            event_ids: Vec::new(),
+        }
+    }
+
+    fn week_fixture() -> (WeekReport, Vec<SessionInput>) {
+        use crate::report::weekly::{render_week_plain, WeekProject};
+        let billing_summary = SessionSummary {
+            goal: "Fix login timeout".to_string(),
+            outcome: "Committed 2: Handle session expiry in auth; Add login retry".to_string(),
+            project: "billing-api".to_string(),
+            files_touched: vec!["/repo/src/auth.rs".to_string()],
+            commands_run: vec!["cargo test".to_string()],
+            open_questions: vec!["Should retries use backoff?".to_string()],
+            ..Default::default()
+        };
+        let billing1 = SessionInput {
+            session: session_at(
+                "ses_aaaaaaaa1111",
+                billing_summary,
+                "2026-12-24T02:00:00Z",
+                "2026-12-24T03:00:00Z",
+            ),
+            events: vec![
+                event("evt_a1", "prompt", "Fix login timeout", json!({})),
+                event("evt_a2", "git_commit", "Handle session expiry in auth", json!({})),
+                event("evt_a3", "git_commit", "Add login retry", json!({})),
+                event("evt_a5", "gitlab_mr", "accepted MR !7: Fix login timeout", json!({})),
+            ],
+        };
+        let billing2_summary = SessionSummary {
+            goal: "Tune retry backoff".to_string(),
+            outcome: "Committed 1: Add exponential backoff".to_string(),
+            project: "billing-api".to_string(),
+            ..Default::default()
+        };
+        let billing2 = SessionInput {
+            session: session_at(
+                "ses_cccccccc4444",
+                billing2_summary,
+                "2026-12-25T04:00:00Z",
+                "2026-12-25T05:00:00Z",
+            ),
+            events: vec![
+                event("evt_c1", "prompt", "Tune retry backoff", json!({})),
+                event("evt_c2", "git_commit", "Add exponential backoff", json!({})),
+            ],
+        };
+        let web_summary = SessionSummary {
+            goal: "Refactor nav bar".to_string(),
+            outcome: "Modified 1 files: nav.rs".to_string(),
+            project: "web-app".to_string(),
+            ..Default::default()
+        };
+        let web = SessionInput {
+            session: session_at(
+                "ses_bbbbbbbb2222",
+                web_summary,
+                "2026-12-25T06:00:00Z",
+                "2026-12-25T07:00:00Z",
+            ),
+            events: vec![
+                event("evt_b1", "prompt", "Refactor nav bar", json!({})),
+                event(
+                    "evt_b2",
+                    "file_write",
+                    "/repo/web/nav.rs",
+                    json!({"file_path": "/repo/web/nav.rs"}),
+                ),
+            ],
+        };
+        let mut report = WeekReport {
+            range_start: "2026-12-21".to_string(),
+            range_end: "2026-12-27".to_string(),
+            timezone: "UTC".to_string(),
+            themes: vec![
+                "billing-api: 2 session(s), 2 commit(s) across 2 day(s)".to_string(),
+                "web-app: 1 session(s), 0 commit(s) across 1 day(s)".to_string(),
+            ],
+            projects: vec![
+                WeekProject {
+                    project: "billing-api".to_string(),
+                    sessions: 2,
+                    commits: 2,
+                    days: 2,
+                    outcomes: vec![ReportBullet {
+                        text: "Deterministic billing outcome".to_string(),
+                        session_ids: vec!["ses_aaaaaaaa1111".to_string()],
+                        event_ids: vec!["evt_a2".to_string()],
+                    }],
+                },
+                WeekProject {
+                    project: "web-app".to_string(),
+                    sessions: 1,
+                    commits: 0,
+                    days: 1,
+                    outcomes: vec![ReportBullet {
+                        text: "Deterministic web outcome".to_string(),
+                        session_ids: vec!["ses_bbbbbbbb2222".to_string()],
+                        event_ids: vec!["evt_b1".to_string()],
+                    }],
+                },
+            ],
+            recurring_blockers: vec![RecurringBlocker {
+                text: "Blocked: CI flake".to_string(),
+                days: 3,
+            }],
+            next_week: vec![NextItem {
+                text: "Continue deterministic".to_string(),
+                kind: "continue".to_string(),
+            }],
+            markdown: String::new(),
+        };
+        report.markdown = render_week_plain(&report);
+        (report, vec![billing1, billing2, web])
+    }
+
+    fn weekly_reply() -> String {
+        json!({
+            "projects": [
+                {
+                    "project": "billing-api",
+                    "theme": "Auth stability",
+                    "bullets": [
+                        {"text": "Shipped login timeout fixes across 2 sessions (2 commits) and merged MR !7.", "sessions": ["aaaaaaaa"]},
+                        {"text": "Added exponential backoff after a session citing an unknown id.", "sessions": ["zzzz"]}
+                    ]
+                },
+                {"project": "ghost", "theme": "", "bullets": [{"text": "   ", "sessions": []}]},
+                {"project": "", "theme": "Missing name", "bullets": [{"text": "Invalid project name", "sessions": []}]}
+            ],
+            "recurring_blockers": [],
+            "next_week": [
+                {"text": "Verify retry backoff in staging", "kind": "continue"},
+                {"text": "Decide retry tuning", "kind": "follow_up"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn compose_week_applies_narration_and_preserves_evidence() {
+        let _lock = env_lock();
+        let (mut report, inputs) = week_fixture();
+        let server = MockServer::start(vec![chat_ok(&weekly_reply())]);
+        let ctx = go_compose_env(&server);
+
+        assert!(compose_week(&ctx.cfg, &mut report, &inputs, false).await);
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer oc_sk_compose_test")
+        );
+        let session = req
+            .headers
+            .get("x-opencode-session")
+            .expect("x-opencode-session header");
+        assert!(session.starts_with("ses_recap_"), "session header: {session}");
+        let ua = req.headers.get("user-agent").expect("user-agent header");
+        assert!(ua.starts_with("recap/"), "user-agent: {ua}");
+
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["max_tokens"], 8000);
+        assert_eq!(body["reasoning_effort"], "none");
+        let user_content = body["messages"][1]["content"].as_str().unwrap();
+        let digest: Value = serde_json::from_str(user_content).unwrap();
+        assert_eq!(digest["range_start"], "2026-12-21");
+        assert_eq!(digest["range_end"], "2026-12-27");
+        assert_eq!(digest["timezone"], "UTC");
+        let projects = digest["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["project"], "billing-api");
+        let sessions = projects[0]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["date"], "2026-12-24");
+        assert_eq!(sessions[0]["session"], "aaaaaaaa");
+        assert_eq!(sessions[0]["commit_count"], 2);
+        assert_eq!(
+            sessions[0]["commits"],
+            json!(["Handle session expiry in auth", "Add login retry"])
+        );
+        assert_eq!(sessions[1]["date"], "2026-12-25");
+        assert_eq!(sessions[1]["session"], "cccccccc");
+        assert_eq!(projects[1]["project"], "web-app");
+
+        let billing = &report.projects[0];
+        assert_eq!(billing.outcomes.len(), 2);
+        assert_eq!(
+            billing.outcomes[0].text,
+            "Shipped login timeout fixes across 2 sessions (2 commits) and merged MR !7."
+        );
+        assert_eq!(billing.outcomes[0].session_ids, vec!["ses_aaaaaaaa1111"]);
+        for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5"] {
+            assert!(
+                billing.outcomes[0].event_ids.contains(&id.to_string()),
+                "missing evidence {id}"
+            );
+        }
+        assert!(!billing.outcomes[0].event_ids.contains(&"evt_c2".to_string()));
+        // Unknown citation fell back to every session of the project.
+        assert_eq!(
+            billing.outcomes[1].session_ids,
+            vec!["ses_aaaaaaaa1111", "ses_cccccccc4444"]
+        );
+        for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5", "evt_c1", "evt_c2"] {
+            assert!(
+                billing.outcomes[1].event_ids.contains(&id.to_string()),
+                "missing wide evidence {id}"
+            );
+        }
+
+        // Theme rewritten only for the returned project; omitted project keeps
+        // its deterministic theme line and outcome.
+        assert_eq!(report.themes[0], "billing-api: Auth stability");
+        assert_eq!(
+            report.themes[1],
+            "web-app: 1 session(s), 0 commit(s) across 1 day(s)"
+        );
+        let web = &report.projects[1];
+        assert_eq!(web.outcomes.len(), 1);
+        assert_eq!(web.outcomes[0].text, "Deterministic web outcome");
+
+        // `recurring_blockers: []` keeps deterministic blockers; next_week replaced.
+        assert_eq!(
+            report.recurring_blockers,
+            vec![RecurringBlocker {
+                text: "Blocked: CI flake".to_string(),
+                days: 3,
+            }]
+        );
+        assert_eq!(
+            report.next_week,
+            vec![
+                NextItem {
+                    text: "Verify retry backoff in staging".to_string(),
+                    kind: "continue".to_string(),
+                },
+                NextItem {
+                    text: "Decide retry tuning".to_string(),
+                    kind: "follow_up".to_string(),
+                },
+            ]
+        );
+
+        // Markdown re-rendered from the composed content.
+        assert!(report.markdown.contains("billing-api: Auth stability"));
+        assert!(report.markdown.contains("Shipped login timeout fixes"));
+        assert!(report.markdown.contains("Deterministic web outcome"));
+        assert!(report.markdown.contains("Continue: Verify retry backoff in staging"));
+        assert!(report.markdown.contains("Blocked: CI flake (3 days)"));
+        assert!(!report.markdown.contains("Continue deterministic"));
+    }
+
+    #[tokio::test]
+    async fn compose_week_invalid_retries_then_falls_back() {
+        let _lock = env_lock();
+        let (mut report, inputs) = week_fixture();
+        let before = report.clone();
+        let partial = json!({
+            "projects": [{
+                "project": "billing-api",
+                "theme": "Auth stability",
+                "bullets": [{"text": "Repaired weekly summary for billing.", "sessions": ["zzzz"]}]
+            }],
+            "recurring_blockers": [],
+            "next_week": []
+        })
+        .to_string();
+        let server = MockServer::start(vec![chat_ok("not json at all"), chat_ok(&partial)]);
+        let ctx = go_compose_env(&server);
+
+        assert!(compose_week(&ctx.cfg, &mut report, &inputs, false).await);
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let retry_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        let retry_msgs = retry_body["messages"].as_array().unwrap();
+        assert_eq!(retry_msgs.len(), 4);
+        assert_eq!(retry_msgs[2]["role"], "assistant");
+        assert!(retry_msgs[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("weekly recap JSON"));
+        assert_eq!(
+            report.projects[0].outcomes[0].text,
+            "Repaired weekly summary for billing."
+        );
+        assert_eq!(
+            report.projects[0].outcomes[0].session_ids,
+            vec!["ses_aaaaaaaa1111", "ses_cccccccc4444"]
+        );
+        assert_eq!(report.projects[1].outcomes, before.projects[1].outcomes);
+        assert_eq!(report.next_week, before.next_week);
+
+        // Invalid twice: deterministic report untouched, 2 requests.
+        let (mut report2, inputs2) = week_fixture();
+        let before2 = report2.clone();
+        let server2 = MockServer::start(vec![chat_ok("nope"), chat_ok("still nope")]);
+        let ctx2 = go_compose_env(&server2);
+        assert!(!compose_week(&ctx2.cfg, &mut report2, &inputs2, false).await);
+        assert_eq!(server2.requests().len(), 2);
+        assert_eq!(report2, before2);
+    }
+
+    #[tokio::test]
+    async fn compose_week_http_error_and_non_llm_provider_do_not_call() {
+        let _lock = env_lock();
+        let server = MockServer::start(vec![json_response(
+            500,
+            r#"{"error":{"message":"boom"}}"#,
+        )]);
+        let ctx = go_compose_env(&server);
+        let (mut report, inputs) = week_fixture();
+        let before = report.clone();
+        assert!(!compose_week(&ctx.cfg, &mut report, &inputs, false).await);
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(report, before);
+
+        let server2 = MockServer::start(Vec::new());
+        let mut cfg = ctx.cfg.clone();
+        cfg.summarizer.provider = "deterministic".to_string();
+        let (mut report2, inputs2) = week_fixture();
+        let before2 = report2.clone();
+        assert!(!compose_week(&cfg, &mut report2, &inputs2, false).await);
+        assert!(server2.requests().is_empty());
+        assert_eq!(report2, before2);
+    }
+
+    fn standup_fixture() -> (StandupReport, Vec<SessionInput>, Vec<SessionInput>) {
+        let y_summary = SessionSummary {
+            goal: "Fix login timeout".to_string(),
+            outcome: "Committed 1: Handle session expiry".to_string(),
+            project: "billing-api".to_string(),
+            ..Default::default()
+        };
+        let y = SessionInput {
+            session: session_at(
+                "ses_aaaaaaaa1111",
+                y_summary,
+                "2026-12-24T02:00:00Z",
+                "2026-12-24T03:00:00Z",
+            ),
+            events: vec![
+                event("evt_a1", "prompt", "Fix login timeout", json!({})),
+                event("evt_a2", "git_commit", "Handle session expiry in auth", json!({})),
+                event("evt_err", "tool_error", "CI flake failed", json!({})),
+            ],
+        };
+        let t_summary = SessionSummary {
+            goal: "Refactor nav bar".to_string(),
+            outcome: "Committed 1: Fix nav layout".to_string(),
+            project: "web-app".to_string(),
+            ..Default::default()
+        };
+        let t = SessionInput {
+            session: session_at(
+                "ses_bbbbbbbb2222",
+                t_summary,
+                "2026-12-25T06:00:00Z",
+                "2026-12-25T07:00:00Z",
+            ),
+            events: vec![
+                event("evt_b1", "prompt", "Refactor nav bar", json!({})),
+                event("evt_b2", "git_commit", "Fix nav layout", json!({})),
+            ],
+        };
+        let report = StandupReport {
+            date: "2026-12-25".to_string(),
+            timezone: "UTC".to_string(),
+            yesterday: DaySection {
+                date: "2026-12-24".to_string(),
+                projects: vec![ProjectReport {
+                    project: "billing-api".to_string(),
+                    completed: vec![ReportBullet {
+                        text: "Deterministic billing".to_string(),
+                        session_ids: vec!["ses_aaaaaaaa1111".to_string()],
+                        event_ids: vec!["evt_a2".to_string()],
+                    }],
+                    in_progress: vec![ReportBullet {
+                        text: "In progress billing".to_string(),
+                        session_ids: vec![],
+                        event_ids: vec![],
+                    }],
+                    loose_ends: vec![ReportBullet {
+                        text: "Blocked: CI flake".to_string(),
+                        session_ids: vec!["ses_aaaaaaaa1111".to_string()],
+                        event_ids: vec!["evt_err".to_string()],
+                    }],
+                }],
+            },
+            today: DaySection {
+                date: "2026-12-25".to_string(),
+                projects: vec![ProjectReport {
+                    project: "web-app".to_string(),
+                    completed: vec![ReportBullet {
+                        text: "Deterministic web".to_string(),
+                        session_ids: vec!["ses_bbbbbbbb2222".to_string()],
+                        event_ids: vec!["evt_b2".to_string()],
+                    }],
+                    in_progress: vec![],
+                    loose_ends: vec![],
+                }],
+            },
+            blockers: vec![BlockerItem {
+                project: "billing-api".to_string(),
+                text: "Blocked: CI flake".to_string(),
+                session_ids: vec!["ses_aaaaaaaa1111".to_string()],
+                event_ids: vec!["evt_err".to_string()],
+            }],
+        };
+        (report, vec![y], vec![t])
+    }
+
+    fn standup_reply() -> String {
+        json!({
+            "yesterday": [{
+                "project": "billing-api",
+                "bullets": [{"text": "Finished login timeout work and shipped session expiry.", "sessions": ["aaaaaaaa"]}]
+            }],
+            "today": [{
+                "project": "web-app",
+                "bullets": [{"text": "Refactored nav bar layout.", "sessions": ["zzzz"]}]
+            }],
+            "blockers": [{
+                "text": "CI flake is blocking billing verification",
+                "project": "billing-api",
+                "sessions": ["aaaaaaaa"]
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn compose_standup_applies_narration_and_preserves_evidence() {
+        let _lock = env_lock();
+        let (mut report, y_inputs, t_inputs) = standup_fixture();
+        let server = MockServer::start(vec![chat_ok(&standup_reply())]);
+        let ctx = go_compose_env(&server);
+
+        assert!(compose_standup(&ctx.cfg, &mut report, &y_inputs, &t_inputs, false).await);
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(body["max_tokens"], 8000);
+        assert_eq!(body["reasoning_effort"], "none");
+        let user_content = body["messages"][1]["content"].as_str().unwrap();
+        let digest: Value = serde_json::from_str(user_content).unwrap();
+        assert_eq!(digest["date"], "2026-12-25");
+        assert_eq!(digest["timezone"], "UTC");
+        assert_eq!(digest["yesterday"]["date"], "2026-12-24");
+        assert_eq!(digest["today"]["date"], "2026-12-25");
+        assert_eq!(digest["yesterday"]["projects"][0]["project"], "billing-api");
+        assert_eq!(
+            digest["yesterday"]["projects"][0]["sessions"][0]["date"],
+            "2026-12-24"
+        );
+        assert_eq!(
+            digest["yesterday"]["projects"][0]["sessions"][0]["session"],
+            "aaaaaaaa"
+        );
+        assert_eq!(digest["today"]["projects"][0]["project"], "web-app");
+        assert_eq!(digest["blockers"][0]["project"], "billing-api");
+        assert_eq!(digest["blockers"][0]["text"], "Blocked: CI flake");
+
+        let y = &report.yesterday.projects[0];
+        assert_eq!(y.completed.len(), 1);
+        assert_eq!(
+            y.completed[0].text,
+            "Finished login timeout work and shipped session expiry."
+        );
+        assert!(y.in_progress.is_empty());
+        assert!(y.loose_ends.is_empty());
+        assert_eq!(y.completed[0].session_ids, vec!["ses_aaaaaaaa1111"]);
+        for id in ["evt_a1", "evt_a2", "evt_err"] {
+            assert!(
+                y.completed[0].event_ids.contains(&id.to_string()),
+                "missing yesterday evidence {id}"
+            );
+        }
+
+        let t = &report.today.projects[0];
+        assert_eq!(t.completed.len(), 1);
+        assert_eq!(t.completed[0].text, "Refactored nav bar layout.");
+        assert_eq!(t.completed[0].session_ids, vec!["ses_bbbbbbbb2222"]);
+        for id in ["evt_b1", "evt_b2"] {
+            assert!(
+                t.completed[0].event_ids.contains(&id.to_string()),
+                "missing today evidence {id}"
+            );
+        }
+
+        assert_eq!(report.blockers.len(), 1);
+        assert_eq!(report.blockers[0].project, "billing-api");
+        assert_eq!(
+            report.blockers[0].text,
+            "CI flake is blocking billing verification"
+        );
+        assert_eq!(report.blockers[0].session_ids, vec!["ses_aaaaaaaa1111"]);
+        for id in ["evt_a1", "evt_a2", "evt_err"] {
+            assert!(
+                report.blockers[0].event_ids.contains(&id.to_string()),
+                "missing blocker evidence {id}"
+            );
+        }
+
+        let md = crate::commands::standup::render_standup_plain(&report);
+        assert!(md.contains("Finished login timeout work and shipped session expiry."));
+        assert!(md.contains("Refactored nav bar layout."));
+        assert!(md.contains("- [billing-api] CI flake is blocking billing verification [aaaaaaaa]"));
+        assert!(!md.contains("Deterministic billing"));
+    }
+
+    #[tokio::test]
+    async fn compose_standup_empty_blockers_clears_and_absent_blockers_keeps() {
+        let _lock = env_lock();
+        let clear_reply = json!({
+            "yesterday": [{"project": "billing-api", "bullets": [{"text": "Yesterday standup.", "sessions": ["aaaaaaaa"]}]}],
+            "today": [{"project": "web-app", "bullets": [{"text": "Today standup.", "sessions": ["bbbbbbbb"]}]}],
+            "blockers": []
+        })
+        .to_string();
+        let keep_reply = json!({
+            "yesterday": [{"project": "billing-api", "bullets": [{"text": "Yesterday standup.", "sessions": ["aaaaaaaa"]}]}],
+            "today": [{"project": "web-app", "bullets": [{"text": "Today standup.", "sessions": ["bbbbbbbb"]}]}]
+        })
+        .to_string();
+        let server = MockServer::start(vec![chat_ok(&clear_reply), chat_ok(&keep_reply)]);
+        let ctx = go_compose_env(&server);
+
+        let (mut r1, y1, t1) = standup_fixture();
+        assert!(compose_standup(&ctx.cfg, &mut r1, &y1, &t1, false).await);
+        assert!(r1.blockers.is_empty());
+        assert_eq!(r1.yesterday.projects[0].completed[0].text, "Yesterday standup.");
+        assert_eq!(r1.today.projects[0].completed[0].text, "Today standup.");
+
+        let (mut r2, y2, t2) = standup_fixture();
+        let blocker_before = r2.blockers.clone();
+        assert!(compose_standup(&ctx.cfg, &mut r2, &y2, &t2, false).await);
+        assert_eq!(r2.blockers, blocker_before);
+        assert_eq!(r2.today.projects[0].completed[0].text, "Today standup.");
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn compose_standup_invalid_twice_falls_back_untouched() {
+        let _lock = env_lock();
+        let server = MockServer::start(vec![chat_ok("nope"), chat_ok("still nope")]);
+        let ctx = go_compose_env(&server);
+        let (mut report, y_inputs, t_inputs) = standup_fixture();
+        let before = report.clone();
+        assert!(!compose_standup(&ctx.cfg, &mut report, &y_inputs, &t_inputs, false).await);
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(report, before);
+
+        let server2 = MockServer::start(Vec::new());
+        let mut cfg = ctx.cfg.clone();
+        cfg.summarizer.provider = "deterministic".to_string();
+        let (mut report2, y2, t2) = standup_fixture();
+        let before2 = report2.clone();
+        assert!(!compose_standup(&cfg, &mut report2, &y2, &t2, false).await);
+        assert!(server2.requests().is_empty());
+        assert_eq!(report2, before2);
     }
 }

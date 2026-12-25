@@ -804,6 +804,82 @@ fn standard_llm_handler() -> impl Fn(&str, &str) -> (u16, String) + Send + Sync 
                     })
                     .collect();
                 json!({ "projects": projects }).to_string()
+            } else if system.contains("weekly recap from structured activity facts") {
+                let digest: Value = serde_json::from_str(&user).unwrap_or(Value::Null);
+                let projects: Vec<Value> = digest["projects"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| {
+                        let name = p["project"].as_str().unwrap_or("unknown").to_string();
+                        let sessions: Vec<String> = p["sessions"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s["session"].as_str().unwrap_or("").to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        json!({
+                            "project": name,
+                            "theme": format!("Theme for {name}"),
+                            "bullets": [{
+                                "text": format!("Weekly summary for {name}"),
+                                "sessions": sessions
+                            }]
+                        })
+                    })
+                    .collect();
+                let next_project = digest["projects"]
+                    .as_array()
+                    .and_then(|p| p.first())
+                    .and_then(|p| p["project"].as_str())
+                    .unwrap_or("work")
+                    .to_string();
+                json!({
+                    "projects": projects,
+                    "recurring_blockers": [],
+                    "next_week": [{
+                        "text": format!("Continue {next_project} work"),
+                        "kind": "continue"
+                    }]
+                })
+                .to_string()
+            } else if system.contains("standup update from structured activity facts") {
+                let digest: Value = serde_json::from_str(&user).unwrap_or(Value::Null);
+                let section = |key: &str| -> Vec<Value> {
+                    digest[key]["projects"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|p| {
+                            let name = p["project"].as_str().unwrap_or("unknown").to_string();
+                            let sessions: Vec<String> = p["sessions"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|s| s["session"].as_str().unwrap_or("").to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            json!({
+                                "project": name,
+                                "bullets": [{
+                                    "text": format!("Standup {key} for {name}"),
+                                    "sessions": sessions
+                                }]
+                            })
+                        })
+                        .collect()
+                };
+                json!({
+                    "yesterday": section("yesterday"),
+                    "today": section("today"),
+                    "blockers": []
+                })
+                .to_string()
             } else {
                 json!({
                     "goal": "Shipped demo-repo work",
@@ -1512,6 +1588,165 @@ fn standup_shows_yesterday_today_and_blockers() {
         empty.contains("No blockers recorded."),
         "empty standup should say no blockers:\n{empty}"
     );
+}
+
+#[test]
+fn week_uses_mock_llm_recap() {
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let mock = MockLlm::start(standard_llm_handler());
+    let key = "oc_sk_test_fake_key_123";
+    let run = |args: &[&str]| {
+        env.cmd(args)
+            .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+            .env("RECAP_KEYCHAIN_DISABLE", "1")
+            .env("OPENCODE_API_KEY", key)
+            .output()
+            .expect("run recap week")
+    };
+
+    // Plain markdown: weekly recap composed from the collated facts.
+    let output = run(&["week"]);
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "stderr:\n{}", stderr_of(&output));
+    assert!(stdout.contains("Theme for demo-repo"), "composed theme missing:\n{stdout}");
+    assert!(
+        stdout.contains("Weekly summary for demo-repo"),
+        "composed weekly bullet missing:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Continue demo-repo work"),
+        "composed next-week item missing:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("committed 1"),
+        "deterministic bullet should have been replaced:\n{stdout}"
+    );
+
+    // One weekly composition call with the 8000-token budget and range in the digest.
+    assert_eq!(mock.chat_request_count(), 1, "single weekly composition call");
+    let chats: Vec<MockRequest> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .collect();
+    let req = &chats[0];
+    assert!(req.body.contains("\"max_tokens\":8000"), "compose budget: {}", req.body);
+    assert!(req.body.contains("range_start"), "weekly digest range_start missing");
+    assert!(req.body.contains("range_end"), "weekly digest range_end missing");
+
+    // JSON output carries the composed outcomes/theme/next-week items.
+    let json_out = stdout_of(&run(&["week", "--json"]));
+    let report: Value = serde_json::from_str(&json_out).expect("week --json must be valid JSON");
+    let demo = report["projects"]
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|p| p["project"] == "demo-repo")
+        .unwrap_or_else(|| panic!("demo-repo missing:\n{report:#}"));
+    let outcomes = demo["outcomes"].as_array().expect("outcomes array");
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o["text"] == "Weekly summary for demo-repo"),
+        "composed outcome missing:\n{report:#}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| !o["text"].as_str().unwrap_or("").contains("committed 1")),
+        "deterministic outcome still present:\n{report:#}"
+    );
+    assert!(
+        report["themes"]
+            .as_array()
+            .expect("themes array")
+            .iter()
+            .any(|t| t.as_str().unwrap_or("").contains("Theme for demo-repo")),
+        "composed theme missing:\n{report:#}"
+    );
+
+    // Raw view keeps evidence lines under the composed bullets.
+    let raw = stdout_of(&run(&["week", "--raw"]));
+    assert!(raw.contains("Weekly summary for demo-repo"), "raw composed bullet missing:\n{raw}");
+    assert!(
+        raw.lines().any(|l| l.trim_start().starts_with("- [evt_")),
+        "evidence lines missing:\n{raw}"
+    );
+
+    // --no-llm bypasses the provider and shows deterministic text.
+    let before = mock.chat_request_count();
+    let no_llm = stdout_of(&run(&["week", "--no-llm"]));
+    assert_eq!(mock.chat_request_count(), before, "--no-llm must not call the LLM");
+    assert!(no_llm.contains("committed 1"), "deterministic bullet missing:\n{no_llm}");
+    assert!(!no_llm.contains("Weekly summary for demo-repo"));
+}
+
+#[test]
+fn standup_uses_mock_llm_recap() {
+    let env = TestEnv::new();
+    let yesterday = days_ago(1);
+    let yesterday_repo = env.create_git_repo_on("yesterday-repo", yesterday, "feat: yesterday work");
+    env.add_claude_transcript_at(
+        &yesterday_repo,
+        "Yesterday session prompt",
+        yesterday,
+        "yesterday-session",
+        10,
+        false,
+    );
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    append_go_summarizer(&env);
+    let mock = MockLlm::start(standard_llm_handler());
+    let key = "oc_sk_test_fake_key_123";
+    let run = |args: &[&str]| {
+        env.cmd(args)
+            .env("RECAP_OPENCODE_GO_BASE", mock.base_url())
+            .env("RECAP_KEYCHAIN_DISABLE", "1")
+            .env("OPENCODE_API_KEY", key)
+            .output()
+            .expect("run recap standup")
+    };
+
+    let output = run(&["standup", "--verbose"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "standup failed:\n{stderr}");
+    assert!(
+        stdout.contains("Standup yesterday for yesterday-repo"),
+        "mocked yesterday bullet missing:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Standup today for demo-repo"),
+        "mocked today bullet missing:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("No blockers recorded."),
+        "composed empty blockers should clear blockers:\n{stdout}"
+    );
+    assert!(!stdout.contains("llm: "), "verbose logs must stay on stderr:\n{stdout}");
+    assert!(
+        stderr.contains("llm: compose: standup"),
+        "verbose standup compose line missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("human-language standup"),
+        "verbose standup ok line missing:\n{stderr}"
+    );
+    assert_eq!(mock.chat_request_count(), 1, "single standup composition call");
+
+    // --no-llm bypasses the provider and shows deterministic text.
+    let before = mock.chat_request_count();
+    let no_llm = stdout_of(&run(&["standup", "--no-llm"]));
+    assert_eq!(mock.chat_request_count(), before, "--no-llm must not call the LLM");
+    assert!(
+        no_llm.contains("feat: yesterday work"),
+        "deterministic standup text missing:\n{no_llm}"
+    );
+    assert!(!no_llm.contains("Standup today for demo-repo"));
 }
 
 #[test]
