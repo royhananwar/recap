@@ -448,7 +448,6 @@ enabled = false
                 .expect("valid local UTC time")
                 .timestamp_millis()
         };
-        let repo_str = repo.to_string_lossy().into_owned();
         let ambient_str = ambient_dir.to_string_lossy().into_owned();
 
         conn.execute(

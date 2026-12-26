@@ -116,7 +116,13 @@ Range commands (`week`, `timeline`, `reindex`, ranged `export`) run every collec
 
 Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--verbose` (`-v`), `--since <date>`, `--until <date>`.
 
-`--verbose` prints what the LLM recap provider is doing on stderr (stdout stays the clean report): the provider/model/endpoint header, how many projects/sessions of facts were collated for the recap, the compose call with elapsed time and how many bullets it produced, repair retries, and the exact fallback reason when a call fails. When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider).
+`--verbose` (`-v`) traces what happens while a report is generated, on **stderr only** (stdout stays the clean report; nothing extra is printed without the flag):
+
+- **Pipeline trace** — `config:` (resolved config), `range:`, `collect:` per collector (events found, timings, failures/warnings), `claude_code:` (files scanned/parsed/skipped, events), `opencode:` (resolved DB path, read-only vs snapshot copy, events), `glab:` (each `glab api` endpoint called with host prefix, bytes returned, timing, errors — e.g. `glab: glab api events?after=…&before=…&per_page=100&page=1`, `glab: glab api projects/90700960`), `git:` (per repo: commits in window, dirty/clean/skipped status), `db:` (window/day loads, event upserts, session replacement with link counts, saved summaries), `infer:` (seed projects, inference assigned/unassigned counts + timing, session inheritance), `sessionize:` (session count and per-session project/events/time range), `summarize:`, `report:` (project/bullet counts for the day), plus command-specific lines for `week:`, `standup:`, `timeline:`, `reindex:`, `export:`.
+- **LLM recap trace** — `llm: provider …`, `llm: compose: N project(s), M session(s) of facts …`, a token/cost line after every successful call (including repair retries), `llm: compose ok in X.XXs …`, or the exact fallback reason when a call fails. Example token line:
+  `llm: tokens: 1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go`
+  (cost is what is charged to balance — 0 within Go limits; `Go allowance` is how much counted toward the Go plan's monthly limit; `list` appears when it differs; numbers come straight from the API `usage` block and are omitted if a provider does not send them).
+- When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider). Trace lines never contain prompt text, file contents, or secrets — only counts, paths, endpoints and timings.
 
 `[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
 
