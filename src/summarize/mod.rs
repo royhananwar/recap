@@ -274,8 +274,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.goal, "Do work");
-        // Discussion-only single prompt ending the session: the user's last
-        // word is appended to the generic outcome.
-        assert_eq!(s.outcome, "Worked on Unassigned — user: Do work");
+        // A discussion-only session with a single unanswered prompt keeps the
+        // plain generic outcome (the prompt is already the goal).
+        assert_eq!(s.outcome, "Worked on Unassigned");
     }
 }

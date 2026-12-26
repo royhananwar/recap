@@ -269,7 +269,15 @@ pub fn summarize_session_rule(
     // Discussion-only sessions often end with the user's final word or
     // decision (e.g. "let's go with X", "use config instead") after the
     // assistant's reply; capture it in the outcome.
-    let outcome = if discussion_only {
+    // Only when the user is actually following up: there is an assistant reply
+    // in the session or more than one top-level prompt. A lone unanswered
+    // prompt is already the goal and is not repeated as "Worked on X — user: …".
+    let top_prompt_count = events
+        .iter()
+        .filter(|e| e.kind == "prompt" && !is_subagent_event(e))
+        .count();
+    let has_reply_or_followup = events.iter().any(|e| e.kind == "assistant_text") || top_prompt_count >= 2;
+    let outcome = if discussion_only && has_reply_or_followup {
         match events.last() {
             Some(last) if last.kind == "prompt" && !is_subagent_event(last) => {
                 let user = prompt_text(last)
