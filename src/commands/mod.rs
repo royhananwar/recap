@@ -428,6 +428,9 @@ pub async fn build_day_report(
 
 /// Dispatch a parsed CLI invocation.
 pub async fn run(cli: Cli) -> Result<()> {
+    // `--verbose`: trace pipeline interactions (collectors, glab/git calls, DB,
+    // inference, LLM usage) to stderr; stdout stays the clean report.
+    crate::trace::set_verbose(cli.verbose);
     let (cfg, cfg_path, cfg_created) = config::load()?;
     let opts = QueryOpts {
         raw: cli.raw,

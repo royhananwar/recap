@@ -7,6 +7,7 @@ mod models;
 mod pipeline;
 mod report;
 mod summarize;
+mod trace;
 mod util;
 
 fn init_tracing() {
