@@ -378,6 +378,129 @@ async fn request_text(
 }
 
 // ---------------------------------------------------------------------------
+// Chat usage (tokens / cost) reporting
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct ChatUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+    list_cost_usd: Option<f64>,
+    allowance_usd: Option<f64>,
+    billing_source: Option<String>,
+}
+
+/// JSON token counts may be integers or floats depending on the server.
+fn usage_u64(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite() && f >= 0.0).then(|| f.round() as u64)
+}
+
+fn usage_f64(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|f| f.is_finite())
+}
+
+/// Extract token/cost usage from a Chat Completions response body. Pure function
+/// so it is easy to unit-test; `None` when the provider sends no usable `usage`.
+fn parse_chat_usage(response: &Value) -> Option<ChatUsage> {
+    let usage = response.get("usage")?.as_object()?;
+    let prompt_tokens = usage_u64(usage.get("prompt_tokens"));
+    let completion_tokens = usage_u64(usage.get("completion_tokens"));
+    if prompt_tokens.is_none() && completion_tokens.is_none() {
+        return None;
+    }
+    let opencode = usage.get("opencode").and_then(Value::as_object);
+    let billing_source = opencode
+        .and_then(|o| o.get("billing_source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ChatUsage {
+        prompt_tokens: prompt_tokens.unwrap_or(0),
+        completion_tokens: completion_tokens.unwrap_or(0),
+        total_tokens: usage_u64(usage.get("total_tokens")),
+        cached_tokens: usage_u64(
+            usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens")),
+        ),
+        reasoning_tokens: usage_u64(
+            usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens")),
+        ),
+        cost_usd: usage_f64(usage.get("cost")),
+        list_cost_usd: usage_f64(opencode.and_then(|o| o.get("list_cost"))),
+        allowance_usd: usage_f64(opencode.and_then(|o| o.get("allowance"))),
+        billing_source,
+    })
+}
+
+/// Thousands separators: `1876` → `"1,876"`.
+fn fmt_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// One-line human summary of a call's usage for verbose logs.
+fn format_token_usage(u: &ChatUsage) -> String {
+    let mut out = format!(
+        "{} in · {} out",
+        fmt_thousands(u.prompt_tokens),
+        fmt_thousands(u.completion_tokens)
+    );
+    let cached = u.cached_tokens.unwrap_or(0);
+    let reasoning = u.reasoning_tokens.unwrap_or(0);
+    if cached > 0 || reasoning > 0 {
+        out.push_str(&format!(
+            " (cached {}, reasoning {})",
+            fmt_thousands(cached),
+            fmt_thousands(reasoning)
+        ));
+    }
+    if let Some(cost) = u.cost_usd {
+        out.push_str(&format!(" · cost ${cost:.6}"));
+    }
+    if let Some(allowance) = u.allowance_usd {
+        out.push_str(&format!(" · Go allowance ${allowance:.6}"));
+    }
+    if let Some(list) = u.list_cost_usd {
+        // Avoid duplicating the allowance when both carry the same amount.
+        let duplicates_allowance = u
+            .allowance_usd
+            .is_some_and(|a| (a - list).abs() <= 1e-9);
+        if !duplicates_allowance {
+            out.push_str(&format!(" · list ${list:.6}"));
+        }
+    }
+    if let Some(src) = u
+        .billing_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(" · billing {src}"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Usage + models endpoints (used by `recap llm connect|status` and doctor)
 // ---------------------------------------------------------------------------
 
@@ -2163,6 +2286,9 @@ impl LlmSummarizer {
         };
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| anyhow!("response missing choices[0].message.content"))?;
+        if let Some(u) = parse_chat_usage(&value) {
+            self.vlog(&format!("tokens: {}", format_token_usage(&u)));
+        }
         let content = value
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
@@ -3384,6 +3510,151 @@ mod tests {
         let out = s.summarize_session(sample_session_input()).await.unwrap();
         assert_eq!(out.goal, "Fix login timeout bug");
         assert_eq!(out.outcome, "Modified 1 files: auth.rs");
+    }
+
+    // ---- chat usage parsing / formatting ----------------------------------
+
+    const GO_USAGE_JSON: &str = r#"{
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 1876, "completion_tokens": 412, "total_tokens": 2288,
+            "prompt_tokens_details": { "cached_tokens": 256 },
+            "completion_tokens_details": { "reasoning_tokens": 0 },
+            "cost": 0,
+            "opencode": {
+                "billing_source": "go", "list_cost": 0.00052, "allowance": 0.00052,
+                "tokens": { "input": 1876, "output": 412, "reasoning": 0, "cache_read": 256, "cache_write_5m": 0, "cache_write_1h": 0 }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn parse_chat_usage_reads_go_usage_block() {
+        let value: Value = serde_json::from_str(GO_USAGE_JSON).unwrap();
+        let u = parse_chat_usage(&value).expect("usage parsed");
+        assert_eq!(u.prompt_tokens, 1876);
+        assert_eq!(u.completion_tokens, 412);
+        assert_eq!(u.total_tokens, Some(2288));
+        assert_eq!(u.cached_tokens, Some(256));
+        assert_eq!(u.reasoning_tokens, Some(0));
+        assert_eq!(u.cost_usd, Some(0.0));
+        assert_eq!(u.list_cost_usd, Some(0.00052));
+        assert_eq!(u.allowance_usd, Some(0.00052));
+        assert_eq!(u.billing_source.as_deref(), Some("go"));
+    }
+
+    #[test]
+    fn parse_chat_usage_plain_openai_and_missing() {
+        let plain: Value = serde_json::from_str(
+            r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+        )
+        .unwrap();
+        let u = parse_chat_usage(&plain).expect("plain usage parsed");
+        assert_eq!(u.prompt_tokens, 10);
+        assert_eq!(u.completion_tokens, 5);
+        assert_eq!(u.total_tokens, Some(15));
+        assert_eq!(u.cached_tokens, None);
+        assert_eq!(u.reasoning_tokens, None);
+        assert_eq!(u.cost_usd, None);
+        assert_eq!(u.list_cost_usd, None);
+        assert_eq!(u.allowance_usd, None);
+        assert_eq!(u.billing_source, None);
+
+        let no_usage: Value = serde_json::from_str(r#"{"choices":[]}"#).unwrap();
+        assert!(parse_chat_usage(&no_usage).is_none());
+        let empty: Value = serde_json::from_str(r#"{"usage":{}}"#).unwrap();
+        assert!(parse_chat_usage(&empty).is_none());
+        let non_numeric: Value = serde_json::from_str(
+            r#"{"usage":{"prompt_tokens":"1876","completion_tokens":"412"}}"#,
+        )
+        .unwrap();
+        assert!(parse_chat_usage(&non_numeric).is_none());
+
+        let floats: Value = serde_json::from_str(
+            r#"{"usage":{"prompt_tokens":10.6,"completion_tokens":4.4,"total_tokens":15.4,"cost":0.5}}"#,
+        )
+        .unwrap();
+        let u = parse_chat_usage(&floats).expect("float tokens parsed");
+        assert_eq!(u.prompt_tokens, 11);
+        assert_eq!(u.completion_tokens, 4);
+        assert_eq!(u.total_tokens, Some(15));
+        assert_eq!(u.cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn format_token_usage_full_go_example() {
+        let value: Value = serde_json::from_str(GO_USAGE_JSON).unwrap();
+        let u = parse_chat_usage(&value).unwrap();
+        // Allowance == list_cost here, so the list price is not duplicated.
+        assert_eq!(
+            format_token_usage(&u),
+            "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go"
+        );
+
+        // When list_cost differs from allowance, the list price is shown.
+        let mut differing = u.clone();
+        differing.list_cost_usd = Some(0.0009);
+        differing.allowance_usd = Some(0.00052);
+        assert_eq!(
+            format_token_usage(&differing),
+            "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · list $0.000900 · billing go"
+        );
+    }
+
+    #[test]
+    fn format_token_usage_minimal_and_equal_costs() {
+        let minimal = ChatUsage {
+            prompt_tokens: 900,
+            completion_tokens: 300,
+            ..Default::default()
+        };
+        assert_eq!(format_token_usage(&minimal), "900 in · 300 out");
+
+        let equal_costs = ChatUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            allowance_usd: Some(0.00052),
+            list_cost_usd: Some(0.00052),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_token_usage(&equal_costs),
+            "1,000 in · 500 out · Go allowance $0.000520"
+        );
+
+        let cost_only = ChatUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            cost_usd: Some(0.00125),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_token_usage(&cost_only),
+            "1,000 in · 500 out · cost $0.001250"
+        );
+    }
+
+    #[test]
+    fn fmt_thousands_cases() {
+        assert_eq!(fmt_thousands(0), "0");
+        assert_eq!(fmt_thousands(999), "999");
+        assert_eq!(fmt_thousands(1000), "1,000");
+        assert_eq!(fmt_thousands(1876), "1,876");
+        assert_eq!(fmt_thousands(1234567), "1,234,567");
+    }
+
+    #[tokio::test]
+    async fn chat_response_without_usage_still_succeeds() {
+        let server = MockServer::start(vec![chat_ok("ok")]);
+        let s = test_summarizer(&server, "test-model-1");
+        assert_eq!(s.chat(&[Message::new("user", "hi")]).await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn chat_response_with_go_usage_still_returns_content() {
+        let server = MockServer::start(vec![json_response(200, GO_USAGE_JSON)]);
+        let s = test_summarizer(&server, "test-model-1");
+        assert_eq!(s.chat(&[Message::new("user", "hi")]).await.unwrap(), "ok");
     }
 
     // ---- parse helpers ----------------------------------------------------
