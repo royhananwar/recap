@@ -82,6 +82,17 @@ pub(crate) fn is_tool_activity(e: &Event) -> bool {
     e.kind.starts_with("gitlab_") || e.kind.starts_with("jira_")
 }
 
+/// True when the session has no commits, file writes, git-status snapshots or
+/// external tool activity — i.e. it was discussion, questions, research,
+/// reading and commands only. Such sessions are still real work: asks, plans
+/// and decisions.
+pub(crate) fn is_discussion_only(events: &[Event]) -> bool {
+    !events.iter().any(|e| {
+        matches!(e.kind.as_str(), "git_commit" | "file_write" | "git_status")
+            || is_tool_activity(e)
+    })
+}
+
 /// First non-empty `session_title` payload string across events, cleaned.
 pub(crate) fn session_title(events: &[Event]) -> Option<String> {
     events
@@ -173,29 +184,43 @@ pub fn summarize_session_rule(
     let commands: Vec<&Event> = events.iter().filter(|e| e.kind == "command").collect();
     let texts: Vec<&Event> = events.iter().filter(|e| e.kind == "assistant_text").collect();
 
-    // Goal: session title, else first top-level prompt, else first commit
-    // subject, else first edited file, else first tool-activity title, else
-    // generic.
-    let goal = if let Some(title) = session_title(events) {
-        title
-    } else if let Some(p) = top_prompts.iter().find_map(|e| prompt_text(e)) {
-        clean(&first_line(&p), 160)
-    } else if let Some(c) = commits.iter().find_map(|e| title_of(e)) {
-        clean(&c, 160)
-    } else if let Some(w) = writes.first() {
-        let name = event_file(w)
-            .map(|p| base_name(&p))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "file".to_string());
-        clean(&format!("Edit {}", name), 160)
-    } else if let Some(t) = events
+    let discussion_only = is_discussion_only(events);
+    let first_prompt_goal = top_prompts
         .iter()
-        .filter(|e| is_tool_activity(e))
-        .find_map(|e| title_of(e))
-    {
-        clean(&first_line(&t), 160)
-    } else {
-        format!("Work on {} events", events.len())
+        .filter_map(|e| prompt_text(e))
+        .map(|p| clean(&first_line(&p), 160))
+        .find(|s| !s.is_empty());
+
+    // Goal: for discussion-only sessions the user's first ask wins over the
+    // (often stale or generated) session title; otherwise the session title
+    // wins, else the first top-level prompt, else the first commit subject,
+    // else the first edited file, else the first tool-activity title, else
+    // generic.
+    let goal = match (discussion_only, first_prompt_goal) {
+        (true, Some(p)) => p,
+        (_, prompt_goal) => {
+            if let Some(title) = session_title(events) {
+                title
+            } else if let Some(p) = prompt_goal {
+                p
+            } else if let Some(c) = commits.iter().find_map(|e| title_of(e)) {
+                clean(&c, 160)
+            } else if let Some(w) = writes.first() {
+                let name = event_file(w)
+                    .map(|p| base_name(&p))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "file".to_string());
+                clean(&format!("Edit {}", name), 160)
+            } else if let Some(t) = events
+                .iter()
+                .filter(|e| is_tool_activity(e))
+                .find_map(|e| title_of(e))
+            {
+                clean(&first_line(&t), 160)
+            } else {
+                format!("Work on {} events", events.len())
+            }
+        }
     };
 
     // Outcome: commits > assistant text > edits > generic.
@@ -239,6 +264,27 @@ pub fn summarize_session_rule(
         } else {
             format!("Worked on {}", redact_secrets(project_name))
         }
+    };
+
+    // Discussion-only sessions often end with the user's final word or
+    // decision (e.g. "let's go with X", "use config instead") after the
+    // assistant's reply; capture it in the outcome.
+    let outcome = if discussion_only {
+        match events.last() {
+            Some(last) if last.kind == "prompt" && !is_subagent_event(last) => {
+                let user = prompt_text(last)
+                    .map(|t| clean(&first_line(&t), 120))
+                    .unwrap_or_default();
+                if user.is_empty() {
+                    outcome
+                } else {
+                    truncate_words(&format!("{outcome} — user: {user}"), 240)
+                }
+            }
+            _ => outcome,
+        }
+    } else {
+        outcome
     };
 
     // Files touched: writes first, then reads; unique full paths, capped at 20.
@@ -532,7 +578,9 @@ mod tests {
         ];
         let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
         assert_eq!(s.goal, "Why does auth fail?");
-        assert_eq!(s.outcome, "Worked on proj");
+        // The session ends on a top-level user prompt (no writes/commits, so
+        // discussion-only): the user's last word is appended to the outcome.
+        assert_eq!(s.outcome, "Worked on proj — user: Try again?");
         assert_eq!(s.open_questions, vec!["Why does auth fail?", "Try again?"]);
         assert_eq!(s.blockers, vec!["Error: permission denied"]);
         assert_eq!(s.confidence, 0.75);
@@ -708,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn session_title_wins_as_goal() {
+    fn session_title_wins_as_goal_for_work_sessions() {
         let events = vec![
             mk_event("evt_1", "prompt", Some("let's build this PRD"), json!({}), Some("p")),
             mk_event(
@@ -716,6 +764,13 @@ mod tests {
                 "assistant_text",
                 Some("Summary text"),
                 json!({"session_title": "Refactor billing\nretry flow", "text": "Summary text"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_3",
+                "file_write",
+                Some("/repo/src/billing.rs"),
+                json!({"file_path": "/repo/src/billing.rs"}),
                 Some("p"),
             ),
         ];
@@ -735,11 +790,212 @@ mod tests {
                 json!({"session_title": long_title}),
                 Some("p"),
             ),
+            mk_event(
+                "evt_3",
+                "git_commit",
+                Some("chore: work"),
+                json!({}),
+                Some("p"),
+            ),
         ];
         let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
         assert!(s.goal.chars().count() <= 160, "{:?}", s.goal);
         assert!(!s.goal.contains("supersecretvalue123"), "{}", s.goal);
         assert!(s.goal.contains("[REDACTED]"), "{}", s.goal);
+    }
+
+    #[test]
+    fn discussion_only_prefers_first_prompt_over_session_title() {
+        let events = vec![
+            mk_event(
+                "evt_1",
+                "prompt",
+                Some("I was thinking to remove the commit things, will it be included?\nsecond line"),
+                json!({}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("You're raising a real gap"),
+                json!({"session_title": "Building PRD-Recap v0.2", "text": "You're raising a real gap"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(
+            s.goal,
+            "I was thinking to remove the commit things, will it be included?"
+        );
+        assert_eq!(s.outcome, "You're raising a real gap");
+    }
+
+    #[test]
+    fn discussion_only_appends_trailing_user_prompt_to_outcome() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Should we add config for retries?"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("Both options work; config is more flexible."),
+                json!({"session_title": "Retry tuning"}),
+                Some("p"),
+            ),
+            mk_event("evt_3", "prompt", Some("let's go with config"), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Should we add config for retries?");
+        assert_eq!(
+            s.outcome,
+            "Both options work; config is more flexible. — user: let's go with config"
+        );
+    }
+
+    #[test]
+    fn discussion_only_long_trailing_prompt_outcome_is_bounded() {
+        let long_prompt = "decision ".repeat(60);
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Plan the work"), json!({}), Some("p")),
+            mk_event("evt_2", "assistant_text", Some("Here is a plan."), json!({}), Some("p")),
+            mk_event("evt_3", "prompt", Some(long_prompt.as_str()), json!({}), Some("p")),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert!(s.outcome.chars().count() <= 240, "{:?}", s.outcome);
+        assert!(s.outcome.contains(" — user: "), "{:?}", s.outcome);
+        assert!(s.outcome.ends_with('…'), "{:?}", s.outcome);
+    }
+
+    #[test]
+    fn discussion_only_last_assistant_reply_has_no_user_suffix() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("How does sessionization work?"), json!({}), Some("p")),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("Sessions split after a 25 minute gap."),
+                json!({"session_title": "Sessionization"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "How does sessionization work?");
+        assert_eq!(s.outcome, "Sessions split after a 25 minute gap.");
+        assert!(!s.outcome.contains(" — user: "), "{}", s.outcome);
+    }
+
+    #[test]
+    fn work_sessions_keep_session_title_goal() {
+        for work_event in [
+            mk_event("evt_w", "git_commit", Some("feat: work"), json!({}), Some("p")),
+            mk_event(
+                "evt_w",
+                "file_write",
+                Some("/repo/src/a.rs"),
+                json!({"file_path": "/repo/src/a.rs"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_w",
+                "gitlab_mr",
+                Some("accepted MR !7: Add retry"),
+                json!({"project_path": "acme/repo"}),
+                Some("p"),
+            ),
+        ] {
+            let events = vec![
+                mk_event("evt_1", "prompt", Some("please fix the retry flow"), json!({}), Some("p")),
+                mk_event(
+                    "evt_2",
+                    "assistant_text",
+                    Some("Done"),
+                    json!({"session_title": "Fix retry flow"}),
+                    Some("p"),
+                ),
+                work_event,
+            ];
+            let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+            assert_eq!(s.goal, "Fix retry flow");
+        }
+    }
+
+    #[test]
+    fn read_only_research_session_uses_prompt_as_goal() {
+        let events = vec![
+            mk_event(
+                "evt_1",
+                "prompt",
+                Some("How does the retry logic handle jitter?"),
+                json!({"session_title": "Researching retry"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_2",
+                "file_read",
+                Some("/repo/src/retry.rs"),
+                json!({"file_path": "/repo/src/retry.rs"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_3",
+                "command",
+                Some("rg jitter"),
+                json!({"command": "rg jitter"}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_4",
+                "assistant_text",
+                Some("It adds full jitter up to the next backoff slot."),
+                json!({"session_title": "Researching retry"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "How does the retry logic handle jitter?");
+        // Answered question is not open; outcome stays the assistant reply.
+        assert!(s.open_questions.is_empty());
+        assert_eq!(s.outcome, "It adds full jitter up to the next backoff slot.");
+    }
+
+    #[test]
+    fn subagent_prompt_is_not_chosen_as_goal_for_discussion_sessions() {
+        let events = vec![
+            mk_event(
+                "evt_1",
+                "prompt",
+                Some("You are a subagent spawned to explore"),
+                json!({"is_subagent": true}),
+                Some("p"),
+            ),
+            mk_event(
+                "evt_2",
+                "assistant_text",
+                Some("Explored the repo"),
+                json!({"session_title": "Explore retry module"}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.goal, "Explore retry module");
+        assert!(!s.outcome.contains(" — user: "), "{}", s.outcome);
+    }
+
+    #[test]
+    fn discussion_only_trailing_subagent_prompt_is_not_appended() {
+        let events = vec![
+            mk_event("evt_1", "prompt", Some("Explain retries"), json!({}), Some("p")),
+            mk_event("evt_2", "assistant_text", Some("Sure."), json!({}), Some("p")),
+            mk_event(
+                "evt_3",
+                "prompt",
+                Some("subagent follow-up"),
+                json!({"is_subagent": true}),
+                Some("p"),
+            ),
+        ];
+        let s = summarize_session_rule(&mk_session("ses_x", Some("p")), &events, "proj");
+        assert_eq!(s.outcome, "Sure.");
+        assert!(!s.outcome.contains("user:"), "{}", s.outcome);
     }
 
     #[test]

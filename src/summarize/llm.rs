@@ -537,24 +537,30 @@ const REPORT_SYSTEM_PROMPT: &str = r#"You polish bullet text for a developer's d
 
 const REPORT_REPAIR_PROMPT: &str = r#"Your previous reply did not match the required JSON shape {"bullets":[{"i":0,"text":"..."}]} with exactly one entry for each input id. Reply again with ONLY that JSON object — no markdown fences, no commentary."#;
 
-const COMPOSE_SYSTEM_PROMPT: &str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]}.
+const COMPOSE_SYSTEM_PROMPT: &str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
 
 Write the recap as a teammate would say it in standup: for each project, 1 to 4 short bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE and SUMMARISE what was actually accomplished, what is still in progress and what is blocked. Group related commits, files and activity into themes instead of listing them one by one; you may mention a commit count, a key file, a command, an MR or issue when it helps. Use ONLY facts present in the input — never invent numbers, names, files, tickets or outcomes; keep names, numbers and ticket/MR IDs accurate. Mention every blocker and open question in a bullet. If a project's sessions are unrelated, one bullet per session or theme is fine.
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work: questions asked, research, plans and decisions. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — write a bullet that captures what was asked and concluded. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
 
 Reply with ONLY a JSON object: {"projects":[{"project":"<exact project name>","bullets":[{"text":"...","sessions":["<session id>", ...]}]}]} containing one entry for every input project, each bullet citing the session id(s) its facts came from (ids exactly as given in "session"). No markdown fences, no commentary."#;
 const COMPOSE_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid recap JSON object of the shape {"projects":[{"project":"<name>","bullets":[{"text":"...","sessions":["<session id>"]}]}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
-const WEEK_SYSTEM_PROMPT: &str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]}.
+const WEEK_SYSTEM_PROMPT: &str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
 
 For each project write the weekly outcome as 1 to 4 standup-style bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE the week's sessions: group related commits, files and activity into themes, mention counts, names, files, commits or ticket/MR IDs only when accurate, and never invent facts. Also set a short theme phrase per project. List recurring blockers (at most 4; only ones present in the facts; omit or [] if none) and next-week items (at most 5; "continue" for unfinished or in-progress work, "follow_up" for open questions). Bullets must cite the session id(s) their facts came from, using the ids exactly as given in "session".
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work: questions asked, research, plans and decisions. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — surface what was asked and concluded in the project's weekly outcomes or themes rather than letting them disappear. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
 
 Reply with ONLY a JSON object: {"projects":[{"project":"<exact name>","theme":"<short theme phrase, max 70 chars>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]} with one entry per input project. No markdown, no commentary."#;
 
 const WEEK_REPAIR_PROMPT: &str = r#"Your previous reply was not a valid weekly recap JSON object of the shape {"projects":[{"project":"<exact name>","theme":"<short theme phrase>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
-const STANDUP_SYSTEM_PROMPT: &str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."]}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
+const STANDUP_SYSTEM_PROMPT: &str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
 
 For yesterday and today write 1 to 3 short standup-style bullets per project (each at most 140 characters, one line, plain text, no markdown) summarising what was done or is in progress, grouping related commits, files and activity into themes; omit a project's entry only if it had nothing meaningful. For blockers, mention each real blocker or open question (at most 5), phrased naturally, with the project it belongs to and the session ids it came from; if none, return an empty blockers array. Use ONLY the facts; never invent numbers, names, or ticket IDs; keep names and IDs accurate.
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work for yesterday and today: questions asked, research, plans and decisions count as standup content. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — write a bullet that captures what was asked and concluded. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
 
 Reply with ONLY a JSON object: {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Bullet/blocker citations must use session ids exactly as given in "session". No markdown, no commentary."#;
 
@@ -773,10 +779,61 @@ fn evidence_event_ids(input: &SessionInput) -> Vec<String> {
         .collect()
 }
 
+/// Cap on the number of top-level user prompt excerpts in a digest.
+const DIGEST_MAX_PROMPTS: usize = 4;
+/// Max chars for each digest prompt excerpt.
+const DIGEST_PROMPT_MAX_CHARS: usize = 160;
+/// Max chars for the digest's last assistant reply excerpt.
+const DIGEST_LAST_REPLY_MAX_CHARS: usize = 400;
+
+/// Chronological, deduped top-level (non-subagent) user prompts, each redacted
+/// and single-line. When more than `DIGEST_MAX_PROMPTS`, keeps the first
+/// prompt and the most recent follow-ups.
+fn digest_prompts(events: &[Event]) -> Vec<String> {
+    use crate::summarize::deterministic::is_subagent_event;
+    let mut seen = HashSet::new();
+    let mut all: Vec<String> = Vec::new();
+    for e in events
+        .iter()
+        .filter(|e| e.kind == "prompt" && !is_subagent_event(e))
+    {
+        let Some(title) = e.title.as_deref() else {
+            continue;
+        };
+        let text = fact(title, DIGEST_PROMPT_MAX_CHARS);
+        if !text.is_empty() && seen.insert(text.clone()) {
+            all.push(text);
+        }
+    }
+    if all.len() <= DIGEST_MAX_PROMPTS {
+        return all;
+    }
+    let keep_from = all.len() - (DIGEST_MAX_PROMPTS - 1);
+    let mut capped = vec![all[0].clone()];
+    capped.extend(all[keep_from..].iter().cloned());
+    capped
+}
+
+/// Last non-empty assistant text title, redacted and single-line (empty when
+/// the session has no assistant reply).
+fn digest_last_reply(events: &[Event]) -> String {
+    events
+        .iter()
+        .rev()
+        .filter(|e| e.kind == "assistant_text")
+        .filter_map(|e| e.title.as_deref())
+        .map(|t| fact(t, DIGEST_LAST_REPLY_MAX_CHARS))
+        .find(|t| !t.is_empty())
+        .unwrap_or_default()
+}
+
 /// Compact, redacted facts for one session, handed to the composing model.
 fn session_digest(input: &SessionInput, tz: chrono_tz::Tz) -> Value {
-    use crate::summarize::deterministic::is_tool_activity;
+    use crate::summarize::deterministic::{is_discussion_only, is_tool_activity};
     let sum = input.session.summary.clone().unwrap_or_default();
+    let discussion_only = is_discussion_only(&input.events);
+    let prompts = digest_prompts(&input.events);
+    let last_reply = digest_last_reply(&input.events);
     let commits_all: Vec<&Event> = input.events.iter().filter(|e| e.kind == "git_commit").collect();
     let commits: Vec<String> = commits_all
         .iter()
@@ -826,6 +883,9 @@ fn session_digest(input: &SessionInput, tz: chrono_tz::Tz) -> Value {
         "activity": activity,
         "blockers": blockers,
         "open_questions": questions,
+        "discussion_only": discussion_only,
+        "prompts": prompts,
+        "last_reply": last_reply,
     })
 }
 
@@ -2662,6 +2722,179 @@ mod tests {
             ],
         };
         vec![billing, web]
+    }
+
+    // ---- digest fields for discussion-only sessions -----------------------
+
+    fn discussion_input(events: Vec<Event>) -> SessionInput {
+        let summary = SessionSummary {
+            goal: "Should we add config for retries?".to_string(),
+            outcome: "Config is more flexible.".to_string(),
+            project: "billing-api".to_string(),
+            ..Default::default()
+        };
+        SessionInput {
+            session: session("ses_dd0000001111", summary),
+            events,
+        }
+    }
+
+    #[test]
+    fn digest_marks_discussion_only_and_carries_prompts_and_last_reply() {
+        let input = discussion_input(vec![
+            event("evt_p1", "prompt", "Should we add config for retries?", json!({})),
+            event(
+                "evt_sub",
+                "prompt",
+                "subagent task prompt",
+                json!({"is_subagent": true}),
+            ),
+            event("evt_r1", "assistant_text", "Config is more flexible.", json!({})),
+            event("evt_p2", "prompt", "let's go with config", json!({})),
+            event(
+                "evt_r2",
+                "assistant_text",
+                "Done — plan updated.\nSecond line",
+                json!({}),
+            ),
+        ]);
+        let digest = session_digest(&input, chrono_tz::Tz::UTC);
+        assert_eq!(digest["discussion_only"], true);
+        assert_eq!(
+            digest["prompts"],
+            json!(["Should we add config for retries?", "let's go with config"])
+        );
+        assert_eq!(digest["last_reply"], "Done — plan updated. Second line");
+        assert_eq!(digest["commit_count"], 0);
+        // Existing fields stay intact.
+        assert_eq!(digest["outcome"], "Config is more flexible.");
+    }
+
+    #[test]
+    fn digest_prompts_redact_dedupe_and_skip_subagent_and_empty() {
+        let input = discussion_input(vec![
+            event(
+                "evt_p1",
+                "prompt",
+                "Use API_KEY=supersecretvalue123 for the call",
+                json!({}),
+            ),
+            event("evt_p2", "prompt", "   ", json!({})),
+            event("evt_p3", "prompt", "Use API_KEY=supersecretvalue123 for the call", json!({})),
+            event(
+                "evt_sub",
+                "prompt",
+                "subagent secret question",
+                json!({"is_subagent": true}),
+            ),
+            event("evt_p4", "prompt", "use config instead", json!({})),
+        ]);
+        let digest = session_digest(&input, chrono_tz::Tz::UTC);
+        let prompts = digest["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        let first = prompts[0].as_str().unwrap();
+        assert!(!first.contains("supersecretvalue123"), "{first}");
+        assert!(first.contains("[REDACTED]"), "{first}");
+        assert_eq!(prompts[1], "use config instead");
+        // No assistant reply in this session.
+        assert_eq!(digest["last_reply"], "");
+        assert_eq!(digest["discussion_only"], true);
+    }
+
+    #[test]
+    fn digest_prompts_cap_keeps_first_and_last_three() {
+        let input = discussion_input(vec![
+            event("evt_p1", "prompt", "First ask", json!({})),
+            event("evt_p2", "prompt", "Second ask", json!({})),
+            event("evt_p3", "prompt", "Third ask", json!({})),
+            event("evt_p4", "prompt", "Fourth ask", json!({})),
+            event("evt_p5", "prompt", "Fifth ask", json!({})),
+            event("evt_p6", "prompt", "Sixth ask", json!({})),
+        ]);
+        let digest = session_digest(&input, chrono_tz::Tz::UTC);
+        assert_eq!(
+            digest["prompts"],
+            json!(["First ask", "Fourth ask", "Fifth ask", "Sixth ask"])
+        );
+        // A long prompt is bounded to 160 chars (with an ellipsis when cut).
+        let long_prompt = "word ".repeat(80);
+        let input = discussion_input(vec![event("evt_l", "prompt", long_prompt.trim(), json!({}))]);
+        let digest = session_digest(&input, chrono_tz::Tz::UTC);
+        let p = digest["prompts"][0].as_str().unwrap();
+        assert_eq!(p.chars().count(), 160, "{p}");
+        assert!(p.ends_with('…'), "{p}");
+    }
+
+    #[test]
+    fn digest_last_reply_is_capped_and_redacted() {
+        let long_reply = format!("sk-abcdefghijklmnopqrstuvwxyz123456 {}", "word ".repeat(120));
+        let input = discussion_input(vec![
+            event("evt_p1", "prompt", "Explain", json!({})),
+            event("evt_r1", "assistant_text", &long_reply, json!({})),
+        ]);
+        let digest = session_digest(&input, chrono_tz::Tz::UTC);
+        let reply = digest["last_reply"].as_str().unwrap();
+        assert_eq!(reply.chars().count(), 400, "{reply}");
+        assert!(!reply.contains("sk-abcdefghijklmnopqrstuvwxyz123456"), "{reply}");
+        assert!(reply.starts_with("[REDACTED]"), "{reply}");
+    }
+
+    #[test]
+    fn digest_commit_and_write_sessions_are_not_discussion_only() {
+        let commit_input = SessionInput {
+            session: session(
+                "ses_cc0000001111",
+                SessionSummary {
+                    project: "billing-api".to_string(),
+                    ..Default::default()
+                },
+            ),
+            events: vec![
+                event("evt_p1", "prompt", "Fix login", json!({})),
+                event("evt_c1", "git_commit", "fix: login", json!({})),
+            ],
+        };
+        let digest = session_digest(&commit_input, chrono_tz::Tz::UTC);
+        assert_eq!(digest["discussion_only"], false);
+        // Prompt excerpts are still included for work sessions.
+        assert_eq!(digest["prompts"], json!(["Fix login"]));
+
+        for work in [
+            event("evt_w", "file_write", "/repo/src/a.rs", json!({"file_path": "/repo/src/a.rs"})),
+            event("evt_w", "git_status", "Uncommitted changes", json!({})),
+            event("evt_w", "gitlab_push", "pushed to acme/repo:main", json!({})),
+        ] {
+            let input = SessionInput {
+                session: session("ses_ww00001111", SessionSummary::default()),
+                events: vec![event("evt_p1", "prompt", "Do the work", json!({})), work],
+            };
+            let digest = session_digest(&input, chrono_tz::Tz::UTC);
+            assert_eq!(digest["discussion_only"], false);
+        }
+
+        // Reads, commands and assistant replies alone stay discussion-only.
+        let read_only = SessionInput {
+            session: session("ses_rr00001111", SessionSummary::default()),
+            events: vec![
+                event("evt_p1", "prompt", "How does it work?", json!({})),
+                event("evt_f1", "file_read", "/repo/src/a.rs", json!({"file_path": "/repo/src/a.rs"})),
+                event("evt_cmd", "command", "rg foo", json!({"command": "rg foo"})),
+                event("evt_r1", "assistant_text", "It works like this.", json!({})),
+            ],
+        };
+        let digest = session_digest(&read_only, chrono_tz::Tz::UTC);
+        assert_eq!(digest["discussion_only"], true);
+    }
+
+    #[test]
+    fn compose_prompts_require_discussion_only_and_decision_coverage() {
+        for prompt in [COMPOSE_SYSTEM_PROMPT, WEEK_SYSTEM_PROMPT, STANDUP_SYSTEM_PROMPT] {
+            assert!(prompt.contains("\"discussion_only\": true"), "{prompt}");
+            assert!(prompt.contains("\"prompts\""), "{prompt}");
+            assert!(prompt.contains("\"last_reply\""), "{prompt}");
+            assert!(prompt.contains("Never drop them"), "{prompt}");
+            assert!(prompt.contains("Decided to"), "{prompt}");
+        }
     }
 
     // ---- constants / labels / endpoints ---------------------------------
