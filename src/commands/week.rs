@@ -15,6 +15,7 @@ use crate::report::weekly::{
 };
 use crate::summarize::deterministic::DeterministicSummarizer;
 use crate::summarize::{llm, SessionInput};
+use crate::trace::trace;
 use anyhow::Result;
 use chrono::{Datelike, Duration, NaiveDate};
 use std::collections::HashMap;
@@ -45,6 +46,11 @@ pub fn week_range(
 
 pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) -> Result<()> {
     let (since, until) = week_range(opts.since.as_deref(), opts.until.as_deref(), today)?;
+    let day_count = (until - since).num_days() + 1;
+    trace(
+        "week",
+        format!("range {since} → {until} ({day_count} day(s))"),
+    );
 
     let start_win = local_day_window(since, cfg)?;
     let after_until = until
@@ -85,6 +91,17 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         &until.format("%Y-%m-%d").to_string(),
         &tz_name,
         &days,
+    );
+    let outcome_count: usize = report.projects.iter().map(|p| p.outcomes.len()).sum();
+    trace(
+        "report",
+        format!(
+            "week: {} project(s), {} outcome(s), {} recurring blocker(s), {} next-week item(s)",
+            report.projects.len(),
+            outcome_count,
+            report.recurring_blockers.len(),
+            report.next_week.len()
+        ),
     );
 
     // One-call LLM weekly recap over all the week's collated facts. Deterministic

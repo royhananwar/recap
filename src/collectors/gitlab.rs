@@ -6,6 +6,7 @@
 use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
 use crate::models::Event;
+use crate::trace::{trace, trace_timed};
 use crate::util::{
     clean_title, format_rfc3339, now_rfc3339, one_line, parse_rfc3339, redact_secrets, sha256_hex,
 };
@@ -14,6 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
+use std::time::Instant;
 
 const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 5;
@@ -22,6 +24,7 @@ const STDERR_MAX: usize = 300;
 
 pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     let items = fetch_events(cfg, req)?;
+    let fetched_total = items.len();
 
     // Keep only events inside the exact half-open window `[start, end)`.
     let mut raw_events: Vec<RawEvent> = Vec::new();
@@ -45,6 +48,15 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
         });
     }
 
+    trace(
+        "glab",
+        format!(
+            "events: {} item(s) fetched, {} in window",
+            fetched_total,
+            raw_events.len()
+        ),
+    );
+
     // Resolve distinct project ids in deterministic (BTreeSet) order.
     let mut project_ids = BTreeSet::new();
     for raw in &raw_events {
@@ -54,6 +66,15 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     }
     let mut warnings = Vec::new();
     let projects = resolve_projects(cfg, &project_ids, &mut warnings);
+    let distinct = project_ids.len();
+    let resolved = projects.values().filter(|info| info.is_some()).count();
+    let fallbacks = distinct.saturating_sub(resolved);
+    trace(
+        "glab",
+        format!(
+            "projects: {distinct} distinct id(s), {resolved} resolved, {fallbacks} fallback"
+        ),
+    );
 
     let mut events: Vec<Event> = raw_events
         .iter()
@@ -69,6 +90,7 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
             .then_with(|| a.id.cmp(&b.id))
     });
     let cursor = events.last().map(|e| e.started_at.clone());
+    trace("glab", format!("collect: {} event(s)", events.len()));
 
     Ok(CollectOutcome {
         events,
@@ -91,14 +113,17 @@ struct ProjectInfo {
 fn run_glab(cfg: &Config, endpoint: &str) -> Result<Value> {
     let gitlab = &cfg.collectors.gitlab;
     let binary = gitlab.binary.as_str();
-    let mut cmd = Command::new(binary);
-    cmd.arg("api");
-    if let Some(host) = gitlab
+    let host = gitlab
         .host
         .as_deref()
         .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
+        .filter(|h| !h.is_empty());
+    let host_prefix = host.map(|h| format!("--hostname {h} ")).unwrap_or_default();
+    trace("glab", format!("{binary} api {host_prefix}{endpoint}"));
+    let started = Instant::now();
+    let mut cmd = Command::new(binary);
+    cmd.arg("api");
+    if let Some(host) = host {
         cmd.arg("--hostname").arg(host);
     }
     cmd.arg(endpoint);
@@ -106,21 +131,51 @@ fn run_glab(cfg: &Config, endpoint: &str) -> Result<Value> {
         .env("NO_COLOR", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
 
-    let output = cmd
-        .output()
-        .map_err(|e| anyhow!("gitlab: failed to run '{}': {e}", binary))?;
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) => {
+            let msg = format!("failed to run '{}': {e}", binary);
+            trace_timed(
+                "glab",
+                format!("{endpoint} failed: {msg}"),
+                started.elapsed(),
+            );
+            return Err(anyhow!("gitlab: {msg}"));
+        }
+    };
     if !output.status.success() {
         let raw_stderr = String::from_utf8_lossy(&output.stderr);
         let mut stderr = clean_title(raw_stderr.as_ref(), STDERR_MAX);
         if stderr.is_empty() {
             stderr = format!("exit status {}", output.status);
         }
+        trace_timed(
+            "glab",
+            format!("{endpoint} failed: {stderr}"),
+            started.elapsed(),
+        );
         return Err(anyhow!("gitlab: '{binary} api' failed: {stderr}"));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let trimmed = stdout.trim();
-    serde_json::from_str(trimmed)
-        .map_err(|e| anyhow!("gitlab: failed to parse JSON from '{endpoint}': {e}"))
+    let parsed = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(e) => {
+            let msg = format!("failed to parse JSON from '{endpoint}': {e}");
+            trace_timed(
+                "glab",
+                format!("{endpoint} failed: {msg}"),
+                started.elapsed(),
+            );
+            return Err(anyhow!("gitlab: {msg}"));
+        }
+    };
+    trace_timed(
+        "glab",
+        format!("{endpoint} → {} byte(s)", output.stdout.len()),
+        started.elapsed(),
+    );
+    Ok(parsed)
 }
 
 fn fetch_events(cfg: &Config, req: &CollectRequest) -> Result<Vec<Value>> {

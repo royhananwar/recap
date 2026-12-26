@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Event, ProjectReport, ReportBullet};
 use crate::summarize::deterministic::DeterministicSummarizer;
+use crate::trace::trace;
 use crate::util::{local_hhmm, one_line, parse_tz, redact_secrets, short_id};
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -193,6 +194,7 @@ fn render_standup_raw(report: &StandupReport, events: &HashMap<String, Event>) -
 
 pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) -> Result<()> {
     let (yesterday, today) = standup_dates(today)?;
+    trace("standup", format!("yesterday {yesterday} · today {today}"));
     let start = local_day_window(yesterday, cfg)?.start_utc;
     let after_today = today
         .succ_opt()
@@ -254,6 +256,15 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         )
         .await;
     }
+    trace(
+        "report",
+        format!(
+            "standup: yesterday {} project(s), today {} project(s), {} blocker(s)",
+            report.yesterday.projects.len(),
+            report.today.projects.len(),
+            report.blockers.len()
+        ),
+    );
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

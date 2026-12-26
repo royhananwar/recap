@@ -7,6 +7,7 @@
 use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
 use crate::models::Event;
+use crate::trace::trace;
 use crate::util::{
     clean_title, format_rfc3339, now_rfc3339, redact_secrets, sha256_hex, truncate_chars,
 };
@@ -38,7 +39,19 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
 }
 
 fn collect_from_path(path: &Path, req: &CollectRequest) -> Result<CollectOutcome> {
-    let (conn, _snapshot) = open_db(path)?;
+    let (conn, snapshot) = open_db(path)?;
+    trace(
+        "opencode",
+        format!(
+            "db {} ({} mode)",
+            path.display(),
+            if snapshot.is_some() {
+                "snapshot copy"
+            } else {
+                "read-only"
+            }
+        ),
+    );
     let tables = table_names(&conn)?;
     let has_v2 = tables.contains("session_v2") && tables.contains("session_message");
     let has_legacy =
@@ -59,7 +72,12 @@ fn collect_from_path(path: &Path, req: &CollectRequest) -> Result<CollectOutcome
     if has_legacy {
         collect_legacy(&conn, &tables, &mut acc)?;
     }
-    Ok(acc.finish())
+    let outcome = acc.finish();
+    trace(
+        "opencode",
+        format!("{} event(s) in window", outcome.events.len()),
+    );
+    Ok(outcome)
 }
 
 // ---------------------------------------------------------------------------
