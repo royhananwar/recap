@@ -6,6 +6,7 @@
 use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
 use crate::models::Event;
+use crate::trace::trace;
 use crate::util::{
     clean_title, format_rfc3339, normalize_path, now_rfc3339, parse_rfc3339, redact_secrets,
     sha256_hex, truncate_chars,
@@ -129,14 +130,18 @@ pub fn collect(
                     });
                 }
             }
-            Err(err) => outcome
-                .warnings
-                .push(format!("git collector: {repo_root}: {err}")),
+            Err(err) => {
+                trace("git", format!("{repo_root}: git log failed: {err}"));
+                outcome
+                    .warnings
+                    .push(format!("git collector: {repo_root}: {err}"));
+            }
         }
 
         // Only repos with in-window commits or real agent activity get a
         // dirty-tree snapshot; untouched scan-root repos stay out of the report.
         let repo_touched = touched_canon.contains(&canonical);
+        let mut status_desc = "status skipped".to_string();
         if now_in_window && (repo_touched || window_commits > 0) {
             match run_git(&root, &["status", "--porcelain"]) {
                 Ok(stdout) => {
@@ -144,7 +149,10 @@ pub fn collect(
                         .lines()
                         .filter(|line| !line.trim().is_empty())
                         .collect();
-                    if !lines.is_empty() {
+                    if lines.is_empty() {
+                        status_desc = "clean".to_string();
+                    } else {
+                        status_desc = format!("dirty ({} file(s))", lines.len());
                         let files: Vec<String> = lines
                             .iter()
                             .map(|line| {
@@ -183,11 +191,20 @@ pub fn collect(
                         });
                     }
                 }
-                Err(err) => outcome
-                    .warnings
-                    .push(format!("git collector: {repo_root}: {err}")),
+                Err(err) => {
+                    status_desc = format!("status failed: {err}");
+                    outcome
+                        .warnings
+                        .push(format!("git collector: {repo_root}: {err}"));
+                }
             }
         }
+        trace(
+            "git",
+            format!(
+                "{repo_root}: {window_commits} commit(s) in window, {status_desc}"
+            ),
+        );
     }
 
     outcome

@@ -21,14 +21,17 @@ use crate::pipeline::project::{infer_projects, seed_projects};
 use crate::pipeline::sessionize::sessionize;
 use crate::report::daily::{build_daily_report, render_plain};
 use crate::summarize::{build_summarizer_with, ReportInput, SessionInput, Summarizer};
+use crate::trace::{trace, trace_timed};
 use crate::util::{
-    format_rfc3339, local_day_start_utc, normalize_path, parse_date, parse_tz,
+    format_rfc3339, local_day_start_utc, local_hhmm, normalize_path, one_line, parse_date,
+    parse_tz, short_id, truncate_chars,
 };
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// Global options shared by all command handlers.
 #[derive(Debug, Clone, Default)]
@@ -116,16 +119,50 @@ async fn run_fallible_collector(
 ) -> Result<()> {
     let cfg = cfg.clone();
     let req = req.clone();
+    let started = Instant::now();
     match tokio::task::spawn_blocking(move || collect(&cfg, &req)).await {
         Ok(Ok(outcome)) => {
+            let event_count = outcome.events.len();
             if !outcome.events.is_empty() {
                 db.upsert_events(&outcome.events)?;
+                trace("db", format!("upsert {source}: {event_count} event(s)"));
             }
             db.set_collector_state(source, outcome.cursor.as_deref())?;
+            trace_timed(
+                "collect",
+                format!("{source}: {event_count} event(s)"),
+                started.elapsed(),
+            );
+            let warning_count = outcome.warnings.len();
+            let first_warning = outcome.warnings.first().cloned();
             warnings.extend(outcome.warnings);
+            if let Some(first) = first_warning {
+                trace(
+                    "collect",
+                    format!(
+                        "{source}: {warning_count} warning(s) (first: {})",
+                        truncate_chars(&one_line(&first), 120)
+                    ),
+                );
+            }
         }
-        Ok(Err(err)) => warnings.push(format!("{source}: {err:#}")),
-        Err(err) => warnings.push(format!("{source}: collector task failed: {err}")),
+        Ok(Err(err)) => {
+            let short = truncate_chars(&one_line(&format!("{err:#}")), 160);
+            trace_timed(
+                "collect",
+                format!("{source}: failed: {short}"),
+                started.elapsed(),
+            );
+            warnings.push(format!("{source}: {err:#}"));
+        }
+        Err(err) => {
+            trace_timed(
+                "collect",
+                format!("{source}: collector task failed: {err}"),
+                started.elapsed(),
+            );
+            warnings.push(format!("{source}: collector task failed: {err}"));
+        }
     }
     Ok(())
 }
@@ -144,6 +181,20 @@ pub async fn collect_range(
 ) -> Result<Vec<String>> {
     let req = CollectRequest { start, end };
     let mut warnings: Vec<String> = Vec::new();
+    let start_s = format_rfc3339(start);
+    let end_s = format_rfc3339(end);
+    trace("range", format!("{start_s} → {end_s}"));
+    trace(
+        "config",
+        format!(
+            "provider={} gitlab.enabled={} git.enabled={} claude_code.enabled={} opencode.enabled={}",
+            cfg.summarizer.provider,
+            cfg.collectors.gitlab.enabled,
+            cfg.collectors.git.enabled,
+            cfg.collectors.claude_code.enabled,
+            cfg.collectors.opencode.enabled
+        ),
+    );
 
     if cfg.collectors.claude_code.enabled {
         run_fallible_collector(
@@ -179,14 +230,25 @@ pub async fn collect_range(
         .await?;
     }
 
-    let start_s = format_rfc3339(start);
-    let end_s = format_rfc3339(end);
-
     // Git candidates: repos touched by this window's agent activity plus repos
     // under `scan_roots` (the latter may contribute commits, but only get a
     // dirty-tree snapshot when touched or when they have commits in the window).
     let window_events = db.events_between(&start_s, &end_s)?;
-    let _projects = seed_projects(db, &window_events, cfg)?;
+    trace(
+        "db",
+        format!("loaded {} event(s) from the window", window_events.len()),
+    );
+    let seed_started = Instant::now();
+    let projects = seed_projects(db, &window_events, cfg)?;
+    trace_timed(
+        "infer",
+        format!(
+            "seed_projects: {} candidate event(s) → {} project(s) known",
+            window_events.len(),
+            projects.len()
+        ),
+        seed_started.elapsed(),
+    );
     let touched = collectors::git::touched_repo_roots(&window_events);
     let touched_set: BTreeSet<PathBuf> = touched.iter().cloned().collect();
 
@@ -198,11 +260,21 @@ pub async fn collect_range(
         .into_iter()
         .filter(|root| root.join(".git").exists())
         .collect();
+    trace(
+        "git",
+        format!(
+            "{} candidate repo(s) ({} touched by this window's events)",
+            roots.len(),
+            touched.len()
+        ),
+    );
 
     if cfg.collectors.git.enabled && !roots.is_empty() {
         let cfg2 = cfg.clone();
         let req2 = req.clone();
         let touched2 = touched.clone();
+        let n_repos = roots.len();
+        let git_started = Instant::now();
         let outcome = match tokio::task::spawn_blocking(move || {
             collectors::git::collect(&cfg2, &req2, &roots, &touched2)
         })
@@ -215,20 +287,60 @@ pub async fn collect_range(
             }
         };
         if !outcome.events.is_empty() {
+            let n = outcome.events.len();
             db.upsert_events(&outcome.events)?;
+            trace(
+                "db",
+                format!(
+                    "upsert git: {} event(s) (total window events: {})",
+                    n,
+                    db.count_events_between(&start_s, &end_s).unwrap_or(0)
+                ),
+            );
         }
         db.set_collector_state("git", outcome.cursor.as_deref())?;
+        trace_timed(
+            "collect",
+            format!(
+                "git: {} event(s) across {} repo(s)",
+                outcome.events.len(),
+                n_repos
+            ),
+            git_started.elapsed(),
+        );
         warnings.extend(outcome.warnings);
     }
 
     // `infer_projects` persists assignments to the DB itself; reload later to see them.
     let mut events = db.events_between(&start_s, &end_s)?;
-    let _ = infer_projects(db, &mut events)?;
+    let infer_started = Instant::now();
+    let results = infer_projects(db, &mut events)?;
+    let assigned = results.iter().filter(|(_, pid, _)| pid.is_some()).count();
+    let unassigned = results.len().saturating_sub(assigned);
+    trace_timed(
+        "infer",
+        format!(
+            "inference: {} event(s) → {} assigned, {} unassigned",
+            events.len(),
+            assigned,
+            unassigned
+        ),
+        infer_started.elapsed(),
+    );
     // Ambient events (e.g. prose replies from an OpenCode session launched in
     // ~/projects that otherwise edits a repo) inherit the project most of
     // their native session belongs to.
-    let _ = crate::pipeline::project::inherit_session_projects(db, &mut events)?;
+    let inherit_started = Instant::now();
+    let inherited = crate::pipeline::project::inherit_session_projects(db, &mut events)?;
+    trace_timed(
+        "infer",
+        format!(
+            "session inheritance: {inherited} ambient event(s) assigned to their session's project"
+        ),
+        inherit_started.elapsed(),
+    );
 
+    trace("collect", format!("done: {} warning(s)", warnings.len()));
     Ok(warnings)
 }
 
@@ -261,6 +373,15 @@ pub async fn summarize_day_from_db(
     let start_s = format_rfc3339(win.start_utc);
     let end_s = format_rfc3339(win.end_utc);
     let events = db.events_between(&start_s, &end_s)?;
+    trace(
+        "db",
+        format!(
+            "day {date}: loaded {} event(s) from {} → {}",
+            events.len(),
+            start_s,
+            end_s
+        ),
+    );
 
     let project_names: HashMap<String, String> = db
         .list_projects()?
@@ -273,6 +394,16 @@ pub async fn summarize_day_from_db(
         .collect();
 
     let mut sessions = sessionize(&events, cfg.general.session_gap_minutes);
+    trace(
+        "sessionize",
+        format!(
+            "{} session(s) from {} event(s) (gap {} min)",
+            sessions.len(),
+            events.len(),
+            cfg.general.session_gap_minutes
+        ),
+    );
+    let tz = parse_tz(&win.tz_name).unwrap_or(Tz::UTC);
     let mut inputs: Vec<SessionInput> = Vec::with_capacity(sessions.len());
     for session in &mut sessions {
         let session_events: Vec<Event> = session
@@ -305,18 +436,70 @@ pub async fn summarize_day_from_db(
             summary.project = "Unassigned".to_string();
         }
         session.summary = Some(summary);
+        if let Some(summary) = &session.summary {
+            trace(
+                "sessionize",
+                format!(
+                    "session {} [{}] {} event(s) {}–{}",
+                    short_id(&session.id),
+                    summary.project,
+                    session.event_ids.len(),
+                    local_hhmm(&session.started_at, tz),
+                    local_hhmm(&session.ended_at, tz)
+                ),
+            );
+        }
         inputs.push(SessionInput {
             session: session.clone(),
             events: session_events,
         });
     }
 
+    let provider_label = {
+        let lowered = cfg.summarizer.provider.trim().to_ascii_lowercase();
+        if lowered.is_empty() {
+            "deterministic".to_string()
+        } else {
+            lowered
+        }
+    };
+    trace(
+        "summarize",
+        format!(
+            "{} session summaries ({} provider)",
+            sessions.len(),
+            provider_label
+        ),
+    );
+
     if persist {
         db.replace_sessions_for_range(&start_s, &end_s, &sessions)?;
+        let links: usize = sessions.iter().map(|s| s.event_ids.len()).sum();
+        trace(
+            "db",
+            format!(
+                "replace sessions for range: {} session(s), {} event link(s)",
+                sessions.len(),
+                links
+            ),
+        );
     }
 
     let date_str = date.format("%Y-%m-%d").to_string();
     let mut report = build_daily_report(&date_str, &win.tz_name, &inputs);
+    let bullets: usize = report
+        .projects
+        .iter()
+        .map(|p| p.completed.len() + p.in_progress.len() + p.loose_ends.len())
+        .sum();
+    trace(
+        "report",
+        format!(
+            "daily {date_str}: {} project(s), {} bullet(s)",
+            report.projects.len(),
+            bullets
+        ),
+    );
     // M5: the LLM collates ALL session facts for the day and writes the
     // human-language recap in one call (evidence refs preserved). Deterministic
     // providers are a no-op here; any failure keeps the deterministic report.
@@ -336,10 +519,17 @@ pub async fn build_day_report(
     project_filter: Option<&str>,
 ) -> Result<(DailyReport, Vec<Event>, Vec<String>)> {
     let warnings = collect_range(cfg, db, win.start_utc, win.end_utc).await?;
+    let date_str = win.date.format("%Y-%m-%d").to_string();
+    trace(
+        "report",
+        format!(
+            "day {date_str} report: {} warning(s) from collection",
+            warnings.len()
+        ),
+    );
 
     let start_s = format_rfc3339(win.start_utc);
     let end_s = format_rfc3339(win.end_utc);
-    let date_str = win.date.format("%Y-%m-%d").to_string();
     let is_disabled = cfg.summarizer.provider.eq_ignore_ascii_case("disabled");
     let model_label = if is_disabled {
         "disabled"
@@ -408,6 +598,10 @@ pub async fn build_day_report(
             .projects
             .retain(|p| p.project.eq_ignore_ascii_case(&project.name));
         report.markdown = render_plain(&report);
+        trace(
+            "report",
+            format!("filtered to project '{}'", project.name),
+        );
     }
 
     // Only the full, unfiltered report is persisted under `daily_{date}` so a
@@ -421,6 +615,7 @@ pub async fn build_day_report(
             &report.markdown,
             Some(model_label),
         )?;
+        trace("db", format!("saved summary daily_{date_str}"));
     }
 
     Ok((report, events, warnings))
@@ -432,6 +627,18 @@ pub async fn run(cli: Cli) -> Result<()> {
     // inference, LLM usage) to stderr; stdout stays the clean report.
     crate::trace::set_verbose(cli.verbose);
     let (cfg, cfg_path, cfg_created) = config::load()?;
+    trace(
+        "config",
+        format!(
+            "loaded {} ({})",
+            cfg_path.display(),
+            if cfg_created {
+                "created default"
+            } else {
+                "existing"
+            }
+        ),
+    );
     let opts = QueryOpts {
         raw: cli.raw,
         json: cli.json,

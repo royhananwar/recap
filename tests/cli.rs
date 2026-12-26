@@ -2192,3 +2192,161 @@ fn duplicate_goal_titles_get_time_ranges() {
         "second duplicate goal should carry its time range:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 16. --verbose pipeline tracing (stderr only, off by default)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verbose_traces_pipeline_interactions() {
+    // Arrange: repo + Claude transcript + fake GitLab (all three collectors).
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    env.enable_fake_gitlab(gitlab_events_fixture(), false);
+
+    // Act
+    let output = run_ok(&env, &["today", "--verbose"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+
+    // Assert: every pipeline stage is traced on stderr.
+    for needle in [
+        "config: loaded ",
+        "range: ",
+        "config: provider=",
+        "collect: claude_code: ",
+        "collect: gitlab: ",
+        "collect: git: ",
+        "collect: done: ",
+        "glab: ",
+        "glab: events: ",
+        "glab: projects: ",
+        "db: upsert ",
+        "db: loaded ",
+        "db: day ",
+        "db: replace sessions",
+        "infer: ",
+        "inference:",
+        "seed_projects:",
+        "session inheritance:",
+        "sessionize: ",
+        "summarize: ",
+        "report: daily ",
+        "report: day ",
+        "db: saved summary ",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "expected `{needle}` on verbose stderr:\n{stderr}"
+        );
+    }
+    // The glab interactions name the endpoints, and git names repos/counts.
+    assert!(stderr.contains("events?"), "glab events call missing:\n{stderr}");
+    assert!(stderr.contains("projects/42"), "glab project call missing:\n{stderr}");
+    assert!(stderr.contains("git: "), "git trace missing:\n{stderr}");
+    assert!(stderr.contains(" event(s)"), "event count trace missing:\n{stderr}");
+    assert!(stderr.contains("repo(s)"), "repo count trace missing:\n{stderr}");
+
+    // Assert: trace lines never leak into stdout.
+    for trace_line in ["collect: ", "glab: ", "db: ", "infer: ", "sessionize: ", "report: daily "] {
+        assert!(
+            !stdout.contains(trace_line),
+            "trace `{trace_line}` leaked into stdout:\n{stdout}"
+        );
+    }
+    assert!(stdout.contains("demo-repo"), "report content missing:\n{stdout}");
+}
+
+#[test]
+fn verbose_trace_is_off_by_default() {
+    // Arrange: same env/fixtures as the verbose test.
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.set_origin(&repo, "https://gitlab.com/royhananwar/demo-repo.git");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+    env.enable_fake_gitlab(gitlab_events_fixture(), false);
+
+    // Act: no --verbose
+    let output = run_ok(&env, &["today"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+
+    // Assert: no pipeline trace lines appear without --verbose.
+    for trace_line in [
+        "collect: ",
+        "glab: ",
+        "db: ",
+        "infer: ",
+        "sessionize: ",
+        "report: daily ",
+    ] {
+        assert!(
+            !stderr.contains(trace_line),
+            "trace `{trace_line}` must be opt-in:\n{stderr}"
+        );
+    }
+    // The deterministic report is still produced.
+    assert!(
+        stdout.contains("feat: add billing retry — committed 1"),
+        "deterministic bullet missing:\n{stdout}"
+    );
+}
+
+#[test]
+fn verbose_trace_for_range_commands() {
+    // Arrange: repo + Claude transcript (no need for GitLab here).
+    let env = TestEnv::new();
+    let repo = env.create_git_repo("demo-repo");
+    env.add_claude_transcript(&repo, "Fix the login redirect");
+
+    // Act: `week --verbose` collects once and summarizes each day.
+    let week = run_ok(&env, &["week", "--verbose"]);
+    let week_out = stdout_of(&week);
+    let week_err = stderr_of(&week);
+
+    // Assert: week traces on stderr, report stays on stdout.
+    for needle in [
+        "collect: claude_code: ",
+        "collect: git: ",
+        "db: day ",
+        "report: daily ",
+        "week: range ",
+        "report: week: ",
+    ] {
+        assert!(
+            week_err.contains(needle),
+            "expected `{needle}` in week verbose stderr:\n{week_err}"
+        );
+    }
+    assert!(week_err.contains(" event(s)"), "week event trace:\n{week_err}");
+    assert!(week_err.contains("repo(s)"), "week repo trace:\n{week_err}");
+    assert!(
+        !week_out.contains("collect: ") && !week_out.contains("db: "),
+        "week trace leaked to stdout:\n{week_out}"
+    );
+
+    // Act: `timeline --verbose`
+    let timeline = run_ok(&env, &["timeline", "--verbose"]);
+    let timeline_out = stdout_of(&timeline);
+    let timeline_err = stderr_of(&timeline);
+
+    // Assert: timeline range/summary and sessionization traces on stderr.
+    assert!(
+        timeline_err.contains("timeline: range "),
+        "timeline range trace missing:\n{timeline_err}"
+    );
+    assert!(
+        timeline_err.contains("sessionize: "),
+        "timeline sessionize trace missing:\n{timeline_err}"
+    );
+    assert!(
+        timeline_err.contains("session(s) across "),
+        "timeline summary trace missing:\n{timeline_err}"
+    );
+    assert!(
+        !timeline_out.contains("timeline: ") && !timeline_out.contains("sessionize: "),
+        "timeline trace leaked to stdout:\n{timeline_out}"
+    );
+}

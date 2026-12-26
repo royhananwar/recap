@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::models::{Event, Session};
 use crate::pipeline::sessionize::sessionize;
+use crate::trace::trace;
 use crate::util::{basename, format_rfc3339, local_hhmm, one_line, short_id, truncate_chars};
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -21,6 +22,11 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
         1,
         today,
     )?;
+    let day_count = (until - since).num_days() + 1;
+    trace(
+        "timeline",
+        format!("range {since} → {until} ({day_count} day(s))"),
+    );
 
     let after_until = until
         .succ_opt()
@@ -44,6 +50,8 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
 
     let mut json_days: Vec<serde_json::Value> = Vec::new();
     let mut printed_any = false;
+    let mut total_sessions = 0usize;
+    let mut days_with_sessions = 0usize;
     let mut date = since;
 
     loop {
@@ -62,9 +70,23 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
             .collect();
 
         let mut sessions = sessionize(&events, cfg.general.session_gap_minutes);
+        trace(
+            "sessionize",
+            format!(
+                "{}: {} session(s) from {} event(s) (gap {} min)",
+                date.format("%Y-%m-%d"),
+                sessions.len(),
+                events.len(),
+                cfg.general.session_gap_minutes
+            ),
+        );
         if let Some(id) = filter_id.as_deref() {
             sessions.retain(|s| s.project_id.as_deref() == Some(id));
         }
+        if !sessions.is_empty() {
+            days_with_sessions += 1;
+        }
+        total_sessions += sessions.len();
 
         let date_str = date.format("%Y-%m-%d").to_string();
 
@@ -149,6 +171,10 @@ pub async fn run(cfg: &Config, db: &mut Db, opts: &QueryOpts, today: NaiveDate) 
             .ok_or_else(|| anyhow::anyhow!("date out of range: {date}"))?;
     }
 
+    trace(
+        "timeline",
+        format!("{total_sessions} session(s) across {days_with_sessions} day(s)"),
+    );
     if opts.json {
         let payload = serde_json::json!({ "days": json_days });
         println!("{}", serde_json::to_string_pretty(&payload)?);

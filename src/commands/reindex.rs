@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::summarize::deterministic::DeterministicSummarizer;
 use crate::summarize::Summarizer;
+use crate::trace::trace;
 use crate::util::format_rfc3339;
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -34,6 +35,11 @@ pub async fn run(
         30,
         today,
     )?;
+    let day_count = (until - since).num_days() + 1;
+    trace(
+        "reindex",
+        format!("range {since} → {until} ({day_count} day(s))"),
+    );
 
     let after_until = until
         .succ_opt()

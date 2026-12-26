@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::summarize::deterministic::DeterministicSummarizer;
 use crate::summarize::Summarizer;
+use crate::trace::trace;
 use crate::util::parse_date;
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
@@ -77,6 +78,10 @@ fn write_markdown(output: Option<&str>, markdown: &str) -> Result<()> {
             }
             fs::write(path, markdown)
                 .with_context(|| format!("failed to write {path}"))?;
+            trace(
+                "export",
+                format!("wrote {} byte(s) to {}", markdown.len(), path),
+            );
             eprintln!("wrote {path}");
         }
         None => print!("{markdown}"),
@@ -100,6 +105,18 @@ pub async fn run(
         bail!("`--json` is not supported with export; use `recap today --json` instead");
     }
     let selection = select_export(date, opts.since.as_deref(), opts.until.as_deref(), today)?;
+    let target_desc = match &selection {
+        ExportSelection::Day(day) => format!("today {day}"),
+        ExportSelection::Range(since, until) => format!("range {since}..{until}"),
+    };
+    trace(
+        "export",
+        format!(
+            "format {format} · {} → {}",
+            target_desc,
+            output.unwrap_or("stdout")
+        ),
+    );
 
     let markdown = match selection {
         ExportSelection::Day(day) => {

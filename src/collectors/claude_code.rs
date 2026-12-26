@@ -7,6 +7,7 @@
 use super::{CollectOutcome, CollectRequest};
 use crate::config::Config;
 use crate::models::Event;
+use crate::trace::trace;
 use crate::util::{
     clean_title, format_rfc3339, now_rfc3339, parse_rfc3339, redact_secrets, sha256_hex,
     truncate_chars,
@@ -51,6 +52,8 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
 
     let mut events: Vec<Event> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut parsed_count = 0usize;
+    let mut skipped_count = 0usize;
 
     for path in &files {
         // A transcript's mtime is its last write, which is never earlier than
@@ -60,10 +63,12 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
             if let Ok(modified) = meta.modified() {
                 let modified: chrono::DateTime<chrono::Utc> = modified.into();
                 if modified < req.start {
+                    skipped_count += 1;
                     continue;
                 }
             }
         }
+        parsed_count += 1;
         let is_subagent = path_is_subagent_transcript(path);
         collect_file(path, req, is_subagent, &mut events, &mut seen, &mut warnings);
     }
@@ -71,6 +76,17 @@ pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     // Stable sort keeps file/line/block order for events sharing a timestamp.
     events.sort_by(|a, b| a.started_at.cmp(&b.started_at));
     let cursor = events.last().map(|e| e.started_at.clone());
+    trace(
+        "claude_code",
+        format!(
+            "{}: {} jsonl file(s), {} parsed, {} skipped (mtime), {} event(s) in window",
+            root.display(),
+            files.len(),
+            parsed_count,
+            skipped_count,
+            events.len()
+        ),
+    );
 
     Ok(CollectOutcome {
         events,
