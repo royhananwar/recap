@@ -15,12 +15,16 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 5;
 const TITLE_MAX: usize = 160;
 const STDERR_MAX: usize = 300;
+/// Cap project lookups so we do not hammer `glab`/the network.
+const MAX_PROJECT_LOOKUP_WORKERS: usize = 4;
 
 pub fn collect(cfg: &Config, req: &CollectRequest) -> Result<CollectOutcome> {
     let items = fetch_events(cfg, req)?;
@@ -205,33 +209,56 @@ fn resolve_projects(
     ids: &BTreeSet<i64>,
     warnings: &mut Vec<String>,
 ) -> HashMap<i64, Option<ProjectInfo>> {
+    let ids: Vec<i64> = ids.iter().copied().collect();
+    let resolved: Mutex<HashMap<i64, Option<ProjectInfo>>> = Mutex::new(HashMap::new());
+    if !ids.is_empty() {
+        // `ids` is sorted (from a BTreeSet) and workers pull indices from a
+        // shared counter, so each distinct id is looked up exactly once.
+        let next = AtomicUsize::new(0);
+        let workers = ids.len().min(MAX_PROJECT_LOOKUP_WORKERS);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= ids.len() {
+                        break;
+                    }
+                    let id = ids[idx];
+                    let info = lookup_project(cfg, id);
+                    resolved.lock().unwrap().insert(id, info);
+                });
+            }
+        });
+    }
+    let mut resolved = resolved.into_inner().unwrap_or_else(|e| e.into_inner());
+    // Build warnings in sorted id order regardless of lookup completion order.
     let mut cache = HashMap::new();
     for id in ids {
-        let endpoint = format!("projects/{id}");
-        let mut info = None;
-        if let Ok(value) = run_glab(cfg, &endpoint) {
-            let path = value
-                .get("path_with_namespace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let web_url = value
-                .get("web_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if let (Some(path), Some(web_url)) = (path, web_url) {
-                info = Some(ProjectInfo { path, web_url });
-            }
-        }
+        let info = resolved.remove(&id).flatten();
         if info.is_none() {
             warnings.push(format!("gitlab: could not resolve project {id}"));
         }
-        cache.insert(*id, info);
+        cache.insert(id, info);
     }
     cache
+}
+
+fn lookup_project(cfg: &Config, id: i64) -> Option<ProjectInfo> {
+    let endpoint = format!("projects/{id}");
+    let value = run_glab(cfg, &endpoint).ok()?;
+    let path = value
+        .get("path_with_namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+    let web_url = value
+        .get("web_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+    Some(ProjectInfo { path, web_url })
 }
 
 fn event_id_string(v: &Value) -> Option<String> {
@@ -496,6 +523,12 @@ case "$endpoint" in
     esac
     ;;
   projects/*)
+    if [ -f {fix}/slow_projects ]; then
+      touch {fix}/active_$$
+      sleep 0.3
+      ls {fix}/active_* 2>/dev/null | wc -l | tr -d ' ' >> {fix}/overlap.log
+      rm -f {fix}/active_$$
+    fi
     pid="${{endpoint#projects/}}"
     pid="${{pid%%\?*}}"
     if [ -f {fix}/project_"$pid".json ]; then
@@ -1068,6 +1101,111 @@ esac
             .find(|e| e.payload_str("action").as_deref() == Some("opened"))
             .unwrap();
         assert_eq!(opened.title.as_deref(), Some("opened MR !4: Fallback MR"));
+    }
+
+    #[test]
+    fn resolves_distinct_projects_concurrently_with_deterministic_results() {
+        let shim = new_shim();
+        let ids = [7i64, 42, 43, 44];
+        let events: Vec<Value> = ids
+            .iter()
+            .map(|pid| {
+                shim.write_fixture(
+                    &format!("project_{pid}.json"),
+                    &project_fixture(
+                        &format!("group/p{pid}"),
+                        &format!("https://gitlab.example.com/group/p{pid}"),
+                    ),
+                );
+                json!({
+                    "id": 100 + *pid as u64,
+                    "action_name": "opened",
+                    "target_type": "Issue",
+                    "target_iid": pid,
+                    "target_title": format!("Issue for {pid}"),
+                    "project_id": pid,
+                    "created_at": format!("2026-12-25T09:{:02}:00.000Z", pid)
+                })
+            })
+            .collect();
+        shim.write_fixture("events_p1.json", &Value::Array(events));
+        shim.write_raw_fixture("slow_projects", "slow");
+
+        let outcome = collect(&cfg_with(&shim.bin), &day_req()).unwrap();
+
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(outcome.events.len(), 4);
+        for pid in ids {
+            let ev = outcome
+                .events
+                .iter()
+                .find(|e| e.payload()["project_id"].as_i64() == Some(pid))
+                .unwrap_or_else(|| panic!("missing event for project {pid}"));
+            assert_eq!(ev.payload()["project_path"], format!("group/p{pid}"));
+            assert_eq!(
+                ev.payload()["url"],
+                format!("https://gitlab.example.com/group/p{pid}/-/issues/{pid}")
+            );
+        }
+        let calls = shim.calls();
+        for pid in ids {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.contains(&format!("projects/{pid}")))
+                    .count(),
+                1,
+                "calls: {:?}",
+                calls
+            );
+        }
+        // Each lookup records how many project lookups were in flight after its
+        // sleep. Sequential lookups would always see 1; with parallel workers
+        // at least two overlap. This is timing-noise-proof under a loaded test
+        // runner (a wall-clock upper bound flakes when the suite runs in
+        // parallel).
+        let overlap_log = shim.fixtures.join("overlap.log");
+        let overlap_counts: Vec<usize> = fs::read_to_string(&overlap_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(overlap_counts.len(), ids.len(), "overlap log: {:?}", overlap_counts);
+        assert!(
+            overlap_counts.iter().copied().max().unwrap_or(0) >= 2,
+            "project lookups did not overlap (all sequential?): {:?}",
+            overlap_counts
+        );
+    }
+
+    #[test]
+    fn unresolved_projects_warn_in_sorted_id_order() {
+        let shim = new_shim();
+        shim.write_fixture(
+            "events_p1.json",
+            &json!([
+                {
+                    "id": 21, "action_name": "opened", "target_type": "Issue",
+                    "target_iid": 1, "target_title": "Big id", "project_id": 99,
+                    "created_at": "2026-12-25T09:00:00.000Z"
+                },
+                {
+                    "id": 22, "action_name": "opened", "target_type": "Issue",
+                    "target_iid": 2, "target_title": "Small id", "project_id": 7,
+                    "created_at": "2026-12-25T09:10:00.000Z"
+                }
+            ]),
+        );
+
+        let outcome = collect(&cfg_with(&shim.bin), &day_req()).unwrap();
+        assert_eq!(outcome.events.len(), 2);
+        assert_eq!(
+            outcome.warnings,
+            vec![
+                "gitlab: could not resolve project 7".to_string(),
+                "gitlab: could not resolve project 99".to_string(),
+            ]
+        );
     }
 
     #[test]

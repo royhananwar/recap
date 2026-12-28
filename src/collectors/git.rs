@@ -15,6 +15,11 @@ use chrono::Duration;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Cap parallel repo scans so large scan roots do not spawn unbounded git work.
+const MAX_GIT_WORKERS: usize = 8;
 
 /// Collect `git_commit` events (plus one `git_status` per dirty repo) for the
 /// window `[req.start, req.end)` across the given repository roots.
@@ -32,7 +37,6 @@ pub fn collect(
     touched: &[PathBuf],
 ) -> CollectOutcome {
     let _ = cfg;
-    let mut outcome = CollectOutcome::default();
     let window_end = format_rfc3339(req.end);
     let now = now_rfc3339();
     let now_utc = chrono::Utc::now();
@@ -56,7 +60,6 @@ pub fn collect(
         .filter(|r| r.is_dir() && r.join(".git").exists())
         .filter(|r| seen_roots.insert(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())))
         .collect();
-    let mut seen_commits: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // `git log` filters by committer date, so widen the server-side bounds by a
     // day on each side and apply the exact author-date window filter ourselves.
@@ -67,56 +70,145 @@ pub fn collect(
     let format_arg =
         "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f".to_string();
 
-    for root in unique_roots {
-        // Linked worktrees belong to the main repository's project; commits are
-        // read from the passed root (so its checked-out branch is included) but
-        // attributed to the canonical repository root.
-        let canonical = canonical_repo_root(&root).unwrap_or_else(|| root.clone());
-        let repo_root = canonical.to_string_lossy().into_owned();
-        // Remote URLs may embed credentials (https://user:token@host/...).
-        let remote_url = redact_secrets(&detect_remote(&canonical));
-        let root_key = root.to_string_lossy().into_owned();
-        let mut window_commits = 0usize;
+    let scan = RootScan {
+        req,
+        touched_canon: &touched_canon,
+        now_in_window,
+        status_stamp: &status_stamp,
+        now: &now,
+        window_end: &window_end,
+        since_arg: &since_arg,
+        until_arg: &until_arg,
+        format_arg: &format_arg,
+    };
 
-        match run_git(
-            &root,
-            &["log", &since_arg, &until_arg, &format_arg, "--name-only"],
-        ) {
-            Ok(stdout) => {
-                for record in stdout.split('\x1e') {
-                    let Some(commit) = parse_commit_record(record) else {
-                        continue;
-                    };
-                    let Some(author_dt) = parse_rfc3339(commit.author_date.trim()) else {
-                        continue;
-                    };
-                    if author_dt < req.start || author_dt >= req.end {
-                        continue;
-                    }
-                    window_commits += 1;
-                    if !seen_commits.insert(commit.hash.clone()) {
-                        continue;
-                    }
-
-                    let title = clean_title(&commit.subject, 120);
-                    let body = truncate_chars(&redact_secrets(commit.body.trim()), 1000);
-                    let branch = branch_from_decorations(&commit.decorations);
-                    let id = format!(
-                        "evt_{}",
-                        &sha256_hex(&format!("git|commit|{}", commit.hash))[..16]
-                    );
-                    let payload = serde_json::json!({
-                        "hash": commit.hash,
-                        "short_hash": commit.short_hash,
-                        "message": title,
-                        "body": body,
-                        "branch": branch,
-                        "files": commit.files,
-                        "repo_root": repo_root,
-                        "remote_url": remote_url,
-                        "author": commit.author,
+    // Scan candidate repos concurrently, each into its own fragment. Results
+    // are merged afterwards in the original root order so commit dedupe,
+    // warnings and events stay deterministic regardless of completion order.
+    let fragments: Vec<RootFragment> = {
+        let slots: Mutex<Vec<Option<RootFragment>>> =
+            Mutex::new((0..unique_roots.len()).map(|_| None).collect());
+        if !unique_roots.is_empty() {
+            let next = AtomicUsize::new(0);
+            let workers = unique_roots.len().min(MAX_GIT_WORKERS);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= unique_roots.len() {
+                            break;
+                        }
+                        let fragment = collect_root(&unique_roots[idx], &scan);
+                        slots.lock().unwrap()[idx] = Some(fragment);
                     });
-                    outcome.events.push(Event {
+                }
+            });
+        }
+        let slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());
+        slots.into_iter().flatten().collect()
+    };
+
+    let mut outcome = CollectOutcome::default();
+    let mut seen_commits: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for fragment in fragments {
+        for (hash, event) in fragment.commits {
+            if seen_commits.insert(hash) {
+                outcome.events.push(event);
+            }
+        }
+        outcome.events.extend(fragment.statuses);
+        outcome.warnings.extend(fragment.warnings);
+    }
+
+    outcome
+        .events
+        .sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+    outcome.cursor = outcome.events.last().map(|e| e.started_at.clone());
+    outcome
+}
+
+/// Shared read-only inputs for one repo scan.
+struct RootScan<'a> {
+    req: &'a CollectRequest,
+    touched_canon: &'a BTreeSet<PathBuf>,
+    now_in_window: bool,
+    status_stamp: &'a str,
+    now: &'a str,
+    window_end: &'a str,
+    since_arg: &'a str,
+    until_arg: &'a str,
+    format_arg: &'a str,
+}
+
+/// Per-root result: commits keep the repo's own log order (for cross-root
+/// dedupe), status events and warnings are merged in root order.
+struct RootFragment {
+    commits: Vec<(String, Event)>,
+    statuses: Vec<Event>,
+    warnings: Vec<String>,
+}
+
+fn collect_root(root: &Path, scan: &RootScan<'_>) -> RootFragment {
+    let req = scan.req;
+    let mut fragment = RootFragment {
+        commits: Vec::new(),
+        statuses: Vec::new(),
+        warnings: Vec::new(),
+    };
+    // Linked worktrees belong to the main repository's project; commits are
+    // read from the passed root (so its checked-out branch is included) but
+    // attributed to the canonical repository root.
+    let canonical = canonical_repo_root(root).unwrap_or_else(|| root.to_path_buf());
+    let repo_root = canonical.to_string_lossy().into_owned();
+    // Remote URLs may embed credentials (https://user:token@host/...).
+    let remote_url = redact_secrets(&detect_remote(&canonical));
+    let root_key = root.to_string_lossy().into_owned();
+    let mut window_commits = 0usize;
+
+    match run_git(
+        root,
+        &[
+            "log",
+            scan.since_arg,
+            scan.until_arg,
+            scan.format_arg,
+            "--name-only",
+        ],
+    ) {
+        Ok(stdout) => {
+            for record in stdout.split('\x1e') {
+                let Some(commit) = parse_commit_record(record) else {
+                    continue;
+                };
+                let Some(author_dt) = parse_rfc3339(commit.author_date.trim()) else {
+                    continue;
+                };
+                if author_dt < req.start || author_dt >= req.end {
+                    continue;
+                }
+                window_commits += 1;
+                let hash_key = commit.hash.clone();
+                let title = clean_title(&commit.subject, 120);
+                let body = truncate_chars(&redact_secrets(commit.body.trim()), 1000);
+                let branch = branch_from_decorations(&commit.decorations);
+                let id = format!(
+                    "evt_{}",
+                    &sha256_hex(&format!("git|commit|{}", commit.hash))[..16]
+                );
+                let payload = serde_json::json!({
+                    "hash": commit.hash,
+                    "short_hash": commit.short_hash,
+                    "message": title,
+                    "body": body,
+                    "branch": branch,
+                    "files": commit.files,
+                    "repo_root": repo_root,
+                    "remote_url": remote_url,
+                    "author": commit.author,
+                });
+                fragment.commits.push((
+                    hash_key,
+                    Event {
                         id,
                         source: "git".to_string(),
                         kind: "git_commit".to_string(),
@@ -126,92 +218,85 @@ pub fn collect(
                         title: Some(title),
                         payload_json: payload.to_string(),
                         confidence: 0.0,
-                        created_at: now.clone(),
+                        created_at: scan.now.to_string(),
+                    },
+                ));
+            }
+        }
+        Err(err) => {
+            trace("git", format!("{repo_root}: git log failed: {err}"));
+            fragment
+                .warnings
+                .push(format!("git collector: {repo_root}: {err}"));
+        }
+    }
+
+    // Only repos with in-window commits or real agent activity get a
+    // dirty-tree snapshot; untouched scan-root repos stay out of the report.
+    let repo_touched = scan.touched_canon.contains(&canonical);
+    let mut status_desc = "status skipped".to_string();
+    if scan.now_in_window && (repo_touched || window_commits > 0) {
+        match run_git(root, &["status", "--porcelain"]) {
+            Ok(stdout) => {
+                let lines: Vec<&str> = stdout
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    status_desc = "clean".to_string();
+                } else {
+                    status_desc = format!("dirty ({} file(s))", lines.len());
+                    let files: Vec<String> = lines
+                        .iter()
+                        .map(|line| {
+                            let rest = line.get(3..).unwrap_or("").trim();
+                            // Renames are rendered as "old -> new"; keep the first path.
+                            rest.split(" -> ").next().unwrap_or(rest).trim().to_string()
+                        })
+                        .collect();
+                    // Stable per repo + window (so a day's snapshot id is stable),
+                    // stamped at collection time so it falls inside the window.
+                    let id = format!(
+                        "evt_{}",
+                        &sha256_hex(&format!("git|status|{root_key}|{}", scan.window_end))[..16]
+                    );
+                    let payload = serde_json::json!({
+                        "files": files,
+                        "repo_root": repo_root,
+                    });
+                    let file_count = lines.len();
+                    let status_title = if file_count == 1 {
+                        "Uncommitted changes in 1 file".to_string()
+                    } else {
+                        format!("Uncommitted changes in {file_count} files")
+                    };
+                    fragment.statuses.push(Event {
+                        id,
+                        source: "git".to_string(),
+                        kind: "git_status".to_string(),
+                        started_at: scan.status_stamp.to_string(),
+                        ended_at: None,
+                        project_id: None,
+                        title: Some(status_title),
+                        payload_json: payload.to_string(),
+                        confidence: 0.0,
+                        created_at: scan.now.to_string(),
                     });
                 }
             }
             Err(err) => {
-                trace("git", format!("{repo_root}: git log failed: {err}"));
-                outcome
+                status_desc = format!("status failed: {err}");
+                fragment
                     .warnings
                     .push(format!("git collector: {repo_root}: {err}"));
             }
         }
-
-        // Only repos with in-window commits or real agent activity get a
-        // dirty-tree snapshot; untouched scan-root repos stay out of the report.
-        let repo_touched = touched_canon.contains(&canonical);
-        let mut status_desc = "status skipped".to_string();
-        if now_in_window && (repo_touched || window_commits > 0) {
-            match run_git(&root, &["status", "--porcelain"]) {
-                Ok(stdout) => {
-                    let lines: Vec<&str> = stdout
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
-                        .collect();
-                    if lines.is_empty() {
-                        status_desc = "clean".to_string();
-                    } else {
-                        status_desc = format!("dirty ({} file(s))", lines.len());
-                        let files: Vec<String> = lines
-                            .iter()
-                            .map(|line| {
-                                let rest = line.get(3..).unwrap_or("").trim();
-                                // Renames are rendered as "old -> new"; keep the first path.
-                                rest.split(" -> ").next().unwrap_or(rest).trim().to_string()
-                            })
-                            .collect();
-                        // Stable per repo + window (so a day's snapshot id is stable),
-                        // stamped at collection time so it falls inside the window.
-                        let id = format!(
-                            "evt_{}",
-                            &sha256_hex(&format!("git|status|{root_key}|{window_end}"))[..16]
-                        );
-                        let payload = serde_json::json!({
-                            "files": files,
-                            "repo_root": repo_root,
-                        });
-                        let file_count = lines.len();
-                        let status_title = if file_count == 1 {
-                            "Uncommitted changes in 1 file".to_string()
-                        } else {
-                            format!("Uncommitted changes in {file_count} files")
-                        };
-                        outcome.events.push(Event {
-                            id,
-                            source: "git".to_string(),
-                            kind: "git_status".to_string(),
-                            started_at: status_stamp.clone(),
-                            ended_at: None,
-                            project_id: None,
-                            title: Some(status_title),
-                            payload_json: payload.to_string(),
-                            confidence: 0.0,
-                            created_at: now.clone(),
-                        });
-                    }
-                }
-                Err(err) => {
-                    status_desc = format!("status failed: {err}");
-                    outcome
-                        .warnings
-                        .push(format!("git collector: {repo_root}: {err}"));
-                }
-            }
-        }
-        trace(
-            "git",
-            format!(
-                "{repo_root}: {window_commits} commit(s) in window, {status_desc}"
-            ),
-        );
     }
-
-    outcome
-        .events
-        .sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
-    outcome.cursor = outcome.events.last().map(|e| e.started_at.clone());
-    outcome
+    trace(
+        "git",
+        format!("{repo_root}: {window_commits} commit(s) in window, {status_desc}"),
+    );
+    fragment
 }
 
 /// Canonical repository roots touched by a slice of events (agent working

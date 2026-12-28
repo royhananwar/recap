@@ -31,7 +31,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Global options shared by all command handlers.
 #[derive(Debug, Clone, Default)]
@@ -109,19 +109,45 @@ pub fn today_local(cfg: &Config) -> Result<NaiveDate> {
     Ok(Utc::now().with_timezone(&tz).date_naive())
 }
 
-async fn run_fallible_collector(
-    source: &str,
+type CollectorFn = fn(&Config, &CollectRequest) -> Result<CollectOutcome>;
+
+/// Distinguishes a collector's own `Err` from a panic/join failure of its
+/// blocking task so traces and warnings keep their original wording.
+enum CollectorError {
+    Failed(String),
+    TaskFailed(String),
+}
+
+/// Run one collector on the blocking pool without awaiting it, so callers can
+/// drive several of these concurrently with `tokio::join!`.
+async fn run_collector_task(
     cfg: &Config,
     req: &CollectRequest,
-    collect: fn(&Config, &CollectRequest) -> Result<CollectOutcome>,
-    db: &mut Db,
-    warnings: &mut Vec<String>,
-) -> Result<()> {
+    collect: CollectorFn,
+) -> (Result<CollectOutcome, CollectorError>, Duration) {
     let cfg = cfg.clone();
     let req = req.clone();
     let started = Instant::now();
-    match tokio::task::spawn_blocking(move || collect(&cfg, &req)).await {
-        Ok(Ok(outcome)) => {
+    let result = match tokio::task::spawn_blocking(move || collect(&cfg, &req)).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(err)) => Err(CollectorError::Failed(format!("{err:#}"))),
+        Err(err) => Err(CollectorError::TaskFailed(err.to_string())),
+    };
+    (result, started.elapsed())
+}
+
+/// Apply one collector result to the DB and warnings. Called sequentially in a
+/// fixed source order after the parallel run phase so state writes, warning
+/// order and traces stay deterministic.
+fn apply_collector_result(
+    source: &str,
+    result: Result<CollectOutcome, CollectorError>,
+    elapsed: Duration,
+    db: &mut Db,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    match result {
+        Ok(outcome) => {
             let event_count = outcome.events.len();
             if !outcome.events.is_empty() {
                 db.upsert_events(&outcome.events)?;
@@ -131,7 +157,7 @@ async fn run_fallible_collector(
             trace_timed(
                 "collect",
                 format!("{source}: {event_count} event(s)"),
-                started.elapsed(),
+                elapsed,
             );
             let warning_count = outcome.warnings.len();
             let first_warning = outcome.warnings.first().cloned();
@@ -146,20 +172,16 @@ async fn run_fallible_collector(
                 );
             }
         }
-        Ok(Err(err)) => {
-            let short = truncate_chars(&one_line(&format!("{err:#}")), 160);
-            trace_timed(
-                "collect",
-                format!("{source}: failed: {short}"),
-                started.elapsed(),
-            );
-            warnings.push(format!("{source}: {err:#}"));
+        Err(CollectorError::Failed(err)) => {
+            let short = truncate_chars(&one_line(&err), 160);
+            trace_timed("collect", format!("{source}: failed: {short}"), elapsed);
+            warnings.push(format!("{source}: {err}"));
         }
-        Err(err) => {
+        Err(CollectorError::TaskFailed(err)) => {
             trace_timed(
                 "collect",
                 format!("{source}: collector task failed: {err}"),
-                started.elapsed(),
+                elapsed,
             );
             warnings.push(format!("{source}: collector task failed: {err}"));
         }
@@ -196,39 +218,56 @@ pub async fn collect_range(
         ),
     );
 
-    if cfg.collectors.claude_code.enabled {
-        run_fallible_collector(
-            "claude_code",
-            cfg,
-            &req,
-            collectors::claude_code::collect,
-            db,
-            &mut warnings,
-        )
-        .await?;
+    // Run phase: independent agent collectors start together on the blocking
+    // pool. Each future yields `None` when its collector is disabled.
+    let collect_started = Instant::now();
+    let claude_code = async {
+        if cfg.collectors.claude_code.enabled {
+            Some((
+                "claude_code",
+                run_collector_task(cfg, &req, collectors::claude_code::collect).await,
+            ))
+        } else {
+            None
+        }
+    };
+    let opencode = async {
+        if cfg.collectors.opencode.enabled {
+            Some((
+                "opencode",
+                run_collector_task(cfg, &req, collectors::opencode::collect).await,
+            ))
+        } else {
+            None
+        }
+    };
+    let gitlab = async {
+        if cfg.collectors.gitlab.enabled {
+            Some((
+                "gitlab",
+                run_collector_task(cfg, &req, collectors::gitlab::collect).await,
+            ))
+        } else {
+            None
+        }
+    };
+    let (claude_res, opencode_res, gitlab_res) = tokio::join!(claude_code, opencode, gitlab);
+
+    // Apply phase: sequential in fixed source order so DB writes, warnings and
+    // trace lines stay deterministic regardless of completion order.
+    let enabled_agents = [&claude_res, &opencode_res, &gitlab_res]
+        .iter()
+        .filter(|res| res.is_some())
+        .count();
+    for entry in [claude_res, opencode_res, gitlab_res].into_iter().flatten() {
+        let (source, (result, elapsed)) = entry;
+        apply_collector_result(source, result, elapsed, db, &mut warnings)?;
     }
-    if cfg.collectors.opencode.enabled {
-        run_fallible_collector(
-            "opencode",
-            cfg,
-            &req,
-            collectors::opencode::collect,
-            db,
-            &mut warnings,
-        )
-        .await?;
-    }
-    if cfg.collectors.gitlab.enabled {
-        run_fallible_collector(
-            "gitlab",
-            cfg,
-            &req,
-            collectors::gitlab::collect,
-            db,
-            &mut warnings,
-        )
-        .await?;
-    }
+    trace_timed(
+        "collect",
+        format!("agent collectors ran concurrently ({enabled_agents} enabled)"),
+        collect_started.elapsed(),
+    );
 
     // Git candidates: repos touched by this window's agent activity plus repos
     // under `scan_roots` (the latter may contribute commits, but only get a
