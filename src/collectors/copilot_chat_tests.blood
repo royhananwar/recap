@@ -1,0 +1,149 @@
+namespace recap
+
+priv fn cpct_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cpct_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cpct_fixture_root() -> str {
+    "tests/fixtures/agents/copilot_chat/User"
+}
+
+priv fn cpct_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cpct_pstr(ev: Event, key: str) -> str {
+    let p = cpct_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn cpct_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn cpct_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+test "copilot_chat fixture parses workspace and global sessions" {
+    provide { std.sys.Host } {
+        let root = cpct_fixture_root()
+        let out = recap.collect_copilot_chat(cpct_cfg(root), cpct_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 8
+        assert out.cursor is .Some(_)
+
+        let prompts = cpct_by_kind(out.events, "prompt")
+        assert prompts.len() == 3
+        assert cpct_title_of(prompts[0]) == "Fix the login bug"
+        assert cpct_pstr(prompts[0], "session_id") == "copilot-chat-sess-1"
+        assert cpct_pstr(prompts[0], "cwd") == "/Users/demo/projects/app"
+        assert cpct_pstr(prompts[0], "model") == "copilot/gpt-5"
+        assert cpct_pstr(prompts[0], "request_id") == "request_1"
+        assert cpct_title_of(prompts[1]) == "Add a regression test"
+        assert cpct_title_of(prompts[2]) == "Explain the database layer"
+        assert cpct_pstr(prompts[2], "session_id") == "db-sess-1"
+        assert cpct_pstr(prompts[2], "cwd") == "/Users/demo/projects/dbapp"
+
+        let texts = cpct_by_kind(out.events, "assistant_text")
+        assert texts.len() == 3
+        assert cpct_title_of(texts[0]) == "I'll inspect the login code."
+        assert cpct_title_of(texts[1]) == "Done, added a regression test."
+        assert cpct_title_of(texts[2]) == "The database layer stores events."
+
+        let reads = cpct_by_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert cpct_title_of(reads[0]) == "/Users/demo/projects/app/src/login.ts"
+        assert cpct_pstr(reads[0], "tool") == "copilot_readFile"
+        assert cpct_pstr(reads[0], "tool_use_id") == "call_1"
+
+        let cmds = cpct_by_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert cpct_title_of(cmds[0]) == "npm test"
+        assert cpct_pstr(cmds[0], "command") == "npm test"
+
+        for ev in out.events {
+            assert ev.source == "copilot_chat"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ev.started_at.starts_with("2026-01-15T")
+            assert cpct_title_of(ev) != "Tomorrow prompt"
+        }
+
+        let expected_hash = recap.sha256_hex("copilot_chat|copilot-chat-sess-1|request_1|0")
+        assert prompts[0].id == "evt_${expected_hash[..16].clone()}"
+        let out2 = recap.collect_copilot_chat(cpct_cfg(root), cpct_window(), recap.Trace.off())?
+        assert out2.events.len() == 8
+        assert out2.events[0].id == out.events[0].id
+    }
+}
+
+test "copilot_chat missing store is a quiet skip with trace" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cpc-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-such-user")
+        let out = recap.collect_copilot_chat(cpct_cfg(missing), cpct_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot_chat: store not found ($missing)\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_copilot_chat(cpct_cfg(missing), cpct_window(), recap.Trace.off())?
+        assert out2.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "copilot_chat empty store traces no sessions found" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cpc-empty")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let out = recap.collect_copilot_chat(cpct_cfg(root), cpct_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot_chat: no sessions found ($root)\n"
+    }
+}
+
+test "copilot_chat trace line reports sessions and events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = cpct_fixture_root()
+        let out = recap.collect_copilot_chat(cpct_cfg(root), cpct_window(), recap.Trace.on())?
+        assert out.events.len() == 8
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot_chat: $root: 2 session(s), 8 event(s) in window\n"
+    }
+}
+
+test "copilot_chat redacts secrets in message text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cpc-redact")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ws = std.path.join(root, "workspaceStorage/w1/chatSessions")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.write(std.path.join(root, "workspaceStorage/w1/workspace.json"), std.bytes.of_str(r#"{"folder":"file:///tmp/demo"}"#))?
+        let session = r#"{"sessionId":"s-redact","creationDate":1768471200000,"requests":[{"requestId":"req-r","timestamp":1768471200000,"message":{"text":"Token ghp_abcdefghijklmnopqrstuvwxyz123456"},"response":[{"value":"Got it"}]}]}"#
+        std.sys.Fs.write(std.path.join(ws, "s-redact.json"), std.bytes.of_str(session))?
+        let out = recap.collect_copilot_chat(cpct_cfg(root), cpct_window(), recap.Trace.off())?
+        assert out.events.len() == 2
+        let prompt = out.events[0]
+        assert !prompt.payload_json.contains("ghp_abcdefghijklmnopqrstuvwxyz123456")
+        assert cpct_pstr(prompt, "cwd") == "/tmp/demo"
+    }
+}
+

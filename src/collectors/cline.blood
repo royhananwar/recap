@@ -1,0 +1,736 @@
+namespace recap
+
+//! Cline + Roo Code + Kilo Code collector.
+//!
+//! Scans VS Code-family `User/globalStorage/<extension>/tasks/<task-id>/`
+//! directories for `ui_messages.json`, `api_conversation_history.json` and
+//! `task_metadata.json`. Missing task stores are a quiet skip.
+
+priv const CLN_SOURCE: str = "cline"
+priv const CLN_TITLE_MAX: u64 = 200
+priv const CLN_ASSISTANT_TITLE_MAX: u64 = 280
+priv const CLN_TOOL_TITLE_MAX: u64 = 120
+priv const CLN_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const CLN_WARNINGS_MAX: u64 = 50
+
+priv struct ClnState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+}
+
+priv struct ClnRoots {
+    task_dirs: Vec<str>
+    label: str
+}
+
+priv struct ClnToolArgs {
+    path: Option<str>
+    command: Option<str>
+    summary: str
+}
+
+/// Collect Cline/Roo Code/Kilo Code events within `[req.start, req.end)`.
+pub fn collect_cline(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let roots = cln_resolve_roots(cfg)
+    if roots.task_dirs.len() == 0 {
+        tr.line(CLN_SOURCE, "store not found (${roots.label})")
+        return recap.empty_outcome()
+    }
+    let st = ClnState {
+        events: Vec.new<Event>()
+        seen: Set.new<str>()
+        warnings: Vec.new<str>()
+    }
+    let seen_tasks = Set.new<str>()
+    let task_count: u64 = 0
+    for tdir in roots.task_dirs {
+        for tname in cln_list_names(tdir) {
+            let task_path = std.path.join(tdir, tname)
+            if !cln_is_dir(task_path) { continue }
+            if seen_tasks.contains(tname.clone()) { continue }
+            let _ = seen_tasks.insert(tname.clone())
+            let cwd = cln_task_cwd(task_path)
+            let before = st.events.len()
+            let parsed_ui = cln_collect_ui(task_path, tname, cwd, req, mut st)
+            if !parsed_ui || st.events.len() == before {
+                cln_collect_api_history(task_path, tname, cwd, req, mut st)
+            }
+            task_count += 1
+        }
+    }
+    if task_count == 0 {
+        tr.line(CLN_SOURCE, "no sessions found (${roots.label})")
+        return recap.empty_outcome()
+    }
+    cln_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    let root_label = if roots.task_dirs.len() == 1 { roots.task_dirs[0].clone() } else { roots.label.clone() }
+    tr.line(CLN_SOURCE, "$root_label: $task_count task(s), $nevents event(s) in window")
+    CollectOutcome {
+        events: st.events
+        cursor: cursor
+        warnings: st.warnings
+    }
+}
+
+priv fn cln_resolve_roots(cfg: AgentConfig) -> ClnRoots needs { std.sys.Env, std.sys.Fs } {
+    let task_dirs = Vec.new<str>()
+    let default_path = cln_default_primary_path()
+    if cfg.path is .Some(p) {
+        let expanded = recap.expand_tilde(p)
+        cln_add_roots_from_path(expanded.clone(), mut task_dirs)
+        return ClnRoots { task_dirs: task_dirs, label: expanded }
+    }
+    let home = recap.home_dir()
+    let app_support = std.path.join(home, "Library/Application Support")
+    let config_root = std.path.join(home, ".config")
+    let variants: [str] = ["Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium"]
+    let exts: [str] = ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code"]
+    for v in variants {
+        for base in [app_support.clone(), config_root.clone()] {
+            let user_dir = std.path.join(std.path.join(base, v), "User")
+            if !cln_is_dir(user_dir) { continue }
+            let gs = std.path.join(user_dir, "globalStorage")
+            for ext in exts {
+                let tdir = std.path.join(std.path.join(gs, ext), "tasks")
+                if cln_is_dir(tdir) { task_dirs.push(tdir) }
+            }
+        }
+    }
+    let cline_home = std.path.join(std.path.join(home, ".cline"), "data/tasks")
+    if cln_is_dir(cline_home) { task_dirs.push(cline_home) }
+    let label = if task_dirs.len() > 0 {
+        std.text.join(task_dirs, ", ")
+    } else {
+        default_path
+    }
+    ClnRoots { task_dirs: task_dirs, label: label }
+}
+
+priv fn cln_default_primary_path() -> str needs { std.sys.Env } {
+    let home = recap.home_dir()
+    let base = std.path.join(home, "Library/Application Support")
+    let code_user = std.path.join(std.path.join(base, "Code"), "User")
+    std.path.join(code_user, "globalStorage/saoudrizwan.claude-dev/tasks")
+}
+
+priv fn cln_add_roots_from_path(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if recap.basename(root) == "tasks" && cln_is_dir(root) {
+        out.push(root.clone())
+        return
+    }
+    let direct_tasks = std.path.join(root, "tasks")
+    if cln_is_dir(direct_tasks) {
+        out.push(direct_tasks)
+        return
+    }
+    let gs = std.path.join(root, "globalStorage")
+    if cln_is_dir(gs) {
+        let exts: [str] = ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code"]
+        for ext in exts {
+            let tdir = std.path.join(std.path.join(gs, ext), "tasks")
+            if cln_is_dir(tdir) { out.push(tdir) }
+        }
+        return
+    }
+    let exts: [str] = ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code"]
+    for ext in exts {
+        let tdir = std.path.join(std.path.join(root, ext), "tasks")
+        if cln_is_dir(tdir) { out.push(tdir) }
+    }
+}
+
+priv fn cln_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cln_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn cln_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let r = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(entries) => {
+            for e in entries { out.push(e.name.clone()) }
+        }
+        .Err(_) => {}
+    }
+    cln_sort_names(mut out)
+    out
+}
+
+priv fn cln_sort_names(mut names: Vec<str>) {
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(names[j - 1], names[j]) is .Less | .Equal { break }
+            names.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cln_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            if cmp is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cln_warn(mut st: ClnState, msg: str) {
+    if st.warnings.len() < CLN_WARNINGS_MAX {
+        st.warnings.push(msg.clone())
+    }
+}
+
+priv fn cln_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    match r {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(_) => .None
+    }
+}
+
+priv fn cln_parse_json(text: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.parse(text.trim())? }
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn cln_jstr(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn cln_jnonempty(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cln_jstr(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(recap.own_text(s))
+}
+
+priv fn cln_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(x) => .Some(x.clone())
+        .None => match b {
+            .Some(y) => .Some(y.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn cln_jint(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.as_i64() is .Some(n) { return .Some(n) }
+    if x.as_u64() is .Some(n) {
+        if n <= 9_223_372_036_854u64 { return .Some(n.to_i64()) }
+    }
+    .None
+}
+
+priv fn cln_jbool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    x.as_bool() ?? fallback
+}
+
+priv fn cln_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cln_vopt(o: Option<str>) -> std.json.Value {
+    if o is .Some(s) {
+        std.json.Value.Str { value: s.clone() }
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn cln_new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>()
+        values: std.buf.new<std.json.Value>()
+    }
+}
+
+priv fn cln_ts_from_ms(ms: i64) -> Option<std.time.Timestamp> {
+    if ms > 9_223_372_036_854i64 || ms < -9_223_372_036_854i64 { return .None }
+    .Some(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+// ---------------------------------------------------------------------------
+// Task metadata
+// ---------------------------------------------------------------------------
+
+priv fn cln_task_cwd(task_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let meta_path = std.path.join(task_dir, "task_metadata.json")
+    let .Some(text) = cln_read_text(meta_path) else { return .None }
+    let .Some(v) = cln_parse_json(text) else { return .None }
+    if !v.is_object() { return .None }
+    for key in ["cwd", "workspacePath", "workspace_path", "workspace"] {
+        if cln_jnonempty(v, key) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn cln_task_fallback_ts(task_dir: str, file: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let meta_path = std.path.join(task_dir, "task_metadata.json")
+    if cln_read_text(meta_path) is .Some(text) {
+        if cln_parse_json(text) is .Some(v) {
+            if v.is_object() {
+                for key in ["created_at", "timestamp", "updated_at", "last_updated"] {
+                    if v.get_view(key) is .Some(x) {
+                        if x.as_str() is .Some(s) {
+                            if s.trim().len() > 0 {
+                                if recap.parse_rfc3339(s) is .Some(ts) { return .Some(ts) }
+                            }
+                        }
+                        if x.as_i64() is .Some(ms) { return cln_ts_from_ms(ms) }
+                        if x.as_u64() is .Some(ms) {
+                            if ms <= 9_223_372_036_854u64 { return cln_ts_from_ms(ms.to_i64()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let r = try std.sys.Fs.lstat(file)
+    match r {
+        .Ok(st) => {
+            let ms = st.modified.ns / 1_000_000i64
+            cln_ts_from_ms(ms)
+        }
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ui_messages.json (timestamped event stream)
+// ---------------------------------------------------------------------------
+
+priv fn cln_collect_ui(
+    task_dir: str,
+    task_id: str,
+    cwd: Option<str>,
+    req: CollectRequest,
+    mut st: ClnState,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(task_dir, "ui_messages.json")
+    if !cln_is_file(path) { return false }
+    let .Some(text) = cln_read_text(path) else { return false }
+    let .Some(root) = cln_parse_json(text) else {
+        cln_warn(mut st, "cline: skipped malformed ui_messages.json in $task_dir")
+        return false
+    }
+    if !root.is_array() { return false }
+    for idx in 0..root.len() {
+        let .Some(item) = root.at_view(idx) else { continue }
+        if !item.is_object() { continue }
+        let .Some(ms) = cln_jint(item, "ts") else { continue }
+        let .Some(ts) = cln_ts_from_ms(ms) else { continue }
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
+        let item_key = "ui-${idx}"
+        let typ = cln_jstr(item, "type") ?? ""
+        let say = cln_jstr(item, "say") ?? ""
+        let ask = cln_jstr(item, "ask") ?? ""
+        let text = cln_jstr(item, "text") ?? ""
+        if typ == "say" && (say == "task" || say == "user_feedback") {
+            if text.trim().len() > 0 {
+                cln_emit_prompt(task_id, cwd, path, item_key, 0, ts, text, mut st)
+            }
+        } else if typ == "say" && (say == "text" || say == "completion_result") {
+            if text.trim().len() > 0 {
+                cln_emit_assistant(task_id, cwd, path, item_key, 0, ts, text, mut st)
+            }
+        } else if say == "tool" || ask == "tool" {
+            cln_emit_ui_tool(task_id, cwd, path, item_key, 0, ts, text, mut st)
+        } else if say == "command" || ask == "command" {
+            let cmd = cln_extract_command_text(text)
+            if cmd.trim().len() > 0 {
+                let args = ClnToolArgs { path: .None, command: .Some(cmd), summary: "" }
+                cln_emit_tool(task_id, cwd, path, item_key, 0, ts, "executeCommand", args, .None, mut st)
+            }
+        } else if say == "error" || say == "mistake_limit_reached" {
+            if text.trim().len() > 0 {
+                cln_emit_error(task_id, cwd, path, item_key, 0, ts, text, .None, mut st)
+            }
+        }
+    }
+    true
+}
+
+priv fn cln_extract_command_text(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        let .Some(v) = cln_parse_json(trimmed) else { return recap.own_text(trimmed) }
+        if v.is_object() {
+            if cln_jnonempty(v, "command") is .Some(c) { return c }
+        }
+    }
+    recap.own_text(trimmed)
+}
+
+priv fn cln_emit_ui_tool(
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    mut st: ClnState,
+) needs { std.sys.Clock } {
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        let .Some(v) = cln_parse_json(trimmed) else {
+            let args = ClnToolArgs { path: .None, command: .None, summary: recap.truncate_chars(recap.redact_secrets(trimmed), 200) }
+            cln_emit_tool(task_id, cwd, file, item_key, block_idx, ts, "tool", args, .None, mut st)
+            return
+        }
+        if v.is_object() {
+            let name = cln_or(cln_or(cln_jnonempty(v, "tool"), cln_jnonempty(v, "toolName")), cln_jnonempty(v, "name")) ?? "tool"
+            let mut_path = cln_jnonempty(v, "path")
+            if mut_path is .None { mut_path = cln_jnonempty(v, "file_path") }
+            if mut_path is .None { mut_path = cln_jnonempty(v, "filePath") }
+            let mut_cmd = cln_jnonempty(v, "command")
+            let summary = recap.truncate_chars(recap.redact_secrets(trimmed), 200)
+            let args = ClnToolArgs { path: mut_path, command: mut_cmd, summary: summary }
+            cln_emit_tool(task_id, cwd, file, item_key, block_idx, ts, name, args, .None, mut st)
+            return
+        }
+    }
+    let args = ClnToolArgs { path: .None, command: .None, summary: recap.truncate_chars(recap.redact_secrets(trimmed), 200) }
+    cln_emit_tool(task_id, cwd, file, item_key, block_idx, ts, "tool", args, .None, mut st)
+}
+
+// ---------------------------------------------------------------------------
+// api_conversation_history.json (fallback / untimed Anthropic messages)
+// ---------------------------------------------------------------------------
+
+priv fn cln_collect_api_history(
+    task_dir: str,
+    task_id: str,
+    cwd: Option<str>,
+    req: CollectRequest,
+    mut st: ClnState,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(task_dir, "api_conversation_history.json")
+    if !cln_is_file(path) { return }
+    let .Some(text) = cln_read_text(path) else { return }
+    let .Some(root) = cln_parse_json(text) else {
+        cln_warn(mut st, "cline: skipped malformed api_conversation_history.json in $task_dir")
+        return
+    }
+    if !root.is_array() { return }
+    let .Some(base_ts) = cln_task_fallback_ts(task_dir, path) else { return }
+    for idx in 0..root.len() {
+        let .Some(msg) = root.at_view(idx) else { continue }
+        if !msg.is_object() { continue }
+        let role = cln_jstr(msg, "role") ?? ""
+        let ts = std.time.Timestamp { ns: base_ts.ns + idx.to_i64() * 1_000_000_000i64 }
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
+        let item_key = "api-${idx}"
+        let content_opt = msg.get_view("content")
+        let .Some(content) = content_opt else { continue }
+        if content.as_str() is .Some(s) {
+            if role == "user" {
+                if s.trim().len() > 0 {
+                    cln_emit_prompt(task_id, cwd, path, item_key, 0, ts, s, mut st)
+                }
+            } else if role == "assistant" {
+                if s.trim().len() > 0 {
+                    cln_emit_assistant(task_id, cwd, path, item_key, 0, ts, s, mut st)
+                }
+            }
+            continue
+        }
+        if !content.is_array() { continue }
+        for bidx in 0..content.len() {
+            let .Some(block) = content.at_view(bidx) else { continue }
+            if !block.is_object() { continue }
+            let btype = cln_jstr(block, "type") ?? ""
+            if role == "user" {
+                if btype == "text" {
+                    let t = cln_jstr(block, "text") ?? ""
+                    if t.trim().len() > 0 {
+                        cln_emit_prompt(task_id, cwd, path, item_key, bidx, ts, t, mut st)
+                    }
+                } else if btype == "tool_result" {
+                    if cln_jbool(block, "is_error", false) {
+                        let err_text = cln_block_text(block)
+                        if err_text.trim().len() > 0 {
+                            let tuid = cln_jnonempty(block, "tool_use_id")
+                            cln_emit_error(task_id, cwd, path, item_key, bidx, ts, err_text, tuid, mut st)
+                        }
+                    }
+                }
+            } else if role == "assistant" {
+                if btype == "text" {
+                    let t = cln_jstr(block, "text") ?? ""
+                    if t.trim().len() > 0 {
+                        cln_emit_assistant(task_id, cwd, path, item_key, bidx, ts, t, mut st)
+                    }
+                } else if btype == "tool_use" {
+                    let name = cln_jnonempty(block, "name") ?? "tool"
+                    let tuid = cln_jnonempty(block, "id")
+                    let mut_path: Option<str> = .None
+                    let mut_cmd: Option<str> = .None
+                    let summary = ""
+                    if block.get_view("input") is .Some(inp) {
+                        if inp.is_object() {
+                            mut_path = cln_first_str(inp, ["path", "file_path", "filePath"])
+                            mut_cmd = cln_first_str(inp, ["command"])
+                            summary = recap.truncate_chars(recap.redact_secrets(inp.to_owned().encode()), 200)
+                        } else if inp.as_str() is .Some(s) {
+                            mut_cmd = .Some(recap.own_text(s))
+                        }
+                    }
+                    let args = ClnToolArgs { path: mut_path, command: mut_cmd, summary: summary }
+                    cln_emit_tool(task_id, cwd, path, item_key, bidx, ts, name, args, tuid, mut st)
+                }
+            }
+        }
+    }
+}
+
+priv fn cln_block_text(block: view std.json.Value) -> str {
+    if block.get_view("content") is .Some(c) {
+        if c.as_str() is .Some(s) { return recap.own_text(s) }
+        if c.is_array() {
+            let out = ""
+            for i in 0..c.len() {
+                let .Some(it) = c.at_view(i) else { continue }
+                if it.as_str() is .Some(s) {
+                    if out.len() > 0 { out.push("\n") }
+                    out.push(s)
+                } else if it.is_object() {
+                    if it.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(s) {
+                            if out.len() > 0 { out.push("\n") }
+                            out.push(s)
+                        }
+                    }
+                }
+            }
+            return out
+        }
+    }
+    ""
+}
+
+priv fn cln_first_str(v: view std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if v.get_view(key) is .Some(x) {
+            if x.as_str() is .Some(s) {
+                if s.trim().len() > 0 { return .Some(recap.own_text(s)) }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Event emission
+// ---------------------------------------------------------------------------
+
+priv fn cln_push_event(
+    mut st: ClnState,
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    kind: str,
+    ts: std.time.Timestamp,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "cline|${task_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    if st.seen.contains(id.clone()) { return }
+    let _ = st.seen.insert(id.clone())
+    let final_title = if title.trim().len() == 0 { recap.clean_title(kind, CLN_TOOL_TITLE_MAX) } else { title.clone() }
+    st.events.push(Event {
+        id: id
+        source: CLN_SOURCE
+        kind: kind.clone()
+        started_at: recap.format_rfc3339(ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(final_title)
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: recap.now_rfc3339()
+    })
+}
+
+priv fn cln_base_object(task_id: str, cwd: Option<str>, file: str) -> std.json.ObjectBuilder {
+    let b = cln_new_object()
+    b.push("cwd", cln_vopt(cwd))
+    b.push("file", cln_vstr(file))
+    b.push("session_id", cln_vstr(task_id))
+    b
+}
+
+priv fn cln_emit_prompt(
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    mut st: ClnState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CLN_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CLN_PAYLOAD_TEXT_MAX)
+    let b = cln_base_object(task_id, cwd, file)
+    b.push("text", cln_vstr(body))
+    cln_push_event(mut st, task_id, cwd, file, item_key, block_idx, "prompt", ts, title, b.finish().encode())
+}
+
+priv fn cln_emit_assistant(
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    mut st: ClnState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CLN_ASSISTANT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CLN_PAYLOAD_TEXT_MAX)
+    let b = cln_base_object(task_id, cwd, file)
+    b.push("text", cln_vstr(body))
+    cln_push_event(mut st, task_id, cwd, file, item_key, block_idx, "assistant_text", ts, title, b.finish().encode())
+}
+
+priv fn cln_emit_tool(
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    name: str,
+    args: ClnToolArgs,
+    tool_use_id: Option<str>,
+    mut st: ClnState,
+) needs { std.sys.Clock } {
+    let lower = std.text.ascii_lower_str(name)
+    let is_command = lower == "executecommand" || lower == "execute_command" || lower == "bash"
+        || lower == "run_command" || lower == "runcommand" || lower == "shell"
+        || lower == "terminal" || lower.contains("command") || lower.contains("terminal")
+        || (args.command is .Some(_) && (lower == "tool" || lower.len() == 0))
+    let is_read = !is_command && (lower == "readfile" || lower == "read_file" || lower == "read"
+        || lower == "view_file" || lower == "viewfile" || lower.starts_with("read"))
+    let is_write = !is_command && !is_read && (lower == "writetofile" || lower == "write_to_file"
+        || lower == "write" || lower == "replaceinfile" || lower == "replace_in_file"
+        || lower == "edit_file" || lower == "editfile" || lower == "apply_diff"
+        || lower == "insert_content" || lower == "writefile" || lower.starts_with("write")
+        || lower.starts_with("edit") || lower.starts_with("replace"))
+    let kind = if is_command {
+        "command"
+    } else if is_read {
+        "file_read"
+    } else if is_write {
+        "file_write"
+    } else {
+        "tool_call"
+    }
+    let b = cln_base_object(task_id, cwd, file)
+    b.push("tool", cln_vstr(recap.own_text(name)))
+    if tool_use_id is .Some(tid) { b.push("tool_use_id", cln_vstr(tid.clone())) }
+    let title_raw = if is_command {
+        if args.command is .Some(c) {
+            b.push("command", cln_vstr(recap.truncate_chars(recap.redact_secrets(c), CLN_PAYLOAD_TEXT_MAX)))
+            c
+        } else if args.summary.len() > 0 {
+            b.push("summary", cln_vstr(args.summary.clone()))
+            args.summary
+        } else {
+            recap.own_text(name)
+        }
+    } else if is_read || is_write {
+        if args.path is .Some(p) {
+            b.push("file_path", cln_vstr(recap.redact_secrets(p)))
+            p
+        } else {
+            if args.summary.len() > 0 { b.push("summary", cln_vstr(args.summary.clone())) }
+            if args.summary.len() > 0 { "${name} ${args.summary}" } else { recap.own_text(name) }
+        }
+    } else {
+        if args.summary.len() > 0 { b.push("summary", cln_vstr(args.summary.clone())) }
+        if args.path is .Some(p) { b.push("file_path", cln_vstr(recap.redact_secrets(p))) }
+        if args.command is .Some(c) { b.push("command", cln_vstr(recap.truncate_chars(recap.redact_secrets(c), CLN_PAYLOAD_TEXT_MAX))) }
+        if args.summary.len() > 0 { "${name} ${args.summary}" } else { recap.own_text(name) }
+    }
+    let title = recap.clean_title(title_raw, CLN_TOOL_TITLE_MAX)
+    cln_push_event(mut st, task_id, cwd, file, item_key, block_idx, kind, ts, title, b.finish().encode())
+}
+
+priv fn cln_emit_error(
+    task_id: str,
+    cwd: Option<str>,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    error_text: str,
+    tool_use_id: Option<str>,
+    mut st: ClnState,
+) needs { std.sys.Clock } {
+    let redacted = recap.redact_secrets(error_text)
+    let body = recap.truncate_chars(redacted, CLN_PAYLOAD_TEXT_MAX)
+    let b = cln_base_object(task_id, cwd, file)
+    b.push("error", cln_vstr(body))
+    if tool_use_id is .Some(tid) { b.push("tool_use_id", cln_vstr(tid.clone())) }
+    let first = ""
+    for line in redacted.lines() {
+        let t = line.trim()
+        if t.len() > 0 {
+            first = t.clone()
+            break
+        }
+    }
+    let ttl = recap.clean_title(first, CLN_TOOL_TITLE_MAX)
+    let title = if ttl.len() == 0 { "Tool error".clone() } else { ttl }
+    cln_push_event(mut st, task_id, cwd, file, item_key, block_idx, "tool_error", ts, title, b.finish().encode())
+}

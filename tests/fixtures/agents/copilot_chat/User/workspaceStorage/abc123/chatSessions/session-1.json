@@ -1,0 +1,75 @@
+{
+ "version": 3,
+ "sessionId": "copilot-chat-sess-1",
+ "creationDate": 1768471200000,
+ "lastMessageDate": 1768471260000,
+ "requests": [
+  {
+   "requestId": "request_1",
+   "timestamp": 1768471200000,
+   "modelId": "copilot/gpt-5",
+   "agent": {
+    "id": "github.copilot.editsAgent"
+   },
+   "message": {
+    "text": "Fix the login bug"
+   },
+   "response": [
+    {
+     "kind": "thinking",
+     "value": "internal reasoning"
+    },
+    {
+     "value": "I'll inspect the login code.",
+     "supportThemeIcons": false
+    },
+    {
+     "kind": "toolInvocationSerialized",
+     "toolId": "copilot_readFile",
+     "toolCallId": "call_1",
+     "invocationMessage": {
+      "value": "Reading [](file:///Users/demo/projects/app/src/login.ts)"
+     }
+    },
+    {
+     "kind": "toolInvocationSerialized",
+     "toolId": "copilot_runInTerminal",
+     "toolCallId": "call_2",
+     "invocationMessage": "Using \"Run In Terminal\"",
+     "toolSpecificData": {
+      "kind": "terminal",
+      "command": "npm test"
+     }
+    }
+   ]
+  },
+  {
+   "requestId": "request_2",
+   "timestamp": 1768471260000,
+   "modelId": "copilot/gpt-5",
+   "agent": {
+    "id": "github.copilot.editsAgent"
+   },
+   "message": {
+    "text": "Add a regression test"
+   },
+   "response": [
+    {
+     "value": "Done, added a regression test."
+    }
+   ]
+  },
+  {
+   "requestId": "request_3",
+   "timestamp": 1768557600000,
+   "message": {
+    "text": "Tomorrow prompt"
+   },
+   "response": [
+    {
+     "value": "Tomorrow reply"
+    }
+   ]
+  }
+ ]
+}

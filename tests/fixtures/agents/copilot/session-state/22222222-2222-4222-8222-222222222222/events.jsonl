@@ -1,0 +1,2 @@
+{"type":"user.message","data":{"content":"Summarize the README"},"id":"ev-a","parentId":null,"timestamp":"2026-01-15T11:00:00.000Z"}
+{"type":"assistant.message","data":{"content":"The README explains the setup."},"id":"ev-b","parentId":"ev-a","timestamp":"2026-01-15T11:00:02.000Z"}

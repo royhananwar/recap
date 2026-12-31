@@ -1,0 +1,40 @@
+[
+ {
+  "role": "user",
+  "content": [
+   {
+    "type": "text",
+    "text": "Refactor the config loader"
+   }
+  ]
+ },
+ {
+  "role": "assistant",
+  "content": [
+   {
+    "type": "text",
+    "text": "I'll update config.ts."
+   },
+   {
+    "type": "tool_use",
+    "id": "tu_1",
+    "name": "writeToFile",
+    "input": {
+     "path": "/Users/demo/projects/roo-app/src/config.ts",
+     "content": "x"
+    }
+   }
+  ]
+ },
+ {
+  "role": "user",
+  "content": [
+   {
+    "type": "tool_result",
+    "tool_use_id": "tu_1",
+    "is_error": true,
+    "content": "write failed"
+   }
+  ]
+ }
+]
