@@ -50,7 +50,7 @@ priv fn payload_of(payload_json: str) -> std.json.Value {
     std.json.Value.parse(payload_json) ?? std.json.Value.Null
 }
 
-priv fn payload_str(payload: std.json.Value, key: str) -> Option<str> {
+priv fn proj_payload_str(payload: std.json.Value, key: str) -> Option<str> {
     let .Some(v) = payload.get_view(key) else { return .None }
     let .Some(s) = v.as_str() else { return .None }
     let t = s.trim()
@@ -283,7 +283,7 @@ fails { sql.Error } {
     for event in events {
         let payload = payload_of(event.payload_json)
         for key in ["file_path", "cwd", "directory", "project_dir", "repo_root"] {
-            if payload_str(payload, key) is .Some(raw) {
+            if proj_payload_str(payload, key) is .Some(raw) {
                 if raw.starts_with("/") {
                     let normalized = normalize_path(raw)
                     if !candidates.contains(normalized) {
@@ -411,7 +411,7 @@ pub fn inherit_session_projects(mut events: Vec<Event>) -> u64 needs { sql.Db } 
             continue
         }
         let payload = payload_of(events[idx].payload_json)
-        let .Some(sid) = payload_str(payload, "session_id") else { continue }
+        let .Some(sid) = proj_payload_str(payload, "session_id") else { continue }
         let slot: Option<u64> = .None
         for k in 0..session_keys.len() {
             if session_keys[k] == sid {
@@ -567,7 +567,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     if event.source == "claude_code" || event.source == "opencode" {
         let best: Option<(u64, u64)> = .None
         for key in ["cwd", "directory", "project_dir"] {
-            if payload_str(payload, key) is .Some(raw) {
+            if proj_payload_str(payload, key) is .Some(raw) {
                 if deepest_project_for_path(raw, roots) is .Some(idx) {
                     let depth = path_segments_count(raw)
                     let better = if best is .Some(b) { depth > b.0 } else { true }
@@ -584,7 +584,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
 
     // Git repo root (exact root match), plus remote URL as a reinforcing signal.
     let repo_root_idx: Option<u64> = .None
-    if payload_str(payload, "repo_root") is .Some(raw) {
+    if proj_payload_str(payload, "repo_root") is .Some(raw) {
         let repo_root = normalize_path(raw)
         for idx in 0..roots.len() {
             if roots[idx] is .Some(r) {
@@ -597,7 +597,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
         }
     }
     if repo_root_idx is .Some(idx) {
-        if payload_str(payload, "remote_url") is .Some(_) {
+        if proj_payload_str(payload, "remote_url") is .Some(_) {
             scores[idx] += W_GIT_REMOTE
         }
     }
@@ -605,7 +605,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     // GitLab project path: the full `group/sub/project` path or its last
     // segment matches a project name/alias after slugifying (case-insensitive).
     // Awarded once per project even if several terms match.
-    if payload_str(payload, "project_path") is .Some(raw) {
+    if proj_payload_str(payload, "project_path") is .Some(raw) {
         let full_slug = slugify(raw)
         let parts = raw.split("/")
         let last_segment = ""
@@ -642,7 +642,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     }
 
     // Edited / read file path: deepest project root containing it.
-    if payload_str(payload, "file_path") is .Some(raw) {
+    if proj_payload_str(payload, "file_path") is .Some(raw) {
         if deepest_project_for_path(raw, roots) is .Some(idx) {
             scores[idx] += W_FILE_PATH
         }
@@ -651,7 +651,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     // Branch tokens matching a project alias/name.
     let branches: Vec<str> = []
     for key in ["git_branch", "branch"] {
-        if payload_str(payload, key) is .Some(b) {
+        if proj_payload_str(payload, key) is .Some(b) {
             branches.push(b)
         }
     }
@@ -712,7 +712,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     }
 
     // Hooks (not emitted by any collector yet): search query and doc domain.
-    if payload_str(payload, "search_query") is .Some(query) {
+    if proj_payload_str(payload, "search_query") is .Some(query) {
         for idx in 0..projects.len() {
             let project = projects[idx]
             let matched = false
@@ -734,7 +734,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
             }
         }
     }
-    if payload_str(payload, "domain") is .Some(domain) {
+    if proj_payload_str(payload, "domain") is .Some(domain) {
         for idx in 0..projects.len() {
             if domain_matches_project(projects[idx], domain) {
                 scores[idx] += W_DOMAIN
