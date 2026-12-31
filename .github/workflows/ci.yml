@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Blood check/test/build (macOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+          bash /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Select Xcode Clang 17+ (required for linking on Blood 0.0.28)
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+          xcrun clang --version | head -1
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build binary
+        run: blood build recap.main -o target/recap
+
+      - name: Binary smoke test
+        run: |
+          ./target/recap --version
+          ./target/recap --help | head -5
+
+  parity:
+    name: Rust (rust-final) ↔ Blood parity
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tag rust-final is needed by scripts/parity.sh
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+          bash /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Select Xcode Clang 17+ (required for linking on Blood 0.0.28)
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+
+      - name: Parity matrix
+        run: ./scripts/parity.sh

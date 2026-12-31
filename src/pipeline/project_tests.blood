@@ -603,7 +603,7 @@ test "gitlab_project_path_matches_last_segment" {
             "gitlab",
             "gitlab_push",
             .Some("pushed to main"),
-            "{\"project_path\":\"royhananwar/ledgerly\"}",
+            "{\"project_path\":\"acme/ledgerly\"}",
         )
         let scored = score_event(ev, projects)
         assert scored.len() == 1
@@ -656,7 +656,7 @@ test "gitlab_project_path_match_is_case_insensitive" {
             "gitlab",
             "gitlab_push",
             .Some("pushed to main"),
-            "{\"project_path\":\"royhananwar/ledgerly\"}",
+            "{\"project_path\":\"acme/ledgerly\"}",
         )
         let scored = score_event(ev, projects)
         assert scored.len() == 1
@@ -672,7 +672,7 @@ test "gitlab_project_path_unknown_scores_zero" {
             "gitlab",
             "gitlab_push",
             .Some("pushed to main"),
-            "{\"project_path\":\"royhananwar/unrelated\"}",
+            "{\"project_path\":\"acme/unrelated\"}",
         )
         let scored = score_event(ev, projects)
         assert scored.len() == 1
@@ -687,8 +687,8 @@ test "gitlab_push_title_and_project_path_both_score" {
             "evt_1",
             "gitlab",
             "gitlab_push",
-            .Some("pushed to royhananwar/ledgerly:main"),
-            "{\"project_path\":\"royhananwar/ledgerly\"}",
+            .Some("pushed to acme/ledgerly:main"),
+            "{\"project_path\":\"acme/ledgerly\"}",
         )
         let scored = score_event(ev, projects)
         assert scored.len() == 1

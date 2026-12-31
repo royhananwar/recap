@@ -1,6 +1,6 @@
 # M0 Spike — Concurrency, SHA-256, Date/Timezone, JSON Derive, Regex
 
-Branch: `spike-concurrency` · Toolchain: Blood `0.0.28` · Worktree: `/Users/royuniverseee/projects/.recap-worktrees/spike-concurrency`
+Branch: `spike-concurrency` · Toolchain: Blood `0.0.28` · Worktree: `<repo>/.recap-worktrees/spike-concurrency`
 
 Spike code: `src/spike_concurrency.blood` (helpers) and `src/spike_concurrency_tests.blood` (15 tests).
 Process spawn / Keychain are covered by the sibling spike, not here.

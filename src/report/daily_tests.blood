@@ -170,11 +170,11 @@ priv fn dt_status_session() -> recap.SessionInput {
 
 priv fn dt_activity_only_session() -> recap.SessionInput {
     let events: Vec<recap.Event> = [
-        dt_mk_event("evt_g1", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T09:00:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")),
-        dt_mk_event("evt_g2", "gitlab_mr", "accepted MR !7: Add billing retry", "2026-12-25T09:10:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")),
+        dt_mk_event("evt_g1", "gitlab_push", "pushed to acme/ledgerly:main", "2026-12-25T09:00:00Z", "{\"project_path\":\"acme/ledgerly\"}", .Some("p_ledgerly")),
+        dt_mk_event("evt_g2", "gitlab_mr", "accepted MR !7: Add billing retry", "2026-12-25T09:10:00Z", "{\"project_path\":\"acme/ledgerly\"}", .Some("p_ledgerly")),
     ]
     recap.SessionInput {
-        session: dt_mk_session("ses_act1", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to royhananwar/ledgerly:main", "2 tool activity items"))
+        session: dt_mk_session("ses_act1", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to acme/ledgerly:main", "2 tool activity items"))
         events: events
     }
 }
@@ -795,14 +795,14 @@ test "activity_only_session_produces_completed_bullets" {
         assert report.projects.len() == 1
         let p = report.projects[0]
         assert p.completed.len() == 2
-        assert p.completed[0].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[0].text == "GitLab: pushed to acme/ledgerly:main"
         assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_g1"
         assert p.completed[0].session_ids.len() == 1 && p.completed[0].session_ids[0] == "ses_act1"
         assert p.completed[1].text == "GitLab: accepted MR !7: Add billing retry"
         assert p.completed[1].event_ids.len() == 1 && p.completed[1].event_ids[0] == "evt_g2"
         assert p.in_progress.len() == 0
         assert p.loose_ends.len() == 0
-        assert report.markdown.contains("- GitLab: pushed to royhananwar/ledgerly:main [act1")
+        assert report.markdown.contains("- GitLab: pushed to acme/ledgerly:main [act1")
     }
 }
 
@@ -810,17 +810,17 @@ test "identical_activity_bullets_are_collapsed" {
     provide { std.sys.Host } {
         let events: Vec<recap.Event> = []
         for i in 0..4 {
-            events.push(dt_mk_event("evt_dup$i", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T09:0$i:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")))
+            events.push(dt_mk_event("evt_dup$i", "gitlab_push", "pushed to acme/ledgerly:main", "2026-12-25T09:0$i:00Z", "{\"project_path\":\"acme/ledgerly\"}", .Some("p_ledgerly")))
         }
         let input = recap.SessionInput {
-            session: dt_mk_session("ses_dup", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to royhananwar/ledgerly:main", "4 tool activity items"))
+            session: dt_mk_session("ses_dup", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to acme/ledgerly:main", "4 tool activity items"))
             events: events
         }
         let sessions: Vec<recap.SessionInput> = [input]
         let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
         let p = report.projects[0]
         assert p.completed.len() == 1
-        assert p.completed[0].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[0].text == "GitLab: pushed to acme/ledgerly:main"
         assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_dup0"
     }
 }
@@ -830,7 +830,7 @@ test "activity_bullets_cap_at_five" {
         let events: Vec<recap.Event> = []
         for i in 0..7 {
             let title = "opened issue #$i: Fix thing $i"
-            events.push(dt_mk_event("evt_cap$i", "gitlab_issue", title, "2026-12-25T10:0$i:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")))
+            events.push(dt_mk_event("evt_cap$i", "gitlab_issue", title, "2026-12-25T10:0$i:00Z", "{\"project_path\":\"acme/ledgerly\"}", .Some("p_ledgerly")))
         }
         let input = recap.SessionInput {
             session: dt_mk_session("ses_cap", .Some("p_ledgerly"), dt_summary("ledgerly", "opened issue #0: Fix thing 0", "7 tool activity items"))
@@ -849,7 +849,7 @@ test "activity_bullets_cap_at_five" {
 test "mixed_session_commit_bullet_then_activity_bullets" {
     provide { std.sys.Host } {
         let input = dt_commit_session()
-        input.events.push(dt_mk_event("evt_g_mix", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T02:40:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("proj_a")))
+        input.events.push(dt_mk_event("evt_g_mix", "gitlab_push", "pushed to acme/ledgerly:main", "2026-12-25T02:40:00Z", "{\"project_path\":\"acme/ledgerly\"}", .Some("proj_a")))
         let sessions: Vec<recap.SessionInput> = [input]
         let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
         let p = report.projects[0]
@@ -858,7 +858,7 @@ test "mixed_session_commit_bullet_then_activity_bullets" {
         assert p.completed[0].event_ids.len() == 2
         assert p.completed[0].event_ids[0] == "evt_p1"
         assert p.completed[0].event_ids[1] == "evt_c1"
-        assert p.completed[1].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[1].text == "GitLab: pushed to acme/ledgerly:main"
         assert p.completed[1].event_ids.len() == 1 && p.completed[1].event_ids[0] == "evt_g_mix"
         assert p.in_progress.len() == 0
     }
@@ -882,7 +882,7 @@ test "jira_activity_uses_jira_label" {
 
 test "activity_title_is_redacted_truncated_and_has_fallback" {
     provide { std.sys.Host } {
-        let long = "pushed to royhananwar/ledgerly: ${std.text.repeat("word ", 60)}"
+        let long = "pushed to acme/ledgerly: ${std.text.repeat("word ", 60)}"
         let input = recap.SessionInput {
             session: dt_mk_session("ses_long", .Some("p_le"), dt_summary("ledgerly", "", ""))
             events: [
@@ -1087,7 +1087,7 @@ test "blocked_session_with_gitlab_activity_shows_both" {
             session: dt_mk_session("ses_blk_gitlab", .Some("p_bg"), dt_summary_full("beta", "Fix auth", "Worked on beta", ["push rejected"], []))
             events: [
                 dt_mk_event("evt_bg_p", "prompt", "Fix auth", "2026-12-25T08:00:00Z", "{}", .Some("p_bg")),
-                dt_mk_event("evt_bg_g", "gitlab_mr", "opened MR !9: Fix auth retry", "2026-12-25T08:02:00Z", "{\"project_path\":\"royhananwar/beta\"}", .Some("p_bg")),
+                dt_mk_event("evt_bg_g", "gitlab_mr", "opened MR !9: Fix auth retry", "2026-12-25T08:02:00Z", "{\"project_path\":\"acme/beta\"}", .Some("p_bg")),
                 dt_mk_event("evt_bg_e", "tool_error", "push rejected", "2026-12-25T08:05:00Z", "{}", .Some("p_bg")),
             ]
         }

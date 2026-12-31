@@ -15,9 +15,9 @@ New in this rewrite: a GitHub (`gh`) collector, twelve local agent/IDE collector
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Get Recap (private repo — authenticate with glab, SSH, or a GitLab PAT)
-glab repo clone royhananwar/recap && cd recap     # with glab installed + `glab auth login`
-# or: git clone git@gitlab.com:royhananwar/recap.git && cd recap
+# 2. Get Recap
+git clone https://github.com/royhananwar/recap.git && cd recap
+# or: gh repo clone royhananwar/recap
 
 # 3. Build + install to ~/.local/bin/recap (no sudo needed)
 make install
@@ -65,8 +65,8 @@ brew install gh && gh auth login              # GitHub events (including private
 #   [collectors.gitlab] enabled = true
 #   [collectors.github] enabled = true
 
-# 3. Install (private repo: `glab repo clone` after `glab auth login`, or git clone via SSH/PAT)
-glab repo clone royhananwar/recap && cd recap
+# 3. Get Recap and install
+git clone https://github.com/royhananwar/recap.git && cd recap
 make install                                 # → ~/.local/bin/recap
 export PATH="$HOME/.local/bin:$PATH"         # add to ~/.zshrc if not already there
 
@@ -182,7 +182,7 @@ enabled = true
 # binary = "gh"
 ```
 
-**GitLab** (`glab`, opt-in — network calls): `[collectors.gitlab] enabled = true`. Uses `glab api events` + `glab api projects/<id>` (parallel lookups, 4 workers) to produce `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events (`GitLab: …` bullets). Projects are matched via the repo's `origin` remote path (learned as an alias, e.g. `royhananwar/ledgerly`) or manual aliases.
+**GitLab** (`glab`, opt-in — network calls): `[collectors.gitlab] enabled = true`. Uses `glab api events` + `glab api projects/<id>` (parallel lookups, 4 workers) to produce `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events (`GitLab: …` bullets). Projects are matched via the repo's `origin` remote path (learned as an alias, e.g. `acme/ledgerly`) or manual aliases.
 
 ```toml
 [collectors.gitlab]
@@ -358,6 +358,10 @@ Design/status docs:
 - `docs/plans/2026-12-25-recap-m5-opencode-go-design.md` + `…-m5-opencode-go.md` — OpenCode Go LLM recap composition
 - `docs/plans/2026-12-25-recap-m4-m6-design.md` — week/standup/export, purge, quality debt
 - `docs/PRD-DELTA.md` — what was built vs. PRD v0.2 (M3 narrowed, Chrome/Jira deferred, config/privacy deltas, limitations, Blood rewrite appendix)
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup (Blood 0.0.28 + Clang 17 `BLOOD_CC`), test commands and the Rust↔Blood parity harness, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Please report security issues privately as described in [SECURITY.md](SECURITY.md) rather than opening a public issue.
 
 ## License
 

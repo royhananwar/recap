@@ -40,7 +40,7 @@ Rationale (verified on the user's laptop):
 
 ### 2. Project inference
 
-- New weight `W_GITLAB_PROJECT = 5.0`. In `score_event`: when the payload has `project_path`, award +5 once per project whose name/alias (slugified) equals the full path slug or its last segment slug (e.g. `royhananwar/ledgerly` → `ledgerly`). Existing title matching still applies. GitLab-only projects without a local checkout stay unassigned (documented).
+- New weight `W_GITLAB_PROJECT = 5.0`. In `score_event`: when the payload has `project_path`, award +5 once per project whose name/alias (slugified) equals the full path slug or its last segment slug (e.g. `acme/ledgerly` → `ledgerly`). Existing title matching still applies. GitLab-only projects without a local checkout stay unassigned (documented).
 
 ### 3. Report + summary integration
 

@@ -159,7 +159,7 @@ test "gitlab maps every event kind and filters the window" {
         let tmp = std.test.TempDir.with_prefix("glmaps")?
         defer tmp.close_quiet()
         let env = gl_test_make(tmp.path())?
-        gl_test_fixture(env, "project_42.json", gl_test_project_fixture("royhananwar/recap", "https://gitlab.com/royhananwar/recap"))?
+        gl_test_fixture(env, "project_42.json", gl_test_project_fixture("acme/recap", "https://gitlab.com/acme/recap"))?
         gl_test_fixture(env, "events_p1.json", r#"[
           {"id":9001,"action_name":"pushed to","target_type":"Project","target_title":"recap","project_id":42,"created_at":"2026-12-25T09:00:00.000Z","push_data":{"commit_count":2,"ref":"main","commit_title":"feat: gitlab collector","commit_to":"abc123def","ref_type":"branch","action":"pushed"}},
           {"id":9002,"action_name":"pushed new","target_type":"Project","target_title":"recap","project_id":42,"created_at":"2026-12-25T09:05:00.000Z","push_data":{"commit_count":1,"commit_title":"initial","commit_to":"def456","ref_type":"branch","action":"created"}},
@@ -218,24 +218,24 @@ test "gitlab maps every event kind and filters the window" {
         let pushes = gl_test_events_of_kind(events, "gitlab_push")
         assert pushes.len() == 2
         let .Some(pushed_to) = gl_test_find_action(events, "gitlab_push", "pushed_to") else { assert false; return }
-        assert pushed_to.title is .Some("pushed to royhananwar/recap:main — feat: gitlab collector")
+        assert pushed_to.title is .Some("pushed to acme/recap:main — feat: gitlab collector")
         let pp = gl_test_payload(pushed_to)
         assert gl_test_p_i64(pp, "project_id") == 42
-        assert gl_test_p_str(pp, "project_path") == "royhananwar/recap"
+        assert gl_test_p_str(pp, "project_path") == "acme/recap"
         assert gl_test_p_str(pp, "project_name") == "recap"
         assert gl_test_p_str(pp, "ref") == "main"
         assert gl_test_p_i64(pp, "commit_count") == 2
         assert gl_test_p_str(pp, "commit_title") == "feat: gitlab collector"
         assert gl_test_p_str(pp, "commit_to") == "abc123def"
-        assert gl_test_p_str(pp, "url") == "https://gitlab.com/royhananwar/recap/-/commit/abc123def"
+        assert gl_test_p_str(pp, "url") == "https://gitlab.com/acme/recap/-/commit/abc123def"
         assert pushed_to.started_at == "2026-12-25T09:00:00Z"
 
         let .Some(pushed_new) = gl_test_find_action(events, "gitlab_push", "pushed_new") else { assert false; return }
-        assert pushed_new.title is .Some("pushed to royhananwar/recap:HEAD — initial")
+        assert pushed_new.title is .Some("pushed to acme/recap:HEAD — initial")
         let pn = gl_test_payload(pushed_new)
         assert gl_test_p_str(pn, "ref") == "HEAD"
         assert gl_test_p_i64(pn, "commit_count") == 1
-        assert gl_test_p_str(pn, "url") == "https://gitlab.com/royhananwar/recap/-/commit/def456"
+        assert gl_test_p_str(pn, "url") == "https://gitlab.com/acme/recap/-/commit/def456"
 
         // Merge requests
         let mrs = gl_test_events_of_kind(events, "gitlab_mr")
@@ -244,8 +244,8 @@ test "gitlab maps every event kind and filters the window" {
         assert opened.title is .Some("opened MR !7: Add gitlab collector")
         let op = gl_test_payload(opened)
         assert gl_test_p_i64(op, "iid") == 7
-        assert gl_test_p_str(op, "project_path") == "royhananwar/recap"
-        assert gl_test_p_str(op, "url") == "https://gitlab.com/royhananwar/recap/-/merge_requests/7"
+        assert gl_test_p_str(op, "project_path") == "acme/recap"
+        assert gl_test_p_str(op, "url") == "https://gitlab.com/acme/recap/-/merge_requests/7"
         let .Some(accepted) = gl_test_find_action(events, "gitlab_mr", "accepted") else { assert false; return }
         assert accepted.title is .Some("accepted MR !7: Add gitlab collector")
         let .Some(closed) = gl_test_find_action(events, "gitlab_mr", "closed") else { assert false; return }
@@ -261,7 +261,7 @@ test "gitlab maps every event kind and filters the window" {
         let ip = gl_test_payload(issue)
         assert gl_test_p_i64(ip, "iid") == 12
         assert gl_test_p_str(ip, "action") == "opened"
-        assert gl_test_p_str(ip, "url") == "https://gitlab.com/royhananwar/recap/-/issues/12"
+        assert gl_test_p_str(ip, "url") == "https://gitlab.com/acme/recap/-/issues/12"
 
         // Comments
         let comments = gl_test_events_of_kind(events, "gitlab_comment")
@@ -270,7 +270,7 @@ test "gitlab maps every event kind and filters the window" {
         assert note.title is .Some("commented on Note: Looks good to me")
         let np = gl_test_payload(note)
         assert gl_test_p_str(np, "action") == "commented_on"
-        assert gl_test_p_str(np, "project_path") == "royhananwar/recap"
+        assert gl_test_p_str(np, "project_path") == "acme/recap"
         let diff_note = comments.get_cloned(1) ?? opened
         assert diff_note.title is .Some("commented on DiffNote: nit: rename")
         let dnp = gl_test_payload(diff_note)
@@ -287,7 +287,7 @@ test "gitlab maps every event kind and filters the window" {
             assert gl_test_p_str(p, "target_type") == "Project"
             assert gl_test_p_i64(p, "target_id") == 42
             assert gl_test_p_str(p, "target_title") == "recap"
-            assert gl_test_p_str(p, "project_path") == "royhananwar/recap"
+            assert gl_test_p_str(p, "project_path") == "acme/recap"
             assert gl_test_p_str(p, "project_name") == "recap"
         }
 

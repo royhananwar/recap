@@ -195,7 +195,7 @@ test "git_root_lookup_walks_up" {
 }
 
 test "remote_project_path_is_parsed_from_common_urls" {
-    assert remote_path_from_url("https://gitlab.com/royhananwar/calendar-weather-service.git") == .Some("royhananwar/calendar-weather-service")
+    assert remote_path_from_url("https://gitlab.com/acme/calendar-weather-service.git") == .Some("acme/calendar-weather-service")
     assert remote_path_from_url("git@gitlab.com:group/sub/project.git") == .Some("group/sub/project")
     assert remote_path_from_url("ssh://git@gitlab.com/group/proj.git") == .Some("group/proj")
     assert remote_path_from_url("https://user:token@gitlab.com/group/proj") == .Some("group/proj")

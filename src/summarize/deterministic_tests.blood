@@ -487,14 +487,14 @@ test "is_tool_activity_kinds" {
 
 test "activity_only_session_goal_and_outcome" {
     let events: Vec<recap.Event> = [
-        det_mk_event("evt_1", "gitlab_push", .Some("pushed to royhananwar/ledgerly:main"), "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p")),
-        det_mk_event("evt_2", "gitlab_mr", .Some("accepted MR !7: Add billing retry"), "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p")),
+        det_mk_event("evt_1", "gitlab_push", .Some("pushed to acme/ledgerly:main"), "{\"project_path\":\"acme/ledgerly\"}", .Some("p")),
+        det_mk_event("evt_2", "gitlab_mr", .Some("accepted MR !7: Add billing retry"), "{\"project_path\":\"acme/ledgerly\"}", .Some("p")),
     ]
     let all: Vec<recap.Event> = []
     all.push(events[0].clone())
     all.push(events[1].clone())
     let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), all, "ledgerly")
-    assert s.goal == "pushed to royhananwar/ledgerly:main"
+    assert s.goal == "pushed to acme/ledgerly:main"
     assert s.outcome == "2 tool activity items"
     assert s.confidence == 1.0
     assert s.blockers.len() == 0
