@@ -526,7 +526,6 @@ pub fn civil_to_utc(dt: std.time.DateTime, tz: time.TimeZone) -> Option<std.time
 pub fn local_day_start_utc(date: std.time.Date, tz: time.TimeZone) -> std.time.Timestamp {
     if civil_to_utc(midnight(date), tz) is .Some(t) { return t }
     // DST gap at midnight: take 01:00 local, else 01:00 UTC.
-    let next = std.time.add_days(date, 0i64)
     let dt = std.time.DateTime {
         date: date
         time: std.time.TimeOfDay {
