@@ -1,0 +1,284 @@
+namespace recap
+
+// Ported pure unit tests for commands/standup.rs.
+
+priv fn st_bullet(text: str, sid: str, eids: [str]) -> recap.ReportBullet {
+    let ids: Vec<str> = []
+    for e in eids {
+        ids.push(e.clone())
+    }
+    recap.ReportBullet {
+        text: text.clone()
+        session_ids: [sid.clone()]
+        event_ids: ids
+    }
+}
+
+priv fn st_proj(
+    name: str,
+    completed: Vec<recap.ReportBullet>,
+    in_progress: Vec<recap.ReportBullet>,
+    loose_ends: Vec<recap.ReportBullet>,
+) -> recap.ProjectReport {
+    recap.ProjectReport {
+        project: name.clone()
+        completed: completed.clone()
+        in_progress: in_progress.clone()
+        loose_ends: loose_ends.clone()
+    }
+}
+
+priv fn st_section(date: str, projects: Vec<recap.ProjectReport>) -> recap.DaySection {
+    recap.DaySection {
+        date: date.clone()
+        projects: projects.clone()
+    }
+}
+
+priv fn st_mk_event(id: str, kind: str, title: str, started_at: str) -> recap.Event {
+    recap.Event {
+        id: id.clone()
+        source: "test".clone()
+        kind: kind.clone()
+        started_at: started_at.clone()
+        ended_at: .None
+        project_id: .Some("proj_x".clone())
+        title: if title.len() == 0 { .None } else { .Some(title.clone()) }
+        payload_json: "{}".clone()
+        confidence: 0.0
+        created_at: "2026-12-25T00:00:00Z".clone()
+    }
+}
+
+priv fn st_sample_report() -> recap.StandupReport {
+    recap.StandupReport {
+        date: "2026-12-25".clone()
+        timezone: "UTC".clone()
+        yesterday: st_section(
+            "2026-12-24",
+            [
+                st_proj(
+                    "acme",
+                    [st_bullet("Ship billing", "ses_aaaa1111", ["evt_c1"])],
+                    [],
+                    [st_bullet("Blocked: CI flake", "ses_aaaa1111", ["evt_err1"])],
+                ),
+            ],
+        )
+        today: st_section(
+            "2026-12-25",
+            [st_proj("beta", [st_bullet("Fix login", "ses_bbbb2222", ["evt_c2"])], [], [])],
+        )
+        blockers: [
+            recap.BlockerItem {
+                project: "acme".clone()
+                text: "Blocked: CI flake".clone()
+                session_ids: ["ses_aaaa1111".clone()]
+                event_ids: ["evt_err1".clone()]
+            },
+        ]
+    }
+}
+
+test "standup_dates_compute_yesterday_across_boundaries" {
+    let .Some(d1) = recap.parse_date("2026-12-25") else { assert false }
+    let .Some(p1) = recap.standup_dates(d1) else { assert false }
+    assert recap.format_date(p1.0) == "2026-12-24"
+    assert recap.format_date(p1.1) == "2026-12-25"
+
+    let .Some(d2) = recap.parse_date("2026-01-01") else { assert false }
+    let .Some(p2) = recap.standup_dates(d2) else { assert false }
+    assert recap.format_date(p2.0) == "2025-12-31"
+    assert recap.format_date(p2.1) == "2026-01-01"
+
+    // Leap day.
+    let .Some(d3) = recap.parse_date("2024-03-01") else { assert false }
+    let .Some(p3) = recap.standup_dates(d3) else { assert false }
+    assert recap.format_date(p3.0) == "2024-02-29"
+    assert recap.format_date(p3.1) == "2024-03-01"
+}
+
+test "standup_day_section_prefers_completed_then_in_progress_then_loose_ends" {
+    let completed_and_more = st_proj(
+        "acme",
+        [st_bullet("done", "ses_1", [])],
+        [st_bullet("wip", "ses_1", [])],
+        [st_bullet("Blocked: x", "ses_1", [])],
+    )
+    let texts = su_section_bullets(completed_and_more)
+    assert texts.len() == 1
+    assert texts[0].text == "done"
+
+    let wip_and_loose = st_proj(
+        "acme",
+        [],
+        [st_bullet("wip", "ses_1", [])],
+        [st_bullet("Blocked: x", "ses_1", [])],
+    )
+    let texts2 = su_section_bullets(wip_and_loose)
+    assert texts2.len() == 1
+    assert texts2[0].text == "wip"
+
+    let loose_only = st_proj("acme", [], [], [st_bullet("Blocked: x", "ses_1", [])])
+    let texts3 = su_section_bullets(loose_only)
+    assert texts3.len() == 1
+    assert texts3[0].text == "Blocked: x"
+
+    let empty = st_proj("acme", [], [], [])
+    assert su_section_bullets(empty).len() == 0
+}
+
+test "standup_blockers_collect_blocked_and_open_loose_ends_from_both_days" {
+    let yesterday = st_section(
+        "2026-12-24",
+        [
+            st_proj(
+                "acme",
+                [st_bullet("Done", "ses_1", ["evt_done"])],
+                [],
+                [
+                    st_bullet("Blocked: CI flake", "ses_1", ["evt_err"]),
+                    st_bullet("Open: Why auth?", "ses_1", []),
+                ],
+            ),
+            st_proj("beta", [], [], [st_bullet("Note: not a blocker", "ses_2", [])]),
+        ],
+    )
+    let today = st_section(
+        "2026-12-25",
+        [
+            st_proj(
+                "beta",
+                [],
+                [],
+                [
+                    st_bullet("Open: Ship?", "ses_3", ["evt_p"]),
+                    st_bullet("Blocked: permissions", "ses_3", []),
+                ],
+            ),
+        ],
+    )
+    let blockers = recap.collect_blockers(yesterday, today)
+    assert blockers.len() == 4
+    assert blockers[0].project == "acme"
+    assert blockers[0].text == "Blocked: CI flake"
+    assert blockers[0].session_ids.len() == 1 && blockers[0].session_ids[0] == "ses_1"
+    assert blockers[0].event_ids.len() == 1 && blockers[0].event_ids[0] == "evt_err"
+    assert blockers[1].project == "acme"
+    assert blockers[1].text == "Open: Why auth?"
+    assert blockers[1].session_ids.len() == 1 && blockers[1].session_ids[0] == "ses_1"
+    assert blockers[1].event_ids.len() == 0
+    assert blockers[2].project == "beta"
+    assert blockers[2].text == "Open: Ship?"
+    assert blockers[2].session_ids.len() == 1 && blockers[2].session_ids[0] == "ses_3"
+    assert blockers[2].event_ids.len() == 1 && blockers[2].event_ids[0] == "evt_p"
+    assert blockers[3].project == "beta"
+    assert blockers[3].text == "Blocked: permissions"
+    assert blockers[3].session_ids.len() == 1 && blockers[3].session_ids[0] == "ses_3"
+    assert blockers[3].event_ids.len() == 0
+}
+
+test "standup_render_plain_structure" {
+    let report = st_sample_report()
+    let expected = "# Standup — 2026-12-25 (UTC)\n\n## Yesterday — 2026-12-24\n\n### acme\n- Ship billing [aaaa1111]\n\n## Today — 2026-12-25\n\n### beta\n- Fix login [bbbb2222]\n\n## Blockers\n- [acme] Blocked: CI flake [aaaa1111]\n"
+    assert recap.render_standup_plain(report) == expected
+}
+
+test "standup_render_plain_no_activity_and_no_blockers" {
+    let report = recap.StandupReport {
+        date: "2026-12-25".clone()
+        timezone: "UTC".clone()
+        yesterday: st_section("2026-12-24", [])
+        today: st_section("2026-12-25", [])
+        blockers: []
+    }
+    let expected = "# Standup — 2026-12-25 (UTC)\n\n## Yesterday — 2026-12-24\n\nNo activity recorded.\n\n## Today — 2026-12-25\n\nNo activity recorded.\n\n## Blockers\nNo blockers recorded.\n"
+    assert recap.render_standup_plain(report) == expected
+}
+
+test "standup_render_plain_falls_back_to_in_progress_and_loose_ends" {
+    let report = recap.StandupReport {
+        date: "2026-12-25".clone()
+        timezone: "UTC".clone()
+        yesterday: st_section(
+            "2026-12-24",
+            [
+                st_proj(
+                    "acme",
+                    [],
+                    [st_bullet("Uncommitted changes in 2 files", "ses_1", [])],
+                    [st_bullet("Blocked: CI flake", "ses_1", [])],
+                ),
+            ],
+        )
+        today: st_section(
+            "2026-12-25",
+            [st_proj("beta", [], [], [st_bullet("Blocked: permissions", "ses_2", [])])],
+        )
+        blockers: []
+    }
+    let md = recap.render_standup_plain(report)
+    assert md.contains("- Uncommitted changes in 2 files [")
+    // In-progress takes precedence over loose ends in the day section.
+    assert !md.contains("### acme\n- Blocked: CI flake")
+    assert md.contains("### beta\n- Blocked: permissions")
+}
+
+test "standup_render_raw_adds_evidence_under_bullets_and_blockers" {
+    provide { std.sys.Host } {
+        let report = st_sample_report()
+        let events: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        events.insert("evt_c1", st_mk_event("evt_c1", "git_commit", "feat: billing", "2026-12-24T02:30:00Z"))
+        events.insert("evt_c2", st_mk_event("evt_c2", "git_commit", "fix: login", "2026-12-25T03:00:00Z"))
+        events.insert("evt_err1", st_mk_event("evt_err1", "tool_error", "CI flake", "2026-12-24T02:45:00Z"))
+        let raw = recap.render_standup_raw(report, events)
+        assert raw.contains("- Ship billing [aaaa1111]\n  - [evt_c1] 02:30 git_commit: feat: billing\n")
+        assert raw.contains("- Fix login [bbbb2222]\n  - [evt_c2] 03:00 git_commit: fix: login\n")
+        assert raw.contains("- [acme] Blocked: CI flake [aaaa1111]\n  - [evt_err1] 02:45 tool_error: CI flake\n")
+        // Missing events are skipped; invalid timezone falls back to UTC.
+        let empty: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        let raw_missing = recap.render_standup_raw(report, empty)
+        assert !raw_missing.contains("  - [evt_")
+        let report_bad_tz = report.clone()
+        report_bad_tz.timezone = "Not/AZone".clone()
+        let raw_bad = recap.render_standup_raw(report_bad_tz, events)
+        assert raw_bad.contains("[evt_c1] 02:30 git_commit: feat: billing")
+        // Title-less events get a placeholder.
+        let events_no_title: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        events_no_title.insert("evt_c1", st_mk_event("evt_c1", "git_commit", "", "2026-12-24T02:30:00Z"))
+        let raw_no_title = recap.render_standup_raw(report, events_no_title)
+        assert raw_no_title.contains("[evt_c1] 02:30 git_commit: (no title)")
+    }
+}
+
+test "standup_json_shape_matches_standup_contract" {
+    let report = st_sample_report()
+    let json = recap.render_standup_json(report)
+    let v = std.json.Value.parse(json) ?? std.json.Value.Null
+    let date = v.get_view("date") ?? std.json.Value.Null
+    let tz = v.get_view("timezone") ?? std.json.Value.Null
+    assert (date.as_str() ?? "") == "2026-12-25"
+    assert (tz.as_str() ?? "") == "UTC"
+    let yest = v.get_view("yesterday") ?? std.json.Value.Null
+    let ydate = yest.get_view("date") ?? std.json.Value.Null
+    assert (ydate.as_str() ?? "") == "2026-12-24"
+    let today = v.get_view("today") ?? std.json.Value.Null
+    let tdate = today.get_view("date") ?? std.json.Value.Null
+    assert (tdate.as_str() ?? "") == "2026-12-25"
+    let yprojects = yest.get_view("projects") ?? std.json.Value.Null
+    let yp0 = yprojects.at_view(0) ?? std.json.Value.Null
+    let project = yp0.get_view("project") ?? std.json.Value.Null
+    assert (project.as_str() ?? "") == "acme"
+    let blockers = v.get_view("blockers") ?? std.json.Value.Null
+    let b0 = blockers.at_view(0) ?? std.json.Value.Null
+    let bproject = b0.get_view("project") ?? std.json.Value.Null
+    let btext = b0.get_view("text") ?? std.json.Value.Null
+    assert (bproject.as_str() ?? "") == "acme"
+    assert (btext.as_str() ?? "") == "Blocked: CI flake"
+    let sids = b0.get_view("session_ids") ?? std.json.Value.Null
+    let sid0 = sids.at_view(0) ?? std.json.Value.Null
+    assert (sid0.as_str() ?? "") == "ses_aaaa1111"
+    let eids = b0.get_view("event_ids") ?? std.json.Value.Null
+    let eid0 = eids.at_view(0) ?? std.json.Value.Null
+    assert (eid0.as_str() ?? "") == "evt_err1"
+}

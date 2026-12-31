@@ -1,0 +1,460 @@
+namespace recap
+
+// Weekly report builder + plain/raw/JSON renderers (port of report/weekly.rs).
+
+const WK_MAX_OUTCOMES: u64 = 6
+const WK_MAX_NEXT_ITEMS: u64 = 8
+const WK_UNASSIGNED: str = "Unassigned"
+const WK_EMPTY_OUTCOMES_LINE: str = "- (no completed work recorded)"
+
+/// A `Blocked:` loose end that recurred on two or more days of the week.
+@derive(std.Json, Show, Default)
+pub struct RecurringBlocker {
+    pub text: str
+    pub days: u64
+}
+
+/// Carry-over item for next week. `kind` is `"continue"` or `"follow_up"`.
+@derive(std.Json, Show, Default)
+pub struct NextItem {
+    pub text: str
+    pub kind: str
+}
+
+/// One project's weekly rollup.
+@derive(std.Json, Show, Default)
+pub struct WeekProject {
+    pub project: str
+    pub sessions: u64
+    pub commits: u64
+    pub days: u64
+    pub outcomes: Vec<ReportBullet>
+}
+
+/// The weekly report model rendered by `recap week`.
+@derive(std.Json, Show, Default)
+pub struct WeekReport {
+    pub range_start: str
+    pub range_end: str
+    pub timezone: str
+    pub themes: Vec<str>
+    pub projects: Vec<WeekProject>
+    pub recurring_blockers: Vec<RecurringBlocker>
+    pub next_week: Vec<NextItem>
+    pub markdown: str
+}
+
+priv struct WkProjectAgg {
+    project: str
+    outcomes: Vec<ReportBullet>
+    seen_outcomes: Vec<str>
+    session_ids: Vec<str>
+    dates: Vec<str>
+}
+
+priv struct WkBlockerEntry {
+    key: str
+    text: str
+    dates: Vec<str>
+}
+
+priv struct WkCommitCount {
+    project: str
+    count: u64
+}
+
+priv fn wk_has_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+/// Mirror of `daily::project_name_for`: the report section a session belongs to.
+priv fn wk_input_project_name(input: SessionInput) -> str {
+    if input.session.project_id is .None {
+        return WK_UNASSIGNED.clone()
+    }
+    if input.session.summary is .Some(s) {
+        let p = s.project.trim()
+        if p.len() > 0 { return own_text(p) }
+    }
+    WK_UNASSIGNED.clone()
+}
+
+priv fn wk_project_has_bullets(p: ProjectReport) -> bool {
+    p.completed.len() > 0 || p.in_progress.len() > 0 || p.loose_ends.len() > 0
+}
+
+priv fn wk_theme_line(p: WeekProject) -> str {
+    "${p.project}: ${p.sessions} session(s), ${p.commits} commit(s) across ${p.days} day(s)"
+}
+
+priv fn wk_commit_count(counts: Vec<WkCommitCount>, project: str) -> u64 {
+    for c in counts {
+        if c.project == project { return c.count }
+    }
+    0
+}
+
+/// Aggregate the week's per-day reports and session inputs into a `WeekReport`.
+///
+/// `days` may be passed in any order; `days`/`dates` sets and the "last active
+/// day" selection compare ISO date strings, so output is deterministic.
+pub fn build_week_report(
+    range_start: str,
+    range_end: str,
+    timezone: str,
+    days: Vec<(str, DailyReport, Vec<SessionInput>)>,
+) -> WeekReport {
+    let aggs: Vec<WkProjectAgg> = []
+    let blocker_entries: Vec<WkBlockerEntry> = []
+    let last_idx: Option<u64> = .None
+    let last_date = ""
+
+    for d in 0..days.len() {
+        let date = days[d].0
+        let report = days[d].1
+        let report_has = false
+        for p in report.projects {
+            if wk_project_has_bullets(p) {
+                report_has = true
+                break
+            }
+        }
+        if report_has {
+            let newer = if last_idx is .Some(_) {
+                std.text.cmp(date, last_date) is .Greater
+            } else {
+                true
+            }
+            if newer {
+                last_idx = .Some(d)
+                last_date = date.clone()
+            }
+        }
+        for p in report.projects {
+            let found_idx: Option<u64> = .None
+            for ai in 0..aggs.len() {
+                if aggs[ai].project == p.project {
+                    found_idx = .Some(ai)
+                    break
+                }
+            }
+            let agg_i = if found_idx is .Some(i) {
+                i
+            } else {
+                aggs.push(WkProjectAgg {
+                    project: p.project.clone()
+                    outcomes: []
+                    seen_outcomes: []
+                    session_ids: []
+                    dates: []
+                })
+                aggs.len() - 1
+            }
+            if !wk_has_str(aggs[agg_i].dates, date) {
+                aggs[agg_i].dates.push(date.clone())
+            }
+            for b in p.completed {
+                for sid in b.session_ids {
+                    if !wk_has_str(aggs[agg_i].session_ids, sid) {
+                        aggs[agg_i].session_ids.push(sid.clone())
+                    }
+                }
+            }
+            for b in p.in_progress {
+                for sid in b.session_ids {
+                    if !wk_has_str(aggs[agg_i].session_ids, sid) {
+                        aggs[agg_i].session_ids.push(sid.clone())
+                    }
+                }
+            }
+            for b in p.loose_ends {
+                for sid in b.session_ids {
+                    if !wk_has_str(aggs[agg_i].session_ids, sid) {
+                        aggs[agg_i].session_ids.push(sid.clone())
+                    }
+                }
+            }
+            for b in p.completed {
+                if aggs[agg_i].outcomes.len() >= WK_MAX_OUTCOMES { break }
+                if !wk_has_str(aggs[agg_i].seen_outcomes, b.text) {
+                    aggs[agg_i].seen_outcomes.push(b.text.clone())
+                    aggs[agg_i].outcomes.push(b.clone())
+                }
+            }
+            for b in p.loose_ends {
+                if !b.text.starts_with("Blocked:") { continue }
+                let key = std.text.ascii_lower_str(b.text.trim())
+                let bi: Option<u64> = .None
+                for k in 0..blocker_entries.len() {
+                    if blocker_entries[k].key == key {
+                        bi = .Some(k)
+                        break
+                    }
+                }
+                if bi is .Some(k) {
+                    if !wk_has_str(blocker_entries[k].dates, date) {
+                        blocker_entries[k].dates.push(date.clone())
+                    }
+                } else {
+                    let dates: Vec<str> = []
+                    dates.push(date.clone())
+                    blocker_entries.push(WkBlockerEntry {
+                        key: key
+                        text: b.text.clone()
+                        dates: dates
+                    })
+                }
+            }
+        }
+    }
+
+    // Commits per project: count `git_commit` events across that project's
+    // sessions (all days' inputs belong to the week's local day windows).
+    let commit_counts: Vec<WkCommitCount> = []
+    for d in 0..days.len() {
+        for input in days[d].2 {
+            let commits: u64 = 0
+            for e in input.events {
+                if e.kind == "git_commit" { commits += 1 }
+            }
+            if commits > 0 {
+                let name = wk_input_project_name(input)
+                let found: Option<u64> = .None
+                for c in 0..commit_counts.len() {
+                    if commit_counts[c].project == name {
+                        found = .Some(c)
+                        break
+                    }
+                }
+                if found is .Some(c) {
+                    commit_counts[c].count += commits
+                } else {
+                    commit_counts.push(WkCommitCount { project: name, count: commits })
+                }
+            }
+        }
+    }
+
+    let projects: Vec<WeekProject> = []
+    for agg in aggs {
+        projects.push(WeekProject {
+            project: agg.project.clone()
+            sessions: agg.session_ids.len()
+            commits: wk_commit_count(commit_counts, agg.project)
+            days: agg.dates.len()
+            outcomes: agg.outcomes.clone()
+        })
+    }
+    projects.sort_by { (a: WeekProject, b: WeekProject) -> std.Ordering =>
+        b.commits.cmp(a.commits)
+            .then(b.sessions.cmp(a.sessions))
+            .then(a.project.cmp(b.project))
+    }
+
+    let themes: Vec<str> = []
+    for p in projects {
+        themes.push(wk_theme_line(p))
+    }
+
+    let recurring_blockers: Vec<RecurringBlocker> = []
+    for e in blocker_entries {
+        if e.dates.len() >= 2 {
+            recurring_blockers.push(RecurringBlocker {
+                text: e.text.clone()
+                days: e.dates.len()
+            })
+        }
+    }
+    recurring_blockers.sort_by { (a: RecurringBlocker, b: RecurringBlocker) -> std.Ordering =>
+        b.days.cmp(a.days).then(a.text.cmp(b.text))
+    }
+
+    // Next week: continue items from the last active day, then open questions
+    // from any day of the week; deduplicated and capped at 8 total.
+    let next_week: Vec<NextItem> = []
+    let seen_next: Vec<str> = []
+    if last_idx is .Some(lidx) {
+        for p in days[lidx].1.projects {
+            for b in p.in_progress {
+                if next_week.len() >= WK_MAX_NEXT_ITEMS { break }
+                if !wk_has_str(seen_next, b.text) {
+                    seen_next.push(b.text.clone())
+                    next_week.push(NextItem {
+                        text: b.text.clone()
+                        kind: "continue".clone()
+                    })
+                }
+            }
+        }
+    }
+    let stop = false
+    for d in 0..days.len() {
+        if stop { break }
+        let report = days[d].1
+        for p in report.projects {
+            if stop { break }
+            for b in p.loose_ends {
+                if !b.text.starts_with("Open:") { continue }
+                if next_week.len() >= WK_MAX_NEXT_ITEMS {
+                    stop = true
+                    break
+                }
+                if !wk_has_str(seen_next, b.text) {
+                    seen_next.push(b.text.clone())
+                    next_week.push(NextItem {
+                        text: b.text.clone()
+                        kind: "follow_up".clone()
+                    })
+                }
+            }
+        }
+    }
+
+    let report = WeekReport {
+        range_start: own_text(range_start)
+        range_end: own_text(range_end)
+        timezone: own_text(timezone)
+        themes: themes
+        projects: projects
+        recurring_blockers: recurring_blockers
+        next_week: next_week
+        markdown: ""
+    }
+    let md = render_week_plain(report)
+    report.markdown = md
+    report
+}
+
+/// Keep only `project` (case-insensitive) in `projects`, recompute `themes`
+/// and `markdown`. Recurring blockers and next-week items are left unfiltered.
+pub fn filter_week_report(mut report: WeekReport, project: str) {
+    let kept: Vec<WeekProject> = []
+    for p in report.projects {
+        if std.text.eq_ignore_ascii_case(p.project, project) {
+            kept.push(p.clone())
+        }
+    }
+    report.projects = kept
+    let themes: Vec<str> = []
+    for p in report.projects {
+        themes.push(wk_theme_line(p))
+    }
+    report.themes = themes
+    let md = render_week_plain(report)
+    report.markdown = md
+}
+
+priv fn wk_project_heading(name: str) -> str {
+    let clean = recap.one_line(redact_secrets_safe(name))
+    if clean.len() == 0 { WK_UNASSIGNED.clone() } else { clean }
+}
+
+priv fn wk_bullet_line(b: ReportBullet) -> str {
+    if b.session_ids.len() == 0 {
+        return "- ${b.text}"
+    }
+    let ids: Vec<str> = []
+    for id in b.session_ids {
+        ids.push("[${recap.short_id(id)}]")
+    }
+    let joined = std.text.join(ids, " ")
+    "- ${b.text} $joined"
+}
+
+priv fn wk_push_evidence(
+    mut out: str,
+    event_ids: Vec<str>,
+    events: Map<str, Event>,
+    tz: time.TimeZone,
+) {
+    for id in event_ids {
+        if events.get_cloned(id) is .Some(ev) {
+            let title = ""
+            if ev.title is .Some(t) {
+                let s = recap.one_line(redact_secrets_safe(t))
+                if s.len() > 0 { title = s }
+            }
+            if title.len() == 0 { title = "(no title)".clone() }
+            let ts = recap.local_hhmm(ev.started_at, tz)
+            out.push("  - [${ev.id}] $ts ${ev.kind}: $title\n")
+        }
+    }
+}
+
+/// Render the weekly markdown, optionally appending evidence lines under the
+/// bullet lines that carry event ids (outcome bullets in `--raw` mode).
+priv fn wk_render(
+    report: WeekReport,
+    events: Map<str, Event>,
+    raw: bool,
+    tz: time.TimeZone,
+) -> str {
+    let out = "# Recap — Week ${report.range_start} → ${report.range_end} (${report.timezone})\n"
+    if report.projects.len() == 0 {
+        out.push("\nNo activity recorded for this week.\n")
+        return out
+    }
+
+    out.push("\n## Themes\n")
+    for theme in report.themes {
+        out.push("- ${recap.one_line(redact_secrets_safe(theme))}\n")
+    }
+
+    out.push("\n## Projects\n")
+    for p in report.projects {
+        out.push("\n### ${wk_project_heading(p.project)}\n")
+        if p.outcomes.len() == 0 {
+            out.push(WK_EMPTY_OUTCOMES_LINE)
+            out.push("\n")
+        } else {
+            for b in p.outcomes {
+                out.push(wk_bullet_line(b))
+                out.push("\n")
+                if raw {
+                    wk_push_evidence(mut out, b.event_ids, events, tz)
+                }
+            }
+        }
+    }
+
+    if report.recurring_blockers.len() > 0 {
+        out.push("\n## Recurring blockers\n")
+        for b in report.recurring_blockers {
+            out.push("- ${b.text} (${b.days} days)\n")
+        }
+    }
+
+    out.push("\n## Next week\n")
+    if report.next_week.len() == 0 {
+        out.push("No carry-over items recorded.\n")
+    } else {
+        for item in report.next_week {
+            let label = if item.kind == "follow_up" { "Follow up" } else { "Continue" }
+            out.push("- $label: ${item.text}\n")
+        }
+    }
+
+    out
+}
+
+/// Plain (non-raw) weekly markdown.
+pub fn render_week_plain(report: WeekReport) -> str {
+    let no_events: Map<str, Event> = Map.new<str, Event>()
+    wk_render(report, no_events, false, time.TimeZone.utc())
+}
+
+/// Weekly markdown with evidence lines under each outcome bullet.
+pub fn render_week_raw(report: WeekReport, events: Map<str, Event>) -> str needs { std.sys.Fs } {
+    let tz = recap.parse_tz(report.timezone) ?? time.TimeZone.utc()
+    wk_render(report, events, true, tz)
+}
+
+/// Pretty JSON matching `serde_json::to_string_pretty(&report)` field order
+/// (no trailing newline; callers print it with a newline).
+pub fn render_week_json(report: WeekReport) -> str {
+    let compact = std.json.encode(report)
+    std.json.format_pretty(compact) ?? compact
+}

@@ -1,0 +1,516 @@
+namespace recap
+
+// Ported unit tests for report/weekly.rs.
+
+priv fn wt_bullet(text: str, sid: str, eids: [str]) -> recap.ReportBullet {
+    let ids: Vec<str> = []
+    for e in eids {
+        ids.push(e.clone())
+    }
+    recap.ReportBullet {
+        text: text.clone()
+        session_ids: [sid.clone()]
+        event_ids: ids
+    }
+}
+
+priv fn wt_proj(
+    name: str,
+    completed: Vec<recap.ReportBullet>,
+    in_progress: Vec<recap.ReportBullet>,
+    loose_ends: Vec<recap.ReportBullet>,
+) -> recap.ProjectReport {
+    recap.ProjectReport {
+        project: name.clone()
+        completed: completed.clone()
+        in_progress: in_progress.clone()
+        loose_ends: loose_ends.clone()
+    }
+}
+
+priv fn wt_daily(date: str, projects: Vec<recap.ProjectReport>) -> recap.DailyReport {
+    recap.DailyReport {
+        date: date.clone()
+        timezone: "UTC".clone()
+        generated_at: "2026-12-25T00:00:00Z".clone()
+        projects: projects.clone()
+        markdown: ""
+    }
+}
+
+priv fn wt_mk_event(id: str, kind: str, title: str, started_at: str) -> recap.Event {
+    recap.Event {
+        id: id.clone()
+        source: "test".clone()
+        kind: kind.clone()
+        started_at: started_at.clone()
+        ended_at: .None
+        project_id: .Some("proj_x".clone())
+        title: if title.len() == 0 { .None } else { .Some(title.clone()) }
+        payload_json: "{}".clone()
+        confidence: 0.0
+        created_at: "2026-12-25T00:00:00Z".clone()
+    }
+}
+
+priv fn wt_session_input(project: str, sid: str, commits: u64) -> recap.SessionInput {
+    let events: Vec<recap.Event> = []
+    for i in 0..commits {
+        events.push(wt_mk_event(
+            "evt_${sid}_$i",
+            "git_commit",
+            "fix: something",
+            "2026-12-21T02:00:00Z",
+        ))
+    }
+    let summary = recap.SessionSummary {
+        goal: ""
+        outcome: ""
+        project: project.clone()
+        files_touched: []
+        commands_run: []
+        open_questions: []
+        blockers: []
+        confidence: 0.0
+    }
+    let session = recap.Session {
+        id: sid.clone()
+        started_at: "2026-12-21T02:00:00Z".clone()
+        ended_at: "2026-12-21T03:00:00Z".clone()
+        project_id: .Some("proj_${project}")
+        summary: .Some(summary)
+        created_at: "2026-12-21T00:00:00Z".clone()
+        event_ids: []
+    }
+    recap.SessionInput { session: session, events: events }
+}
+
+priv fn wt_day(
+    date: str,
+    projects: Vec<recap.ProjectReport>,
+    inputs: Vec<recap.SessionInput>,
+) -> (str, recap.DailyReport, Vec<recap.SessionInput>) {
+    (date.clone(), wt_daily(date, projects), inputs.clone())
+}
+
+test "weekly_themes_ordering_and_commit_counts" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj("acme", [wt_bullet("Ship billing", "ses_aaaa1111", ["evt_c1"])], [], []),
+                wt_proj("beta", [], [wt_bullet("In progress: tweak styles", "ses_bbbb2222", [])], []),
+            ],
+            [
+                wt_session_input("acme", "ses_aaaa1111", 1),
+                wt_session_input("beta", "ses_bbbb2222", 0),
+            ],
+        ),
+        wt_day(
+            "2026-12-22",
+            [
+                wt_proj(
+                    "acme",
+                    [
+                        wt_bullet("Ship billing", "ses_aaaa3333", ["evt_c2"]),
+                        wt_bullet("Fix login", "ses_aaaa4444", ["evt_c3"]),
+                    ],
+                    [],
+                    [],
+                ),
+            ],
+            [
+                wt_session_input("acme", "ses_aaaa3333", 1),
+                wt_session_input("acme", "ses_aaaa4444", 1),
+            ],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.range_start == "2026-12-21"
+    assert report.range_end == "2026-12-27"
+    assert report.timezone == "UTC"
+    assert report.projects.len() == 2
+    assert report.projects[0].project == "acme"
+    assert report.projects[1].project == "beta"
+    let acme = report.projects[0]
+    assert acme.sessions == 3
+    assert acme.commits == 3
+    assert acme.days == 2
+    // Duplicate completed text collapsed, order preserved, evidence kept.
+    assert acme.outcomes.len() == 2
+    assert acme.outcomes[0].text == "Ship billing"
+    assert acme.outcomes[1].text == "Fix login"
+    assert acme.outcomes[0].session_ids.len() == 1 && acme.outcomes[0].session_ids[0] == "ses_aaaa1111"
+    assert acme.outcomes[0].event_ids.len() == 1 && acme.outcomes[0].event_ids[0] == "evt_c1"
+    let beta = report.projects[1]
+    assert beta.sessions == 1
+    assert beta.commits == 0
+    assert beta.days == 1
+    assert beta.outcomes.len() == 0
+    assert report.themes.len() == 2
+    assert report.themes[0] == "acme: 3 session(s), 3 commit(s) across 2 day(s)"
+    assert report.themes[1] == "beta: 1 session(s), 0 commit(s) across 1 day(s)"
+}
+
+test "weekly_ordering_ties_break_by_sessions_then_name" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj("zeta", [wt_bullet("z", "ses_z1", [])], [], []),
+                wt_proj("alpha", [wt_bullet("a", "ses_a1", [])], [], []),
+                wt_proj("beta", [wt_bullet("b1", "ses_b1", []), wt_bullet("b2", "ses_b2", [])], [], []),
+            ],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.projects.len() == 3
+    assert report.projects[0].project == "beta"
+    assert report.projects[1].project == "alpha"
+    assert report.projects[2].project == "zeta"
+}
+
+test "weekly_outcomes_dedupe_and_cap_at_six" {
+    let texts = ["o0", "o1", "o1", "o2", "o3", "o4", "o5", "o6", "o7"]
+    let bullets: Vec<recap.ReportBullet> = []
+    for i in 0..texts.len() {
+        bullets.push(wt_bullet(texts[i], "ses_${i}", []))
+    }
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day("2026-12-21", [wt_proj("acme", bullets, [], [])], []),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    let p = report.projects[0]
+    assert p.outcomes.len() == 6
+    assert p.outcomes[0].text == "o0"
+    assert p.outcomes[1].text == "o1"
+    assert p.outcomes[2].text == "o2"
+    assert p.outcomes[3].text == "o3"
+    assert p.outcomes[4].text == "o4"
+    assert p.outcomes[5].text == "o5"
+    // o1's first occurrence (ses_1) is kept as evidence.
+    assert p.outcomes[1].session_ids.len() == 1 && p.outcomes[1].session_ids[0] == "ses_1"
+}
+
+test "weekly_recurring_blockers_need_two_distinct_days" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [],
+                    [
+                        wt_bullet("Blocked: CI flake", "ses_1", []),
+                        wt_bullet("Blocked: CI flake", "ses_2", []),
+                        wt_bullet("Blocked: one-off", "ses_1", []),
+                        wt_bullet("Open: something", "ses_1", []),
+                    ],
+                ),
+            ],
+            [],
+        ),
+        wt_day(
+            "2026-12-22",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [],
+                    [
+                        wt_bullet("Blocked: CI flake", "ses_3", []),
+                        wt_bullet("Blocked: other", "ses_3", []),
+                    ],
+                ),
+            ],
+            [],
+        ),
+        wt_day(
+            "2026-12-23",
+            [wt_proj("beta", [], [], [wt_bullet("Blocked: other", "ses_4", [])])],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.recurring_blockers.len() == 2
+    assert report.recurring_blockers[0].text == "Blocked: CI flake"
+    assert report.recurring_blockers[0].days == 2
+    assert report.recurring_blockers[1].text == "Blocked: other"
+    assert report.recurring_blockers[1].days == 2
+    // One-off blocker and Open items are not recurring blockers.
+    for b in report.recurring_blockers {
+        assert !b.text.contains("one-off")
+    }
+}
+
+test "weekly_recurring_blocker_normalizes_case_and_sorts_by_days" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [wt_proj("acme", [], [], [wt_bullet("Blocked: Flaky CI", "ses_1", [])])],
+            [],
+        ),
+        wt_day(
+            "2026-12-22",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [],
+                    [
+                        wt_bullet("Blocked: flaky ci", "ses_2", []),
+                        wt_bullet("Blocked: Rare", "ses_2", []),
+                    ],
+                ),
+            ],
+            [],
+        ),
+        wt_day(
+            "2026-12-23",
+            [wt_proj("acme", [], [], [wt_bullet("Blocked: Rare", "ses_3", [])])],
+            [],
+        ),
+        wt_day(
+            "2026-12-24",
+            [wt_proj("acme", [], [], [wt_bullet("Blocked: Rare", "ses_4", [])])],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.recurring_blockers.len() == 2
+    assert report.recurring_blockers[0].text == "Blocked: Rare"
+    assert report.recurring_blockers[0].days == 3
+    assert report.recurring_blockers[1].text == "Blocked: Flaky CI"
+    assert report.recurring_blockers[1].days == 2
+}
+
+test "weekly_next_week_continue_from_last_active_day_and_followups" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [wt_bullet("Uncommitted changes in 1 file", "ses_1", [])],
+                    [wt_bullet("Open: Why does auth fail?", "ses_1", [])],
+                ),
+            ],
+            [],
+        ),
+        wt_day(
+            "2026-12-22",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [wt_bullet("Uncommitted changes in 2 files", "ses_2", [])],
+                    [
+                        wt_bullet("Open: Why does auth fail?", "ses_2", []),
+                        wt_bullet("Blocked: ignored", "ses_2", []),
+                    ],
+                ),
+            ],
+            [],
+        ),
+        wt_day("2026-12-23", [], []),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.next_week.len() == 2
+    assert report.next_week[0].text == "Uncommitted changes in 2 files"
+    assert report.next_week[0].kind == "continue"
+    assert report.next_week[1].text == "Open: Why does auth fail?"
+    assert report.next_week[1].kind == "follow_up"
+}
+
+test "weekly_next_week_caps_at_eight_across_both_kinds" {
+    let continues: Vec<recap.ReportBullet> = []
+    for i in 0..6 {
+        continues.push(wt_bullet("In progress $i", "ses_c$i", []))
+    }
+    let opens: Vec<recap.ReportBullet> = []
+    for i in 0..5 {
+        opens.push(wt_bullet("Open: q$i", "ses_o$i", []))
+    }
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day("2026-12-21", [wt_proj("acme", [], continues, opens)], []),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report.next_week.len() == 8
+    let continue_count: u64 = 0
+    let follow_count: u64 = 0
+    for item in report.next_week {
+        if item.kind == "continue" { continue_count += 1 }
+        if item.kind == "follow_up" { follow_count += 1 }
+    }
+    assert continue_count == 6
+    assert follow_count == 2
+    assert report.next_week[6].text == "Open: q0"
+    assert report.next_week[7].text == "Open: q1"
+}
+
+test "weekly_empty_week_markdown" {
+    let no_days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = []
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", no_days)
+    assert report.projects.len() == 0
+    assert report.themes.len() == 0
+    assert report.recurring_blockers.len() == 0
+    assert report.next_week.len() == 0
+    assert report.markdown == "# Recap — Week 2026-12-21 → 2026-12-27 (UTC)\n\nNo activity recorded for this week.\n"
+    // Trivial day reports with no project bullets are also an empty week.
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [wt_day("2026-12-21", [], [])]
+    let report2 = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert report2.markdown == "# Recap — Week 2026-12-21 → 2026-12-27 (UTC)\n\nNo activity recorded for this week.\n"
+}
+
+test "weekly_markdown_structure_full" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj(
+                    "acme",
+                    [wt_bullet("Ship billing", "ses_aaaa1111", ["evt_c1"])],
+                    [],
+                    [
+                        wt_bullet("Blocked: CI flake", "ses_aaaa1111", []),
+                        wt_bullet("Open: Why does auth fail?", "ses_aaaa1111", []),
+                    ],
+                ),
+                wt_proj("beta", [], [wt_bullet("In progress: tweak styles", "ses_bbbb2222", [])], []),
+            ],
+            [],
+        ),
+        wt_day(
+            "2026-12-22",
+            [
+                wt_proj(
+                    "acme",
+                    [],
+                    [wt_bullet("Uncommitted changes in 1 file", "ses_aaaa3333", [])],
+                    [wt_bullet("Blocked: CI flake", "ses_aaaa3333", [])],
+                ),
+            ],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    let expected = "# Recap — Week 2026-12-21 → 2026-12-27 (UTC)\n\n## Themes\n- acme: 2 session(s), 0 commit(s) across 2 day(s)\n- beta: 1 session(s), 0 commit(s) across 1 day(s)\n\n## Projects\n\n### acme\n- Ship billing [aaaa1111]\n\n### beta\n- (no completed work recorded)\n\n## Recurring blockers\n- Blocked: CI flake (2 days)\n\n## Next week\n- Continue: Uncommitted changes in 1 file\n- Follow up: Open: Why does auth fail?\n"
+    assert report.markdown == expected
+}
+
+test "weekly_markdown_omits_recurring_blockers_when_empty_and_shows_none_next_week" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [wt_proj("acme", [wt_bullet("Ship billing", "ses_aaaa1111", [])], [], [])],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    assert !report.markdown.contains("## Recurring blockers")
+    assert report.markdown.contains("\n## Next week\nNo carry-over items recorded.\n")
+    assert report.markdown.ends_with("No carry-over items recorded.\n")
+}
+
+test "weekly_render_raw_inserts_evidence_under_outcomes_only" {
+    provide { std.sys.Host } {
+        let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+            wt_day(
+                "2026-12-21",
+                [
+                    wt_proj(
+                        "acme",
+                        [wt_bullet("Fix login — committed 1: fix: login", "ses_aaaa1111", ["evt_c1", "evt_missing"])],
+                        [],
+                        [],
+                    ),
+                ],
+                [],
+            ),
+        ]
+        let report = recap.build_week_report("2026-12-21", "2026-12-27", "Asia/Jakarta", days)
+        let events: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        events.insert("evt_c1", wt_mk_event("evt_c1", "git_commit", "fix: login", "2026-12-21T02:30:00Z"))
+        let raw = recap.render_week_raw(report, events)
+        assert raw.contains("- Fix login — committed 1: fix: login [aaaa1111]\n  - [evt_c1] 09:30 git_commit: fix: login\n")
+        // Missing evidence ids are skipped.
+        assert !raw.contains("evt_missing")
+        // Themes and next-week lines never gain evidence lines.
+        assert raw.contains("## Themes\n- acme: 1 session(s)")
+        // Plain render has no evidence lines.
+        assert !recap.render_week_plain(report).contains("  - [")
+        // Invalid timezone falls back to UTC.
+        let report_bad_tz = report.clone()
+        report_bad_tz.timezone = "Not/AZone".clone()
+        let raw_bad = recap.render_week_raw(report_bad_tz, events)
+        assert raw_bad.contains("[evt_c1] 02:30 git_commit: fix: login")
+        // Missing title gets a placeholder.
+        let events_no_title: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        events_no_title.insert("evt_c1", wt_mk_event("evt_c1", "git_commit", "", "2026-12-21T02:30:00Z"))
+        let raw_no_title = recap.render_week_raw(report, events_no_title)
+        assert raw_no_title.contains("git_commit: (no title)")
+    }
+}
+
+test "weekly_filter_week_report_keeps_project_and_rebuilds_markdown" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [
+                wt_proj("acme", [wt_bullet("Ship billing", "ses_aaaa1111", [])], [], []),
+                wt_proj("beta", [wt_bullet("Tweak styles", "ses_bbbb2222", [])], [], []),
+            ],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    recap.filter_week_report(mut report, "ACME")
+    assert report.projects.len() == 1
+    assert report.projects[0].project == "acme"
+    assert report.themes.len() == 1
+    assert report.themes[0] == "acme: 1 session(s), 0 commit(s) across 1 day(s)"
+    assert report.markdown.contains("### acme")
+    assert !report.markdown.contains("### beta")
+    assert report.markdown.contains("- Ship billing [aaaa1111]")
+
+    recap.filter_week_report(mut report, "nope")
+    assert report.projects.len() == 0
+    assert report.themes.len() == 0
+    assert report.markdown == "# Recap — Week 2026-12-21 → 2026-12-27 (UTC)\n\nNo activity recorded for this week.\n"
+}
+
+test "weekly_json_shape_contains_expected_fields" {
+    let days: Vec<(str, recap.DailyReport, Vec<recap.SessionInput>)> = [
+        wt_day(
+            "2026-12-21",
+            [wt_proj("acme", [wt_bullet("Ship billing", "ses_aaaa1111", ["evt_c1"])], [], [])],
+            [],
+        ),
+    ]
+    let report = recap.build_week_report("2026-12-21", "2026-12-27", "UTC", days)
+    let json = recap.render_week_json(report)
+    let v = std.json.Value.parse(json) ?? std.json.Value.Null
+    for key in [
+        "range_start",
+        "range_end",
+        "timezone",
+        "themes",
+        "projects",
+        "recurring_blockers",
+        "next_week",
+        "markdown",
+    ] {
+        assert v.get_view(key) is .Some(_)
+    }
+    let projects = v.get_view("projects") ?? std.json.Value.Null
+    let p0 = projects.at_view(0) ?? std.json.Value.Null
+    let sessions = p0.get_view("sessions") ?? std.json.Value.Null
+    let commits = p0.get_view("commits") ?? std.json.Value.Null
+    let day_count = p0.get_view("days") ?? std.json.Value.Null
+    assert (sessions.as_u64() ?? 0u64) == 1
+    assert (commits.as_u64() ?? 0u64) == 0
+    assert (day_count.as_u64() ?? 0u64) == 1
+}
