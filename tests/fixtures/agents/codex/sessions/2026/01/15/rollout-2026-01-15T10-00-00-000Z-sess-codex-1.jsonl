@@ -1,0 +1,8 @@
+{"timestamp":"2026-01-15T10:00:00.000Z","type":"session_meta","payload":{"id":"sess-codex-1","timestamp":"2026-01-15T10:00:00.000Z","cwd":"/repo/codex-demo","originator":"codex_cli_rs","cli_version":"0.50.0","git":{"branch":"main"}}}
+{"timestamp":"2026-01-15T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add retry logic to the API client"}]}}
+{"timestamp":"2026-01-15T10:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Add retry logic to the API client"}}
+{"timestamp":"2026-01-15T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I'll update src/client.py to retry failed requests."}]}}
+{"timestamp":"2026-01-15T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"pytest -q\"]}","call_id":"call_codex_1"}}
+{"timestamp":"2026-01-15T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_codex_1","output":"3 passed"}}
+{"timestamp":"2026-01-15T10:00:05.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: src/client.py\n@@\n+retry\n*** End Patch","call_id":"call_codex_2"}}
+{"timestamp":"2026-01-16T00:00:05.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Next day followup outside window"}]}}

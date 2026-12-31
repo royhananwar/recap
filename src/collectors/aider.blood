@@ -1,0 +1,457 @@
+namespace recap
+
+//! Aider collector.
+//!
+//! Aider keeps two flat files in the home directory instead of a per-session
+//! store: `~/.aider.chat.history.md` (markdown chat transcripts with
+//! `# aider chat started at ...` headers and `#### user prompt` blocks) and
+//! `~/.aider.input.history` (prompt-toolkit FileHistory entries). Neither file
+//! stores a working directory or a native session id, so chat sessions are
+//! keyed by their start timestamp header (falling back to file mtime) and
+//! prompts from the input history use the synthetic session id `aider-input`.
+
+const AIDER_SOURCE: str = "aider"
+const AIDER_PROMPT_TITLE_MAX: u64 = 200
+const AIDER_ASSIST_TITLE_MAX: u64 = 280
+const AIDER_PATH_TITLE_MAX: u64 = 120
+const AIDER_PAYLOAD_TEXT_MAX: u64 = 2000
+
+struct AiderState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+}
+
+struct AiderPaths {
+    root: str
+    chat: str
+    input: str
+}
+
+/// Collect Aider activity within `[req.start, req.end)`.
+pub fn collect_aider(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let paths = aider_resolve_paths(cfg)
+    let chat_exists = aider_is_file(paths.chat)
+    let input_exists = aider_is_file(paths.input)
+    if !chat_exists && !input_exists {
+        tr.line(AIDER_SOURCE, "store not found (${paths.root})")
+        return recap.empty_outcome()
+    }
+
+    let st = AiderState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+    }
+    let file_count: u64 = 0
+    if chat_exists { file_count += 1 }
+    if input_exists { file_count += 1 }
+    let chat_sessions: u64 = 0
+    if chat_exists {
+        chat_sessions = aider_collect_chat(paths.chat, req, mut st)
+    }
+    let input_entries: u64 = 0
+    if input_exists {
+        let use_input = !chat_exists || chat_sessions == 0
+        if use_input {
+            input_entries = aider_collect_input(paths.input, req, mut st)
+        }
+    }
+
+    aider_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    let msg = "${paths.root}: $file_count file(s), ${chat_sessions} chat session(s), ${input_entries} input prompt(s), $nevents event(s) in window"
+    tr.line(AIDER_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+priv fn aider_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn aider_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+priv fn aider_file_mtime(path: str) -> std.time.Timestamp needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.modified
+        .Err(_) => std.time.Timestamp { ns: 0i64 }
+    }
+}
+
+priv fn aider_resolve_paths(cfg: AgentConfig) -> AiderPaths needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(raw) {
+        let p = recap.expand_tilde(raw)
+        let base = recap.basename(p)
+        let looks_file = aider_is_file(p)
+            || base.ends_with(".md")
+            || base.contains(".aider.input.history")
+            || base.ends_with(".aider.input.history")
+            || base.ends_with(".aider.chat.history.md")
+        if looks_file {
+            let dir0 = std.path.parent(p) ?? ""
+            let dir = if dir0.len() == 0 { p.clone() } else { dir0 }
+            if base.contains("input.history") {
+                let chat = if dir == p { p.clone() } else { std.path.join(dir, ".aider.chat.history.md") }
+                return AiderPaths { root: dir, chat: chat, input: p.clone() }
+            }
+            let input = if dir == p { p.clone() } else { std.path.join(dir, ".aider.input.history") }
+            return AiderPaths { root: dir, chat: p.clone(), input: input }
+        }
+        let chat = std.path.join(p, ".aider.chat.history.md")
+        let input = std.path.join(p, ".aider.input.history")
+        return AiderPaths { root: p, chat: chat, input: input }
+    }
+    let home = recap.home_dir()
+    AiderPaths {
+        root: home.clone(),
+        chat: std.path.join(home, ".aider.chat.history.md"),
+        input: std.path.join(home, ".aider.input.history"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (all private names prefixed `ad_`)
+// ---------------------------------------------------------------------------
+
+priv fn ad_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn ad_new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload builders and event emission
+// ---------------------------------------------------------------------------
+
+priv fn aider_payload_text(session_id: str, file: str, text: str) -> str {
+    let b = ad_new_object()
+    b.push("file", ad_vstr(file))
+    b.push("session_id", ad_vstr(session_id))
+    b.push("text", ad_vstr(text))
+    b.finish().encode()
+}
+
+priv fn aider_emit(
+    mut st: AiderState,
+    session_id: str,
+    file: str,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    kind: str,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "aider|${session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    let event = Event {
+        id: id,
+        source: AIDER_SOURCE,
+        kind: kind.clone(),
+        started_at: recap.format_rfc3339(ts),
+        ended_at: .None,
+        project_id: .None,
+        title: .Some(title.clone()),
+        payload_json: payload_json.clone(),
+        confidence: 0.0,
+        created_at: recap.now_rfc3339(),
+    }
+    st.events.push(event)
+}
+
+priv fn aider_emit_prompt(
+    mut st: AiderState,
+    session_id: str,
+    file: str,
+    ts: std.time.Timestamp,
+    msg_idx: u64,
+    text: str,
+    req: CollectRequest,
+) needs { std.sys.Clock } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return }
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+    let title = recap.clean_title(trimmed, AIDER_PROMPT_TITLE_MAX)
+    let excerpt = recap.truncate_chars(recap.redact_secrets(trimmed), AIDER_PAYLOAD_TEXT_MAX)
+    let payload_json = aider_payload_text(session_id, file, excerpt)
+    aider_emit(mut st, session_id, file, "m${msg_idx}", 0, ts, "prompt", title, payload_json)
+}
+
+priv fn aider_emit_assistant(
+    mut st: AiderState,
+    session_id: str,
+    file: str,
+    ts: std.time.Timestamp,
+    msg_idx: u64,
+    text: str,
+    req: CollectRequest,
+) needs { std.sys.Clock } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return }
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+    let title = recap.clean_title(trimmed, AIDER_ASSIST_TITLE_MAX)
+    let excerpt = recap.truncate_chars(recap.redact_secrets(trimmed), AIDER_PAYLOAD_TEXT_MAX)
+    let payload_json = aider_payload_text(session_id, file, excerpt)
+    aider_emit(mut st, session_id, file, "m${msg_idx}", 0, ts, "assistant_text", title, payload_json)
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp parsing (Aider writes naive local "YYYY-MM-DD HH:MM:SS[.ffffff]")
+// ---------------------------------------------------------------------------
+
+priv fn aider_parse_timestamp(raw: str) -> Option<std.time.Timestamp> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    if s.contains("T") {
+        if recap.parse_rfc3339(s) is .Some(t) { return .Some(t) }
+        if recap.parse_rfc3339("${s}Z") is .Some(t) { return .Some(t) }
+        return .None
+    }
+    let iso = s.replace(" ", "T")
+    if recap.parse_rfc3339("${iso}Z") is .Some(t) { return .Some(t) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Markdown chat history parser
+// ---------------------------------------------------------------------------
+
+priv fn aider_collect_chat(
+    path: str,
+    req: CollectRequest,
+    mut st: AiderState,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let sessions_found: u64 = 0
+    let read_r = try std.sys.Fs.read(path)
+    match read_r {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes)
+            let mtime = aider_file_mtime(path)
+            let lines = text.lines()
+            let session_id = "aider-chat-0"
+            let session_ts = mtime
+            let msg_counter: u64 = 0
+            let pending_prompt = ""
+            let has_prompt = false
+            let assistant_buf = ""
+            let has_assistant = false
+            let saw_content = false
+
+            for line in lines {
+                if line.starts_with("# aider chat started at ") {
+                    if has_prompt {
+                        aider_emit_prompt(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, pending_prompt.clone(), req)
+                        msg_counter += 1
+                        pending_prompt = ""
+                        has_prompt = false
+                    }
+                    if has_assistant {
+                        aider_emit_assistant(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, assistant_buf.clone(), req)
+                        msg_counter += 1
+                        assistant_buf = ""
+                        has_assistant = false
+                    }
+                    sessions_found += 1
+                    let idx = sessions_found - 1
+                    session_id = "aider-chat-${idx}"
+                    let raw_ts = line[24..].trim()
+                    if aider_parse_timestamp(raw_ts) is .Some(t) {
+                        session_ts = t
+                    } else {
+                        session_ts = mtime
+                    }
+                    msg_counter = 0
+                    continue
+                }
+                if line.starts_with("#### ") {
+                    if has_assistant {
+                        aider_emit_assistant(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, assistant_buf.clone(), req)
+                        msg_counter += 1
+                        assistant_buf = ""
+                        has_assistant = false
+                    }
+                    if has_prompt {
+                        pending_prompt.push("\n")
+                        pending_prompt.push(line[5..])
+                    } else {
+                        pending_prompt = line[5..].clone()
+                        has_prompt = true
+                        saw_content = true
+                    }
+                    continue
+                }
+                let trimmed = line.trim()
+                if line.starts_with("> ") || trimmed == ">" {
+                    if has_prompt {
+                        aider_emit_prompt(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, pending_prompt.clone(), req)
+                        msg_counter += 1
+                        pending_prompt = ""
+                        has_prompt = false
+                    }
+                    if has_assistant {
+                        aider_emit_assistant(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, assistant_buf.clone(), req)
+                        msg_counter += 1
+                        assistant_buf = ""
+                        has_assistant = false
+                    }
+                    continue
+                }
+                if has_prompt {
+                    aider_emit_prompt(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, pending_prompt.clone(), req)
+                    msg_counter += 1
+                    pending_prompt = ""
+                    has_prompt = false
+                }
+                if trimmed.len() > 0 || has_assistant {
+                    if has_assistant { assistant_buf.push("\n") }
+                    assistant_buf.push(line)
+                    has_assistant = true
+                    saw_content = true
+                }
+            }
+            if has_prompt {
+                aider_emit_prompt(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, pending_prompt.clone(), req)
+                msg_counter += 1
+            }
+            if has_assistant {
+                aider_emit_assistant(mut st, session_id.clone(), path.clone(), session_ts, msg_counter, assistant_buf.clone(), req)
+            }
+            if sessions_found == 0 && saw_content {
+                sessions_found = 1
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("aider: failed to read $path: $err")
+        }
+    }
+    sessions_found
+}
+
+// ---------------------------------------------------------------------------
+// Input history parser (prompt_toolkit FileHistory: `# <ts>` + `+line` blocks)
+// ---------------------------------------------------------------------------
+
+priv fn aider_collect_input(
+    path: str,
+    req: CollectRequest,
+    mut st: AiderState,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let entries_found: u64 = 0
+    let read_r = try std.sys.Fs.read(path)
+    match read_r {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes)
+            let mtime = aider_file_mtime(path)
+            let lines = text.lines()
+            let current = ""
+            let has_entry = false
+            let entry_ts: Option<std.time.Timestamp> = .None
+            let saw_header = false
+            let entry_idx: u64 = 0
+
+            for line in lines {
+                if line.starts_with("# ") {
+                    if has_entry && current.trim().len() > 0 {
+                        let ts = entry_ts ?? mtime
+                        aider_emit_prompt(mut st, "aider-input", path.clone(), ts, entry_idx, current.clone(), req)
+                        entry_idx += 1
+                        if ts.ns >= req.start.ns && ts.ns < req.end.ns { entries_found += 1 }
+                    }
+                    current = ""
+                    entry_ts = aider_parse_timestamp(line[2..])
+                    has_entry = true
+                    saw_header = true
+                    continue
+                }
+                if !saw_header {
+                    let trimmed = line.trim()
+                    if trimmed.len() == 0 { continue }
+                    if line.starts_with("+") {
+                        aider_emit_prompt(mut st, "aider-input", path.clone(), mtime, entry_idx, line[1..].clone(), req)
+                    } else {
+                        aider_emit_prompt(mut st, "aider-input", path.clone(), mtime, entry_idx, trimmed.clone(), req)
+                    }
+                    entry_idx += 1
+                    if mtime.ns >= req.start.ns && mtime.ns < req.end.ns { entries_found += 1 }
+                    continue
+                }
+                if line.starts_with("+") {
+                    if !has_entry {
+                        current = ""
+                        entry_ts = .None
+                        has_entry = true
+                    }
+                    if current.len() > 0 { current.push("\n") }
+                    current.push(line[1..])
+                    continue
+                }
+                let trimmed = line.trim()
+                if trimmed.len() == 0 { continue }
+                if !has_entry {
+                    current = ""
+                    entry_ts = .None
+                    has_entry = true
+                }
+                if current.len() > 0 { current.push("\n") }
+                current.push(line)
+            }
+            if has_entry && current.trim().len() > 0 {
+                let ts = entry_ts ?? mtime
+                aider_emit_prompt(mut st, "aider-input", path.clone(), ts, entry_idx, current.clone(), req)
+                entry_idx += 1
+                if ts.ns >= req.start.ns && ts.ns < req.end.ns { entries_found += 1 }
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("aider: failed to read $path: $err")
+        }
+    }
+    entries_found
+}
+
+priv fn aider_sort_events(mut events: Vec<Event>) {
+    events.sort_by { (a: Event, b: Event) -> std.Ordering =>
+        if a.started_at < b.started_at { std.Ordering.Less }
+        else if a.started_at > b.started_at { std.Ordering.Greater }
+        else if a.id < b.id { std.Ordering.Less }
+        else if a.id > b.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+}

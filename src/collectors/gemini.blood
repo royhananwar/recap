@@ -1,0 +1,630 @@
+namespace recap
+
+//! Gemini CLI collector.
+//!
+//! Reads `session-*.json` conversation files under
+//! `~/.gemini/tmp/<project-id>/chats/` and maps `<project-id>` back to a
+//! project root via the `.project_root` marker or `~/.gemini/projects.json`.
+
+const GEMINI_SOURCE: str = "gemini"
+const GEMINI_PROMPT_TITLE_MAX: u64 = 200
+const GEMINI_ASSIST_TITLE_MAX: u64 = 280
+const GEMINI_PATH_TITLE_MAX: u64 = 120
+const GEMINI_PAYLOAD_TEXT_MAX: u64 = 2000
+
+struct GeminiState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+}
+
+struct GeminiCtx {
+    session_id: str
+    cwd: Option<str>
+    file: str
+}
+
+/// Collect Gemini CLI events within `[req.start, req.end)`.
+pub fn collect_gemini(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = gemini_root(cfg)
+    let root_is_file = gemini_is_file(root)
+    if !root_is_file && !gemini_is_dir(root) {
+        tr.line(GEMINI_SOURCE, "store not found ($root)")
+        return recap.empty_outcome()
+    }
+
+    let st = GeminiState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+    }
+    let files = Vec.new<str>()
+    if root_is_file {
+        files.push(root.clone())
+    } else {
+        gemini_walk_sessions(root, mut files, mut st)
+    }
+    files.sort()
+    if files.len() == 0 {
+        tr.line(GEMINI_SOURCE, "no sessions found ($root)")
+        return CollectOutcome { events: Vec.new<Event>(), cursor: .None, warnings: st.warnings }
+    }
+    let parsed_count: u64 = 0
+    for path in files {
+        parsed_count += 1
+        gemini_collect_file(root, path, req, mut st)
+    }
+
+    gemini_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    let msg = "$root: ${files.len()} session file(s), $parsed_count parsed, $nevents event(s) in window"
+    tr.line(GEMINI_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and services
+// ---------------------------------------------------------------------------
+
+priv fn gemini_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    std.path.join(recap.home_dir(), ".gemini")
+}
+
+priv fn gemini_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn gemini_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+priv fn gemini_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    match r {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(_) => .None
+    }
+}
+
+priv fn gemini_file_mtime(path: str) -> std.time.Timestamp needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.modified
+        .Err(_) => std.time.Timestamp { ns: 0i64 }
+    }
+}
+
+priv fn gemini_is_session_file(path: str, name: str) -> bool {
+    if !name.ends_with(".json") || name.len() <= 5 { return false }
+    if name.starts_with("session-") { return true }
+    if path.contains("/chats/") { return true }
+    false
+}
+
+priv fn gemini_walk_sessions(dir: str, mut files: Vec<str>, mut st: GeminiState) needs { std.sys.Fs } {
+    let listing = try std.sys.Fs.list(dir)
+    match listing {
+        .Ok(entries) => {
+            for e in entries {
+                let full = std.path.join(dir, e.name)
+                if e.kind == .Dir {
+                    gemini_walk_sessions(full, mut files, mut st)
+                } else if e.kind == .File {
+                    if gemini_is_session_file(full, e.name) {
+                        files.push(full)
+                    }
+                }
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("gemini: skipped unreadable entry: $err")
+        }
+    }
+}
+
+priv fn gemini_file_stem(path: str) -> str {
+    let name = recap.basename(path)
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    if dot is .Some(d) && d > 0 { return name[..d].clone() }
+    name
+}
+
+priv fn gemini_project_dir(path: str) -> str {
+    let chats_dir = std.path.parent(path) ?? ""
+    if chats_dir.len() == 0 { return "" }
+    if recap.basename(chats_dir) == "chats" {
+        let pd = std.path.parent(chats_dir) ?? ""
+        if pd.len() > 0 { return pd }
+        return chats_dir
+    }
+    chats_dir
+}
+
+priv fn gemini_find_mapped_root(v: std.json.Value, hash: str) -> Option<str> {
+    if v.is_object() {
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    let val = values[i]
+                    if k == hash {
+                        if val.as_str() is .Some(s) {
+                            let t = s.trim()
+                            if t.len() > 0 { return .Some(t.clone()) }
+                        }
+                    }
+                    if val.as_str() is .Some(s) {
+                        if s.trim() == hash && k.len() > 0 {
+                            return .Some(k.clone())
+                        }
+                    }
+                    if k == "projects" {
+                        let nested = gemini_find_mapped_root(val, hash)
+                        if nested is .Some(r) { return .Some(r) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn gemini_lookup_projects_json(root: str, hash: str) -> Option<str> needs { std.sys.Fs } {
+    let p = std.path.join(root, "projects.json")
+    let .Some(raw) = gemini_read_text_opt(p) else { return .None }
+    let parsed = try { std.json.Value.parse(raw)? }
+    let .Ok(v) = parsed else { return .None }
+    gemini_find_mapped_root(v, hash)
+}
+
+priv fn gemini_resolve_project_root(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let project_dir = gemini_project_dir(path)
+    if project_dir.len() == 0 { return .None }
+    let hash = recap.basename(project_dir)
+    let marker = std.path.join(project_dir, ".project_root")
+    if gemini_read_text_opt(marker) is .Some(t) {
+        let tt = t.trim()
+        if tt.len() > 0 { return .Some(tt.clone()) }
+    }
+    if gemini_lookup_projects_json(root, hash) is .Some(r) { return .Some(r) }
+    // Probe the global root two levels above `tmp/<id>` when cfg.path points at
+    // a single project directory.
+    let tmp_dir = std.path.parent(project_dir) ?? ""
+    if recap.basename(tmp_dir) == "tmp" {
+        let global = std.path.parent(tmp_dir) ?? ""
+        if global.len() > 0 && global != root {
+            if gemini_lookup_projects_json(global, hash) is .Some(r) { return .Some(r) }
+        }
+    }
+    let root_marker = std.path.join(root, ".project_root")
+    if gemini_read_text_opt(root_marker) is .Some(t) {
+        let tt = t.trim()
+        if tt.len() > 0 { return .Some(tt.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (all private names prefixed `gm_`)
+// ---------------------------------------------------------------------------
+
+priv fn gm_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn gm_new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn gm_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { v.get(key)? }
+    match r {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+priv fn gm_json_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = gm_json_field(v, key) else { return .None }
+    if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn gm_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = gm_json_str(v, key) else { return .None }
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    .Some(t.clone())
+}
+
+priv fn gm_parse_ts_field(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
+    let .Some(s) = gm_json_str(v, key) else { return .None }
+    recap.parse_rfc3339(s)
+}
+
+// ---------------------------------------------------------------------------
+// Payload builders
+// ---------------------------------------------------------------------------
+
+priv fn gm_payload_text(ctx: GeminiCtx, text: str) -> str {
+    let b = gm_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", gm_vstr(c)) }
+    b.push("file", gm_vstr(ctx.file))
+    b.push("session_id", gm_vstr(ctx.session_id))
+    b.push("text", gm_vstr(text))
+    b.finish().encode()
+}
+
+priv fn gm_payload_error(ctx: GeminiCtx, tool: str, error: str) -> str {
+    let b = gm_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", gm_vstr(c)) }
+    b.push("error", gm_vstr(error))
+    b.push("file", gm_vstr(ctx.file))
+    b.push("session_id", gm_vstr(ctx.session_id))
+    b.push("tool", gm_vstr(tool))
+    b.finish().encode()
+}
+
+priv fn gm_payload_file(ctx: GeminiCtx, tool: str, file_path: str) -> str {
+    let b = gm_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", gm_vstr(c)) }
+    b.push("file", gm_vstr(ctx.file))
+    b.push("file_path", gm_vstr(file_path))
+    b.push("session_id", gm_vstr(ctx.session_id))
+    b.push("tool", gm_vstr(tool))
+    b.finish().encode()
+}
+
+priv fn gm_payload_command(ctx: GeminiCtx, tool: str, command: str) -> str {
+    let b = gm_new_object()
+    b.push("command", gm_vstr(command))
+    if ctx.cwd is .Some(c) { b.push("cwd", gm_vstr(c)) }
+    b.push("file", gm_vstr(ctx.file))
+    b.push("session_id", gm_vstr(ctx.session_id))
+    b.push("tool", gm_vstr(tool))
+    b.finish().encode()
+}
+
+priv fn gm_payload_tool_call(ctx: GeminiCtx, tool: str, summary: str) -> str {
+    let b = gm_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", gm_vstr(c)) }
+    b.push("file", gm_vstr(ctx.file))
+    b.push("session_id", gm_vstr(ctx.session_id))
+    b.push("summary", gm_vstr(summary))
+    b.push("tool", gm_vstr(tool))
+    b.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Event emission
+// ---------------------------------------------------------------------------
+
+priv fn gemini_emit(
+    mut st: GeminiState,
+    ctx: GeminiCtx,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    kind: str,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "gemini|${ctx.session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    let event = Event {
+        id: id,
+        source: GEMINI_SOURCE,
+        kind: kind.clone(),
+        started_at: recap.format_rfc3339(ts),
+        ended_at: .None,
+        project_id: .None,
+        title: .Some(title.clone()),
+        payload_json: payload_json.clone(),
+        confidence: 0.0,
+        created_at: recap.now_rfc3339(),
+    }
+    st.events.push(event)
+}
+
+// ---------------------------------------------------------------------------
+// Session parsing
+// ---------------------------------------------------------------------------
+
+priv fn gemini_extract_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return s.clone() }
+    if value.is_array() {
+        let out = ""
+        for i in 0..value.len() {
+            let item = value.at(i) ?? continue
+            let part = gemini_extract_text(item)
+            if part.len() > 0 {
+                if out.len() > 0 { out.push("\n") }
+                out.push(part)
+            }
+        }
+        return out
+    }
+    if value.is_object() {
+        if gm_json_str(value, "text") is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn gemini_message_ts(
+    msg: std.json.Value,
+    start_ts: Option<std.time.Timestamp>,
+    fallback: std.time.Timestamp,
+) -> std.time.Timestamp {
+    if gm_parse_ts_field(msg, "timestamp") is .Some(t) { return t }
+    if gm_parse_ts_field(msg, "time") is .Some(t) { return t }
+    if gm_parse_ts_field(msg, "createdAt") is .Some(t) { return t }
+    if start_ts is .Some(t) { return t }
+    fallback
+}
+
+priv fn gemini_collect_file(
+    root: str,
+    path: str,
+    req: CollectRequest,
+    mut st: GeminiState,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let read_r = try std.sys.Fs.read(path)
+    match read_r {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes)
+            let parsed = try { std.json.Value.parse(text)? }
+            let .Ok(value) = parsed else {
+                st.warnings.push("gemini: failed to parse session JSON $path")
+                return
+            }
+            let stem = gemini_file_stem(path)
+            let session_id = if value.is_object() {
+                gm_nonempty_str(value, "sessionId") ?? stem.clone()
+            } else {
+                stem.clone()
+            }
+            let project_root = if value.is_object() {
+                gemini_session_project_root(root, path, value)
+            } else {
+                gemini_resolve_project_root(root, path)
+            }
+            let start_ts: Option<std.time.Timestamp> = if value.is_object() {
+                if gm_parse_ts_field(value, "startTime") is .Some(t) {
+                    Option.Some(t)
+                } else {
+                    gm_parse_ts_field(value, "startedAt")
+                }
+            } else {
+                Option.None
+            }
+            let mtime = gemini_file_mtime(path)
+            let ctx = GeminiCtx {
+                session_id: session_id.clone(),
+                cwd: project_root,
+                file: path.clone(),
+            }
+            let messages = if value.is_array() {
+                value.clone()
+            } else if value.is_object() {
+                gm_json_field(value, "messages") ?? std.json.Value.Null
+            } else {
+                std.json.Value.Null
+            }
+            if !messages.is_array() {
+                return
+            }
+            for msg_idx in 0..messages.len() {
+                let msg = messages.at(msg_idx) ?? continue
+                gemini_process_message(msg, msg_idx, req, start_ts, mtime, ctx, mut st)
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("gemini: failed to read $path: $err")
+        }
+    }
+}
+
+priv fn gemini_session_project_root(root: str, path: str, value: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    for key in ["projectRoot", "cwd", "project_root", "workspace"] {
+        if gm_nonempty_str(value, key) is .Some(p) { return .Some(p) }
+    }
+    if gm_json_field(value, "directories") is .Some(dirs) {
+        if dirs.is_array() && dirs.len() > 0 {
+            let first = dirs.at(0) ?? std.json.Value.Null
+            if first.as_str() is .Some(s) {
+                let t = s.trim()
+                if t.len() > 0 { return .Some(t.clone()) }
+            }
+        }
+    }
+    gemini_resolve_project_root(root, path)
+}
+
+priv fn gemini_process_message(
+    msg: std.json.Value,
+    msg_idx: u64,
+    req: CollectRequest,
+    start_ts: Option<std.time.Timestamp>,
+    mtime: std.time.Timestamp,
+    ctx: GeminiCtx,
+    mut st: GeminiState,
+) needs { std.sys.Clock } {
+    let msg_type = gm_nonempty_str(msg, "type") ?? gm_nonempty_str(msg, "role") ?? ""
+    let is_user = msg_type == "user"
+    let is_assistant = msg_type == "gemini" || msg_type == "model" || msg_type == "assistant"
+    if !is_user && !is_assistant { return }
+    let ts = gemini_message_ts(msg, start_ts, mtime)
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+    let msg_id = gm_nonempty_str(msg, "id") ?? "L${msg_idx}"
+    let content = gm_json_field(msg, "content") ?? std.json.Value.Null
+    let text = gemini_extract_text(content)
+    if is_user {
+        if text.trim().len() > 0 {
+            let title = recap.clean_title(text, GEMINI_PROMPT_TITLE_MAX)
+            let excerpt = recap.truncate_chars(recap.redact_secrets(text), GEMINI_PAYLOAD_TEXT_MAX)
+            let payload_json = gm_payload_text(ctx, excerpt)
+            gemini_emit(mut st, ctx, msg_id, 0, ts, "prompt", title, payload_json)
+        }
+        return
+    }
+    if text.trim().len() > 0 {
+        let title = recap.clean_title(text, GEMINI_ASSIST_TITLE_MAX)
+        let excerpt = recap.truncate_chars(recap.redact_secrets(text), GEMINI_PAYLOAD_TEXT_MAX)
+        let payload_json = gm_payload_text(ctx, excerpt)
+        gemini_emit(mut st, ctx, msg_id, 0, ts, "assistant_text", title, payload_json)
+    }
+    if gm_json_field(msg, "toolCalls") is .Some(tcs) {
+        if tcs.is_array() {
+            for ti in 0..tcs.len() {
+                let tc = tcs.at(ti) ?? continue
+                gemini_emit_tool_call(tc, msg_id, ti, ts, ctx, mut st)
+            }
+        }
+    }
+}
+
+priv fn gemini_args_str(args: std.json.Value, keys: [str]) -> Option<str> {
+    if !args.is_object() { return .None }
+    for key in keys {
+        if gm_json_field(args, key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let t = s.trim()
+                if t.len() > 0 { return .Some(t.clone()) }
+            }
+            if v.is_array() {
+                let out = ""
+                for i in 0..v.len() {
+                    let item = v.at(i) ?? continue
+                    if item.as_str() is .Some(s) {
+                        if out.len() > 0 { out.push(" ") }
+                        out.push(s)
+                    }
+                }
+                if out.trim().len() > 0 { return .Some(out) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn gemini_args_path(args: std.json.Value) -> Option<str> {
+    gemini_args_str(args, ["file_path", "absolute_path", "path", "target_file", "filename", "file"])
+}
+
+priv fn gemini_result_display(result_val: std.json.Value) -> str {
+    if result_val.is_null() { return "" }
+    let extracted = gemini_extract_text(result_val)
+    if extracted.trim().len() > 0 { return extracted }
+    if result_val.as_str() is .Some(s) { return s.clone() }
+    if result_val.is_object() {
+        if gm_json_field(result_val, "error") is .Some(e) {
+            if e.as_str() is .Some(s) { return s.clone() }
+        }
+    }
+    result_val.encode()
+}
+
+priv fn gemini_emit_tool_call(
+    tc: std.json.Value,
+    msg_id: str,
+    ti: u64,
+    ts: std.time.Timestamp,
+    ctx: GeminiCtx,
+    mut st: GeminiState,
+) needs { std.sys.Clock } {
+    let tool = gm_nonempty_str(tc, "name") ?? "tool"
+    let item_key = "${msg_id}:tool"
+    let status = gm_nonempty_str(tc, "status") ?? ""
+    let result_val = gm_json_field(tc, "result") ?? std.json.Value.Null
+    let error_field = gm_nonempty_str(tc, "error")
+    if status == "error" || error_field is .Some(_) {
+        let error_text = if error_field is .Some(e) {
+            e.clone()
+        } else {
+            gemini_result_display(result_val)
+        }
+        let shown = if error_text.trim().len() > 0 { error_text } else { "Tool error" }
+        let redacted = recap.truncate_chars(recap.redact_secrets(shown), GEMINI_PAYLOAD_TEXT_MAX)
+        let title0 = recap.clean_title(shown, GEMINI_PATH_TITLE_MAX)
+        let title = if title0.trim().len() == 0 { "Tool error" } else { title0 }
+        let payload_json = gm_payload_error(ctx, tool, redacted)
+        gemini_emit(mut st, ctx, item_key, ti, ts, "tool_error", title, payload_json)
+        return
+    }
+    let args = gm_json_field(tc, "args") ?? std.json.Value.Null
+    let lname = std.text.ascii_lower_str(tool)
+    if lname == "read_file" || lname == "read_many_files" || lname == "view_file" || lname == "read" {
+        let path = gemini_args_path(args) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), GEMINI_PAYLOAD_TEXT_MAX)
+        let title = recap.clean_title(path, GEMINI_PATH_TITLE_MAX)
+        let payload_json = gm_payload_file(ctx, tool, redacted)
+        gemini_emit(mut st, ctx, item_key, ti, ts, "file_read", title, payload_json)
+    } else if lname == "write_file" || lname == "replace" || lname == "edit_file" || lname == "write_to_file" || lname == "create_file" || lname == "apply_patch" || lname == "edit" {
+        let path = gemini_args_path(args) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), GEMINI_PAYLOAD_TEXT_MAX)
+        let title = recap.clean_title(path, GEMINI_PATH_TITLE_MAX)
+        let payload_json = gm_payload_file(ctx, tool, redacted)
+        gemini_emit(mut st, ctx, item_key, ti, ts, "file_write", title, payload_json)
+    } else if lname == "run_shell_command" || lname == "shell" || lname == "bash" || lname == "execute_command" {
+        let command = gemini_args_str(args, ["command", "cmd", "command_line"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(command), GEMINI_PAYLOAD_TEXT_MAX)
+        let title = recap.clean_title(command, GEMINI_PATH_TITLE_MAX)
+        if title.trim().len() == 0 { return }
+        let payload_json = gm_payload_command(ctx, tool, redacted)
+        gemini_emit(mut st, ctx, item_key, ti, ts, "command", title, payload_json)
+    } else {
+        let summary_raw = if args.is_null() { "" } else { args.encode() }
+        let summary = recap.clean_title(summary_raw, GEMINI_PATH_TITLE_MAX)
+        let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+            recap.clean_title(tool, GEMINI_PATH_TITLE_MAX)
+        } else {
+            recap.clean_title("$tool $summary", GEMINI_PATH_TITLE_MAX)
+        }
+        let payload_json = gm_payload_tool_call(ctx, tool, summary)
+        gemini_emit(mut st, ctx, item_key, ti, ts, "tool_call", title, payload_json)
+    }
+}
+
+priv fn gemini_sort_events(mut events: Vec<Event>) {
+    events.sort_by { (a: Event, b: Event) -> std.Ordering =>
+        if a.started_at < b.started_at { std.Ordering.Less }
+        else if a.started_at > b.started_at { std.Ordering.Greater }
+        else if a.id < b.id { std.Ordering.Less }
+        else if a.id > b.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+}
