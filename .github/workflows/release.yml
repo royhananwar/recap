@@ -45,8 +45,17 @@ jobs:
           mkdir -p dist
           docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 bash -c '
             set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang curl ca-certificates tar xz-utils git >/dev/null
+            apt-get install -y -qq curl ca-certificates tar xz-utils git sqlite3 gnupg wget >/dev/null
+            # Ubuntu 22.04 ships Clang 14; Blood needs Clang 16+.
+            wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+            . /etc/os-release
+            echo "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-18 main" > /etc/apt/sources.list.d/llvm.list
+            apt-get update -qq
+            apt-get install -y -qq clang-18 lld-18 >/dev/null
+            clang-18 --version | head -1
+            export BLOOD_CC=/usr/bin/clang-18
             curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
             bash /tmp/install-blood.sh
             export PATH="$HOME/.blood/bin:$PATH"
