@@ -1,0 +1,126 @@
+namespace recap
+
+// Sessionization: group chronological project events into work sessions.
+
+/// Group key used for events without a project assignment.
+priv const UNASSIGNED_KEY: str = "__unassigned__"
+
+/// A valid event paired with its parsed timestamps.
+priv struct Parsed {
+    id: str
+    project_id: Option<str>
+    started: std.time.Timestamp
+    ended: std.time.Timestamp
+}
+
+priv struct Group {
+    key: str
+    items: Vec<Parsed>
+}
+
+/// Group events into sessions per project (unassigned events form their own group).
+///
+/// Events are ordered chronologically by parsed `started_at` and `id`; events with
+/// unparseable timestamps are skipped. A new session starts when the next event
+/// begins more than `gap_minutes` after the latest activity end seen so far in the
+/// current session (a gap exactly equal to `gap_minutes` stays in the same session).
+/// Sessions are returned sorted by `started_at` (tie: `id`).
+pub fn sessionize(events: Vec<Event>, gap_minutes: u64) -> Vec<Session> needs { std.sys.Clock } {
+    let parsed: Vec<Parsed> = []
+    for event in events {
+        let .Some(started) = parse_rfc3339(event.started_at) else { continue }
+        let ended = if event.ended_at is .Some(ended_raw) {
+            if parse_rfc3339(ended_raw) is .Some(end) {
+                if end.ns > started.ns { end } else { started }
+            } else {
+                started
+            }
+        } else {
+            started
+        }
+        parsed.push(Parsed {
+            id: event.id.clone(),
+            project_id: event.project_id.clone(),
+            started: started,
+            ended: ended,
+        })
+    }
+    parsed.sort_by { (a: Parsed, b: Parsed) -> std.Ordering =>
+        a.started.ns.cmp(b.started.ns).then(a.id.cmp(b.id))
+    }
+
+    let groups: Vec<Group> = []
+    for item in move parsed {
+        let key = item.project_id.clone() ?? own_text(UNASSIGNED_KEY)
+        let existing: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].key == key {
+                existing = .Some(i)
+                break
+            }
+        }
+        if existing is .Some(idx) {
+            groups[idx].items.push(move item)
+        } else {
+            let items: Vec<Parsed> = []
+            items.push(move item)
+            groups.push(Group { key: key, items: items })
+        }
+    }
+
+    let gap_ns = gap_minutes.to_i64() * 60i64 * 1_000_000_000i64
+    let sessions: Vec<Session> = []
+    for group in groups {
+        if group.items.is_empty() { continue }
+        let start_idx: u64 = 0
+        let max_end: std.time.Timestamp = group.items[0].ended
+        for idx in 1..group.items.len() {
+            let next_started = group.items[idx].started
+            let next_ended = group.items[idx].ended
+            if next_started.ns - max_end.ns > gap_ns {
+                sessions.push(build_session(group.key, group.items, start_idx, idx, max_end))
+                start_idx = idx
+                max_end = next_ended
+            } else if next_ended.ns > max_end.ns {
+                max_end = next_ended
+            }
+        }
+        sessions.push(build_session(group.key, group.items, start_idx, group.items.len(), max_end))
+    }
+
+    sessions.sort_by { (a: Session, b: Session) -> std.Ordering =>
+        a.started_at.cmp(b.started_at).then(a.id.cmp(b.id))
+    }
+    sessions
+}
+
+priv fn build_session(
+    group_key: str,
+    items: [Parsed],
+    start: u64,
+    end: u64,
+    max_end: std.time.Timestamp,
+) -> Session needs { std.sys.Clock } {
+    let first = items[start]
+    let digest = sha256_hex("${first.id}|$group_key")
+    let short = digest[..12]
+    let id = "ses_$short"
+    let project_id: Option<str> = if group_key == UNASSIGNED_KEY {
+        .None
+    } else {
+        .Some(own_text(group_key))
+    }
+    let event_ids: Vec<str> = []
+    for i in start..end {
+        event_ids.push(items[i].id.clone())
+    }
+    Session {
+        id: id,
+        started_at: format_rfc3339(first.started),
+        ended_at: format_rfc3339(max_end),
+        project_id: project_id,
+        summary: .None,
+        created_at: now_rfc3339(),
+        event_ids: event_ids,
+    }
+}

@@ -1,0 +1,288 @@
+namespace recap
+
+priv fn sessionize_fixture_event(
+    id: str,
+    project_id: Option<str>,
+    started_at: str,
+    ended_at: Option<str>,
+) -> Event {
+    Event {
+        id: id.clone(),
+        source: "claude_code",
+        kind: "prompt",
+        started_at: started_at.clone(),
+        ended_at: ended_at.clone(),
+        project_id: project_id.clone(),
+        title: .None,
+        payload_json: "{}",
+        confidence: 0.0,
+        created_at: "2026-12-25T10:00:00Z",
+    }
+}
+
+priv fn sessionize_expected_id(first_event_id: str, group_key: str) -> str {
+    let digest = recap.sha256_hex("$first_event_id|$group_key")
+    let short = digest[..12]
+    "ses_$short"
+}
+
+test "empty_input_returns_no_sessions" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = []
+        assert recap.sessionize(events, 25).is_empty()
+    }
+}
+
+test "gap_equal_to_threshold_stays_in_same_session" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:05:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:30:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2"
+        assert sessions[0].started_at == "2026-12-25T10:00:00Z"
+        assert sessions[0].ended_at == "2026-12-25T10:30:00Z"
+        assert sessions[0].project_id is .Some("proj_a")
+    }
+}
+
+test "gap_below_threshold_stays_in_same_session" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:05:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:29:59Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2"
+    }
+}
+
+test "gap_above_threshold_starts_new_session" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:05:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:30:01Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 2
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1"
+        assert sessions[0].started_at == "2026-12-25T10:00:00Z"
+        assert sessions[0].ended_at == "2026-12-25T10:05:00Z"
+        assert std.text.join(sessions[1].event_ids, ",") == "evt_2"
+        assert sessions[1].started_at == "2026-12-25T10:30:01Z"
+        assert sessions[1].ended_at == "2026-12-25T10:30:01Z"
+        assert sessions[0].id == sessionize_expected_id("evt_1", "proj_a")
+        assert sessions[1].id == sessionize_expected_id("evt_2", "proj_a")
+        assert sessions[0].id != sessions[1].id
+    }
+}
+
+test "gap_measured_from_ended_at_not_started_at" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T11:00:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T11:20:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2"
+        assert sessions[0].ended_at == "2026-12-25T11:20:00Z"
+    }
+}
+
+test "max_end_is_tracked_across_events_in_session" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:10:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:20:00Z", .Some("2026-12-25T11:00:00Z")),
+            sessionize_fixture_event("evt_3", .Some("proj_a"), "2026-12-25T11:20:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2,evt_3"
+        assert sessions[0].ended_at == "2026-12-25T11:20:00Z"
+    }
+}
+
+test "earlier_ended_at_does_not_shrink_max_end" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:30:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:05:00Z", .Some("2026-12-25T10:06:00Z")),
+            sessionize_fixture_event("evt_3", .Some("proj_a"), "2026-12-25T10:55:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2,evt_3"
+        assert sessions[0].ended_at == "2026-12-25T10:55:00Z"
+
+        let events2: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:30:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:05:00Z", .Some("2026-12-25T10:06:00Z")),
+            sessionize_fixture_event("evt_3", .Some("proj_a"), "2026-12-25T10:55:01Z", .None),
+        ]
+        let sessions2 = recap.sessionize(events2, 25)
+        assert sessions2.len() == 2
+        assert std.text.join(sessions2[0].event_ids, ",") == "evt_1,evt_2"
+        assert sessions2[0].ended_at == "2026-12-25T10:30:00Z"
+        assert std.text.join(sessions2[1].event_ids, ",") == "evt_3"
+    }
+}
+
+test "events_from_different_projects_never_merge" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_a1", .Some("proj_a"), "2026-12-25T10:00:00Z", .None),
+            sessionize_fixture_event("evt_b1", .Some("proj_b"), "2026-12-25T10:01:00Z", .None),
+            sessionize_fixture_event("evt_a2", .Some("proj_a"), "2026-12-25T10:02:00Z", .None),
+            sessionize_fixture_event("evt_b2", .Some("proj_b"), "2026-12-25T10:03:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 60)
+        assert sessions.len() == 2
+        assert sessions[0].project_id is .Some("proj_a")
+        assert sessions[1].project_id is .Some("proj_b")
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_a1,evt_a2"
+        assert sessions[0].ended_at == "2026-12-25T10:02:00Z"
+        assert std.text.join(sessions[1].event_ids, ",") == "evt_b1,evt_b2"
+        assert sessions[1].ended_at == "2026-12-25T10:03:00Z"
+    }
+}
+
+test "unassigned_events_group_under_none_project" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .None, "2026-12-25T10:00:00Z", .None),
+            sessionize_fixture_event("evt_2", .None, "2026-12-25T10:10:00Z", .None),
+            sessionize_fixture_event("evt_3", .Some("proj_a"), "2026-12-25T10:05:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 2
+        assert sessions[0].project_id is .None
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2"
+        assert sessions[0].id == sessionize_expected_id("evt_1", "__unassigned__")
+        assert sessions[0].started_at == "2026-12-25T10:00:00Z"
+        assert sessions[0].ended_at == "2026-12-25T10:10:00Z"
+        assert sessions[1].project_id is .Some("proj_a")
+        assert std.text.join(sessions[1].event_ids, ",") == "evt_3"
+    }
+}
+
+test "shuffled_input_is_sorted_chronologically" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_3", .Some("proj_a"), "2026-12-25T10:30:00Z", .None),
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .None),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:10:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2,evt_3"
+        assert sessions[0].id == sessionize_expected_id("evt_1", "proj_a")
+        assert sessions[0].started_at == "2026-12-25T10:00:00Z"
+    }
+}
+
+test "sessions_are_sorted_by_started_at" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_b", .Some("proj_b"), "2026-12-25T10:00:00Z", .None),
+            sessionize_fixture_event("evt_a", .Some("proj_a"), "2026-12-25T09:00:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 2
+        assert sessions[0].project_id is .Some("proj_a")
+        assert sessions[1].project_id is .Some("proj_b")
+        let sorted = true
+        for i in 1..sessions.len() {
+            let a = sessions[i - 1]
+            let b = sessions[i]
+            if a.started_at > b.started_at {
+                sorted = false
+            } else if a.started_at == b.started_at && a.id > b.id {
+                sorted = false
+            }
+        }
+        assert sorted
+    }
+}
+
+test "same_started_at_breaks_ties_by_event_id" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_z", .Some("proj_a"), "2026-12-25T10:00:00Z", .None),
+            sessionize_fixture_event("evt_a", .Some("proj_a"), "2026-12-25T10:00:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_a,evt_z"
+        assert sessions[0].id == sessionize_expected_id("evt_a", "proj_a")
+    }
+}
+
+test "timestamps_are_normalized_to_utc" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T17:00:00+07:00", .Some("2026-12-25T17:10:00+07:00")),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert sessions[0].started_at == "2026-12-25T10:00:00Z"
+        assert sessions[0].ended_at == "2026-12-25T10:10:00Z"
+    }
+}
+
+test "sessions_have_shape_defaults_and_valid_created_at" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T10:05:00Z")),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        let session = sessions[0]
+        assert session.id.starts_with("ses_")
+        assert session.id.len() == 4 + 12
+        assert session.summary is .None
+        assert recap.parse_rfc3339(session.created_at).is_some()
+        assert recap.parse_rfc3339(session.started_at).is_some()
+        assert recap.parse_rfc3339(session.ended_at).is_some()
+        assert session.ended_at >= session.started_at
+    }
+}
+
+test "invalid_timestamps_are_skipped" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_bad", .Some("proj_a"), "not-a-timestamp", .None),
+            sessionize_fixture_event("evt_good", .Some("proj_a"), "2026-12-25T10:00:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_good"
+    }
+}
+
+test "unparseable_ended_at_falls_back_to_started_at" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("garbage")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:20:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert std.text.join(sessions[0].event_ids, ",") == "evt_1,evt_2"
+    }
+}
+
+test "ended_at_before_started_at_is_ignored" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<recap.Event> = [
+            sessionize_fixture_event("evt_1", .Some("proj_a"), "2026-12-25T10:00:00Z", .Some("2026-12-25T09:00:00Z")),
+            sessionize_fixture_event("evt_2", .Some("proj_a"), "2026-12-25T10:20:00Z", .None),
+        ]
+        let sessions = recap.sessionize(events, 25)
+        assert sessions.len() == 1
+        assert sessions[0].ended_at == "2026-12-25T10:20:00Z"
+    }
+}
