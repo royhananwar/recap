@@ -6,9 +6,25 @@ pub fn day_run(
     date: std.time.Date,
     opts: QueryOpts,
     tr: Trace,
-) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+) -> () needs {
+    sql.Db,
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { AppError } {
     let win = recap.local_day_window(date, cfg.clone())?
-    let built = recap.build_day_report(cfg.clone(), win.clone(), tr, opts.project.clone())?
+    let built = recap.build_day_report(
+        cfg.clone(),
+        win.clone(),
+        tr,
+        opts.project.clone(),
+        opts.no_llm,
+    )?
     let report = built.0
     let events = built.1
     let warnings = built.2
