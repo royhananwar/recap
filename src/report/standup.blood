@@ -1,0 +1,225 @@
+namespace recap
+
+// Standup report model + pure builders and plain/raw/JSON renderers.
+// Pure port of the report parts of commands/standup.rs (collection and DB
+// access stay in commands/standup.blood).
+
+/// One day of a standup: its date and the day's per-project report sections.
+@derive(std.Json, Show, Default)
+pub struct DaySection {
+    pub date: str
+    pub projects: Vec<ProjectReport>
+}
+
+/// A `Blocked:` / `Open:` loose end surfaced in the standup blockers list.
+@derive(std.Json, Show, Default)
+pub struct BlockerItem {
+    pub project: str
+    pub text: str
+    pub session_ids: Vec<str>
+    pub event_ids: Vec<str>
+}
+
+/// The standup report model (`--json` output).
+@derive(std.Json, Show, Default)
+pub struct StandupReport {
+    pub date: str
+    pub timezone: str
+    pub yesterday: DaySection
+    pub today: DaySection
+    pub blockers: Vec<BlockerItem>
+}
+
+/// `(yesterday, today)` for a given local today date.
+pub fn standup_dates(today: std.time.Date) -> Option<(std.time.Date, std.time.Date)> {
+    let yest = std.time.add_days_checked(today, -1i64)
+    if yest is .Some(y) { .Some((y, today)) } else { .None }
+}
+
+/// Build a standup report from already-summarized day project sections.
+/// `date` is today's local date; the today section and report date share it.
+pub fn build_standup_report(
+    date: str,
+    yesterday_date: str,
+    timezone: str,
+    yesterday_projects: Vec<ProjectReport>,
+    today_projects: Vec<ProjectReport>,
+) -> StandupReport {
+    let yesterday = DaySection {
+        date: own_text(yesterday_date)
+        projects: yesterday_projects.clone()
+    }
+    let today = DaySection {
+        date: own_text(date)
+        projects: today_projects.clone()
+    }
+    let blockers = collect_blockers(yesterday, today)
+    StandupReport {
+        date: own_text(date)
+        timezone: own_text(timezone)
+        yesterday: yesterday
+        today: today
+        blockers: blockers
+    }
+}
+
+/// Bullets shown for a project in a day section: completed first; when none,
+/// fall back to in-progress, then loose ends (so blocked-only projects show).
+priv fn su_section_bullets(p: ProjectReport) -> Vec<ReportBullet> {
+    if p.completed.len() > 0 {
+        p.completed.clone()
+    } else if p.in_progress.len() > 0 {
+        p.in_progress.clone()
+    } else {
+        p.loose_ends.clone()
+    }
+}
+
+/// All `Blocked:` / `Open:` loose ends from yesterday then today, in day and
+/// project order.
+pub fn collect_blockers(yesterday: DaySection, today: DaySection) -> Vec<BlockerItem> {
+    let out: Vec<BlockerItem> = []
+    for p in yesterday.projects {
+        for b in p.loose_ends {
+            if b.text.starts_with("Blocked:") || b.text.starts_with("Open:") {
+                out.push(BlockerItem {
+                    project: p.project.clone()
+                    text: b.text.clone()
+                    session_ids: b.session_ids.clone()
+                    event_ids: b.event_ids.clone()
+                })
+            }
+        }
+    }
+    for p in today.projects {
+        for b in p.loose_ends {
+            if b.text.starts_with("Blocked:") || b.text.starts_with("Open:") {
+                out.push(BlockerItem {
+                    project: p.project.clone()
+                    text: b.text.clone()
+                    session_ids: b.session_ids.clone()
+                    event_ids: b.event_ids.clone()
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn su_project_heading(name: str) -> str {
+    let clean = recap.one_line(redact_secrets_safe(name))
+    if clean.len() == 0 { "Unassigned".clone() } else { clean }
+}
+
+priv fn su_bullet_line(b: ReportBullet) -> str {
+    if b.session_ids.len() == 0 {
+        return "- ${b.text}"
+    }
+    let ids: Vec<str> = []
+    for id in b.session_ids {
+        ids.push("[${recap.short_id(id)}]")
+    }
+    let joined = std.text.join(ids, " ")
+    "- ${b.text} $joined"
+}
+
+priv fn su_blocker_line(b: BlockerItem) -> str {
+    let line = "- [${su_project_heading(b.project)}] ${b.text}"
+    for id in b.session_ids {
+        line.push(" [${recap.short_id(id)}]")
+    }
+    line
+}
+
+priv fn su_push_evidence(
+    mut out: str,
+    event_ids: Vec<str>,
+    events: Map<str, Event>,
+    tz: time.TimeZone,
+) {
+    for id in event_ids {
+        if events.get_cloned(id) is .Some(ev) {
+            let title = ""
+            if ev.title is .Some(t) {
+                let s = recap.one_line(redact_secrets_safe(t))
+                if s.len() > 0 { title = s }
+            }
+            if title.len() == 0 { title = "(no title)".clone() }
+            let ts = recap.local_hhmm(ev.started_at, tz)
+            out.push("  - [${ev.id}] $ts ${ev.kind}: $title\n")
+        }
+    }
+}
+
+priv fn su_render_section(
+    mut out: str,
+    label: str,
+    section: DaySection,
+    events: Map<str, Event>,
+    raw: bool,
+    tz: time.TimeZone,
+) {
+    out.push("\n## $label — ${section.date}\n")
+    let wrote_any = false
+    for p in section.projects {
+        let bullets = su_section_bullets(p)
+        if bullets.len() == 0 { continue }
+        wrote_any = true
+        out.push("\n### ${su_project_heading(p.project)}\n")
+        for b in bullets {
+            out.push(su_bullet_line(b))
+            out.push("\n")
+            if raw {
+                su_push_evidence(mut out, b.event_ids, events, tz)
+            }
+        }
+    }
+    if !wrote_any {
+        out.push("\nNo activity recorded.\n")
+    }
+}
+
+/// Render the standup markdown, optionally appending evidence lines under each
+/// bullet line (`--raw`).
+priv fn su_render(
+    report: StandupReport,
+    events: Map<str, Event>,
+    raw: bool,
+    tz: time.TimeZone,
+) -> str {
+    let out = "# Standup — ${report.date} (${report.timezone})\n"
+    su_render_section(mut out, "Yesterday", report.yesterday, events, raw, tz)
+    su_render_section(mut out, "Today", report.today, events, raw, tz)
+
+    out.push("\n## Blockers\n")
+    if report.blockers.len() == 0 {
+        out.push("No blockers recorded.\n")
+    } else {
+        for b in report.blockers {
+            out.push(su_blocker_line(b))
+            out.push("\n")
+            if raw {
+                su_push_evidence(mut out, b.event_ids, events, tz)
+            }
+        }
+    }
+
+    out
+}
+
+pub fn render_standup_plain(report: StandupReport) -> str {
+    let no_events: Map<str, Event> = Map.new<str, Event>()
+    su_render(report, no_events, false, time.TimeZone.utc())
+}
+
+pub fn render_standup_raw(report: StandupReport, events: Map<str, Event>) -> str needs { std.sys.Fs } {
+    let tz = recap.parse_tz(report.timezone) ?? time.TimeZone.utc()
+    su_render(report, events, true, tz)
+}
+
+/// Pretty JSON matching `serde_json::to_string_pretty(&report)` field order
+/// (no trailing newline; callers print it with a newline).
+pub fn render_standup_json(report: StandupReport) -> str {
+    let compact = std.json.encode(report)
+    std.json.format_pretty(compact) ?? compact
+}
