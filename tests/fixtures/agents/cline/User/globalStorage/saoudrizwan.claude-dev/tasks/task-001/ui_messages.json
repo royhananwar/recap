@@ -1,0 +1,56 @@
+[
+ {
+  "ts": 1768471200000,
+  "type": "say",
+  "say": "task",
+  "text": "Fix login bug"
+ },
+ {
+  "ts": 1768471201000,
+  "type": "say",
+  "say": "text",
+  "text": "I'll read the login file."
+ },
+ {
+  "ts": 1768471202000,
+  "type": "say",
+  "say": "tool",
+  "text": "{\"tool\": \"readFile\", \"path\": \"/Users/demo/projects/app/src/login.ts\"}"
+ },
+ {
+  "ts": 1768471203000,
+  "type": "say",
+  "say": "command",
+  "text": "{\"command\": \"npm test\"}"
+ },
+ {
+  "ts": 1768471204000,
+  "type": "say",
+  "say": "error",
+  "text": "Tests failed"
+ },
+ {
+  "ts": 1768471205000,
+  "type": "say",
+  "say": "text",
+  "text": "Fixed the bug."
+ },
+ {
+  "ts": 1768471206000,
+  "type": "say",
+  "say": "user_feedback",
+  "text": "Add a regression test"
+ },
+ {
+  "ts": 1768471207000,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Done"
+ },
+ {
+  "ts": 1768557600000,
+  "type": "say",
+  "say": "task",
+  "text": "Tomorrow task"
+ }
+]

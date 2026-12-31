@@ -1,0 +1,156 @@
+namespace recap
+
+priv fn clnt_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn clnt_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn clnt_fixture_root() -> str {
+    "tests/fixtures/agents/cline/User"
+}
+
+priv fn clnt_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn clnt_pstr(ev: Event, key: str) -> str {
+    let p = clnt_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn clnt_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn clnt_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+test "cline fixture parses ui messages and api history fallback" {
+    provide { std.sys.Host } {
+        let root = clnt_fixture_root()
+        let out = recap.collect_cline(clnt_cfg(root), clnt_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 12
+        assert out.cursor is .Some(_)
+
+        let prompts = clnt_by_kind(out.events, "prompt")
+        assert prompts.len() == 3
+        assert clnt_title_of(prompts[0]) == "Fix login bug"
+        assert clnt_pstr(prompts[0], "session_id") == "task-001"
+        assert clnt_pstr(prompts[0], "cwd") == "/Users/demo/projects/app"
+        assert clnt_title_of(prompts[1]) == "Add a regression test"
+        assert clnt_title_of(prompts[2]) == "Refactor the config loader"
+        assert clnt_pstr(prompts[2], "session_id") == "task-roo-001"
+        assert clnt_pstr(prompts[2], "cwd") == "/Users/demo/projects/roo-app"
+
+        let texts = clnt_by_kind(out.events, "assistant_text")
+        assert texts.len() == 4
+        assert clnt_title_of(texts[0]) == "I'll read the login file."
+        assert clnt_title_of(texts[1]) == "Fixed the bug."
+        assert clnt_title_of(texts[2]) == "Done"
+        assert clnt_title_of(texts[3]) == "I'll update config.ts."
+
+        let reads = clnt_by_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert clnt_title_of(reads[0]) == "/Users/demo/projects/app/src/login.ts"
+        assert clnt_pstr(reads[0], "tool") == "readFile"
+
+        let writes = clnt_by_kind(out.events, "file_write")
+        assert writes.len() == 1
+        assert clnt_title_of(writes[0]) == "/Users/demo/projects/roo-app/src/config.ts"
+        assert clnt_pstr(writes[0], "tool") == "writeToFile"
+
+        let cmds = clnt_by_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert clnt_title_of(cmds[0]) == "npm test"
+        assert clnt_pstr(cmds[0], "command") == "npm test"
+
+        let errs = clnt_by_kind(out.events, "tool_error")
+        assert errs.len() == 2
+        assert clnt_title_of(errs[0]) == "Tests failed"
+        assert clnt_title_of(errs[1]) == "write failed"
+
+        for ev in out.events {
+            assert ev.source == "cline"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ev.started_at.starts_with("2026-01-15T")
+            assert clnt_title_of(ev) != "Tomorrow task"
+        }
+
+        let expected_hash = recap.sha256_hex("cline|task-001|ui-0|0")
+        assert prompts[0].id == "evt_${expected_hash[..16].clone()}"
+        let out2 = recap.collect_cline(clnt_cfg(root), clnt_window(), recap.Trace.off())?
+        assert out2.events.len() == 12
+        assert out2.events[0].id == out.events[0].id
+    }
+}
+
+test "cline missing store is a quiet skip with trace" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cline-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-such-user")
+        let out = recap.collect_cline(clnt_cfg(missing), clnt_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "cline: store not found ($missing)\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_cline(clnt_cfg(missing), clnt_window(), recap.Trace.off())?
+        assert out2.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "cline empty store traces no sessions found" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cline-empty")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let tdir = std.path.join(root, "tasks")
+        std.sys.Fs.make_dir_all(tdir)?
+        let out = recap.collect_cline(clnt_cfg(tdir), clnt_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "cline: no sessions found ($tdir)\n"
+    }
+}
+
+test "cline trace line reports tasks and events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = clnt_fixture_root()
+        let out = recap.collect_cline(clnt_cfg(root), clnt_window(), recap.Trace.on())?
+        assert out.events.len() == 12
+        assert std.sys.Stdio.Capture.stderr_text()? == "cline: $root: 2 task(s), 12 event(s) in window\n"
+    }
+}
+
+test "cline redacts secrets in ui prompt text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cline-redact")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let task = std.path.join(root, "tasks/t1")
+        std.sys.Fs.make_dir_all(task)?
+        let ui = r#"[{"ts":1768471200000,"type":"say","say":"task","text":"Use token ghp_abcdefghijklmnopqrstuvwxyz123456 now"}]"#
+        std.sys.Fs.write(std.path.join(task, "ui_messages.json"), std.bytes.of_str(ui))?
+        let out = recap.collect_cline(clnt_cfg(root), clnt_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert !out.events[0].payload_json.contains("ghp_abcdefghijklmnopqrstuvwxyz123456")
+        assert clnt_title_of(out.events[0]) == "Use token [REDACTED] now"
+    }
+}

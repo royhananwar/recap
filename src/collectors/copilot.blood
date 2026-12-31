@@ -1,0 +1,666 @@
+namespace recap
+
+//! GitHub Copilot CLI session collector.
+//!
+//! Reads `~/.copilot/session-state/<session-id>/events.jsonl` (and the legacy
+//! flat `~/.copilot/session-state/<session-id>.jsonl` layout) plus each
+//! session's `workspace.yaml` for project metadata.
+
+priv const CP_SOURCE: str = "copilot"
+priv const CP_TITLE_MAX: u64 = 200
+priv const CP_ASSISTANT_TITLE_MAX: u64 = 280
+priv const CP_TOOL_TITLE_MAX: u64 = 120
+priv const CP_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const CP_WARNINGS_MAX: u64 = 50
+
+priv struct CpState {
+    events: Vec<Event>
+    seen: Set<str>
+    tool_seen: Set<str>
+    warnings: Vec<str>
+}
+
+priv struct CpSessionMeta {
+    session_id: str
+    cwd: Option<str>
+    git_root: Option<str>
+    branch: Option<str>
+    file: str
+}
+
+/// Collect GitHub Copilot CLI events within `[req.start, req.end)`.
+pub fn collect_copilot(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = cp_resolve_root(cfg)
+    if !cp_is_dir(root) {
+        tr.line(CP_SOURCE, "store not found ($root)")
+        return recap.empty_outcome()
+    }
+    let entries_r = try std.sys.Fs.list(root)
+    let entries = match entries_r {
+        .Ok(v) => v
+        .Err(_) => {
+            tr.line(CP_SOURCE, "store not found ($root)")
+            return recap.empty_outcome()
+        }
+    }
+
+    let names = Vec.new<str>()
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    cp_sort_names(mut names)
+
+    let st = CpState {
+        events: Vec.new<Event>()
+        seen: Set.new<str>()
+        tool_seen: Set.new<str>()
+        warnings: Vec.new<str>()
+    }
+    let sessions: u64 = 0
+    for name in names {
+        if name.starts_with(".") { continue }
+        let full = std.path.join(root, name)
+        if cp_is_dir(full) {
+            let events_path = std.path.join(full, "events.jsonl")
+            if cp_is_file(events_path) {
+                let ws_path = std.path.join(full, "workspace.yaml")
+                let ws = cp_read_workspace(ws_path)
+                let sid = if ws.session_id is .Some(wsid) { wsid } else { cp_strip_suffix(name, "") }
+                let meta = CpSessionMeta {
+                    session_id: sid
+                    cwd: ws.cwd
+                    git_root: ws.git_root
+                    branch: ws.branch
+                    file: events_path.clone()
+                }
+                sessions += 1
+                cp_collect_file(events_path, meta, req, mut st)
+            }
+        } else if name.ends_with(".jsonl") && name.len() > 6 {
+            let stem = cp_stem_jsonl(name)
+            let meta = CpSessionMeta {
+                session_id: stem
+                cwd: .None
+                git_root: .None
+                branch: .None
+                file: full.clone()
+            }
+            sessions += 1
+            cp_collect_file(full, meta, req, mut st)
+        }
+    }
+
+    if sessions == 0 {
+        tr.line(CP_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    cp_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    tr.line(CP_SOURCE, "$root: $sessions session(s), $nevents event(s) in window")
+    CollectOutcome {
+        events: st.events
+        cursor: cursor
+        warnings: st.warnings
+    }
+}
+
+priv fn cp_resolve_root(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    if std.sys.Env.var("COPILOT_HOME") is .Some(dir) {
+        if dir.len() > 0 {
+            let expanded = recap.expand_tilde(dir)
+            let child = std.path.join(expanded, "session-state")
+            if cp_is_dir(child) { return child }
+            return expanded
+        }
+    }
+    std.path.join(recap.home_dir(), ".copilot/session-state")
+}
+
+priv fn cp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cp_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn cp_sort_names(mut names: Vec<str>) {
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(names[j - 1], names[j]) is .Less | .Equal { break }
+            names.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cp_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            if cmp is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cp_strip_suffix(name: str, suffix: str) -> str {
+    if suffix.len() > 0 && name.ends_with(suffix) && name.len() > suffix.len() {
+        return recap.own_text(name[..name.len() - suffix.len()])
+    }
+    recap.own_text(name)
+}
+
+priv fn cp_stem_jsonl(name: str) -> str {
+    if name.ends_with(".jsonl") && name.len() > 6 {
+        recap.own_text(name[..name.len() - 6])
+    } else {
+        recap.own_text(name)
+    }
+}
+
+priv struct CpWorkspace {
+    session_id: Option<str>
+    cwd: Option<str>
+    git_root: Option<str>
+    branch: Option<str>
+}
+
+priv fn cp_read_workspace(path: str) -> CpWorkspace needs { std.sys.Fs } {
+    let empty = CpWorkspace { session_id: .None, cwd: .None, git_root: .None, branch: .None }
+    if !cp_is_file(path) { return empty }
+    let r = try std.sys.Fs.read(path)
+    let bytes = match r {
+        .Ok(b) => b
+        .Err(_) => return empty
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let ws = CpWorkspace { session_id: .None, cwd: .None, git_root: .None, branch: .None }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        let idx = try { t.find(":")? }
+        let .Ok(colon) = idx else { continue }
+        let key = t[..colon].trim()
+        let val = cp_unquote(t[colon + 1..].trim())
+        if key == "id" {
+            if val.len() > 0 { ws.session_id = .Some(val) }
+        } else if key == "cwd" {
+            if val.len() > 0 { ws.cwd = .Some(val) }
+        } else if key == "git_root" {
+            if val.len() > 0 { ws.git_root = .Some(val) }
+        } else if key == "branch" {
+            if val.len() > 0 { ws.branch = .Some(val) }
+        }
+    }
+    ws
+}
+
+priv fn cp_unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2 {
+        let a = s.byte(0)
+        let b = s.byte(n - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return recap.own_text(s[1..n - 1])
+        }
+    }
+    recap.own_text(s)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_jstr(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn cp_jnonempty(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cp_jstr(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(recap.own_text(s))
+}
+
+priv fn cp_field_view(v: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+priv fn cp_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cp_vopt(o: Option<str>) -> std.json.Value {
+    if o is .Some(s) {
+        std.json.Value.Str { value: s.clone() }
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn cp_new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>()
+        values: std.buf.new<std.json.Value>()
+    }
+}
+
+priv fn cp_parse_ts(v: view std.json.Value) -> Option<std.time.Timestamp> {
+    if v.as_str() is .Some(s) {
+        return recap.parse_rfc3339(s)
+    }
+    if v.as_i64() is .Some(ms) {
+        if ms > 9_223_372_036_854i64 || ms < -9_223_372_036_854i64 { return .None }
+        return .Some(std.time.Timestamp { ns: ms * 1_000_000i64 })
+    }
+    if v.as_u64() is .Some(ms) {
+        if ms > 9_223_372_036_854u64 { return .None }
+        return .Some(std.time.Timestamp { ns: ms.to_i64() * 1_000_000i64 })
+    }
+    .None
+}
+
+priv fn cp_warn(mut st: CpState, msg: str) {
+    if st.warnings.len() < CP_WARNINGS_MAX {
+        st.warnings.push(msg.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transcript parsing
+// ---------------------------------------------------------------------------
+
+priv fn cp_collect_file(path: str, meta: CpSessionMeta, req: CollectRequest, mut st: CpState) needs { std.sys.Fs, std.sys.Clock } {
+    let read_r = try std.sys.Fs.read(path)
+    let bytes = match read_r {
+        .Ok(b) => b
+        .Err(_) => {
+            cp_warn(mut st, "copilot: failed to read $path")
+            return
+        }
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = text.lines()
+    let malformed: u64 = 0
+    for line_idx in 0..lines.len() {
+        let trimmed = lines[line_idx].trim()
+        if trimmed.len() == 0 { continue }
+        let parsed = try { std.json.Value.parse(trimmed)? }
+        let .Ok(value) = parsed else {
+            malformed += 1
+            continue
+        }
+        cp_process_line(value, line_idx, meta, req, mut st)
+    }
+    if malformed > 0 {
+        cp_warn(mut st, "copilot: skipped $malformed malformed line(s) in $path")
+    }
+}
+
+priv fn cp_process_line(
+    value: std.json.Value,
+    line_idx: u64,
+    meta: CpSessionMeta,
+    req: CollectRequest,
+    mut st: CpState,
+) needs { std.sys.Clock } {
+    let .Some(typ) = cp_jstr(value, "type") else { return }
+    let .Some(ts_v) = cp_field_view(value, "timestamp") else { return }
+    let .Some(ts) = cp_parse_ts(ts_v) else { return }
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+
+    let item_key = cp_jnonempty(value, "id") ?? "L${line_idx}"
+    let .Some(data) = cp_field_view(value, "data") else { return }
+
+    if typ == "user.message" {
+        let text = cp_or(cp_jnonempty(data, "content"), cp_jnonempty(data, "prompt")) ?? ""
+        if text.trim().len() > 0 {
+            cp_emit_prompt(meta, item_key, 0, ts, text, mut st)
+        }
+    } else if typ == "assistant.message" {
+        let text = cp_jstr(data, "content") ?? ""
+        if text.trim().len() > 0 {
+            cp_emit_assistant(meta, item_key, 0, ts, text, mut st)
+        }
+        if data.get_view("toolRequests") is .Some(treqs) {
+            if treqs.is_array() {
+                for idx in 0..treqs.len() {
+                    let .Some(tr) = treqs.at_view(idx) else { continue }
+                    let tool_call_id = cp_or(cp_jnonempty(tr, "toolCallId"), cp_jnonempty(tr, "id"))
+                    if tool_call_id is .Some(tcid) {
+                        let _ = st.tool_seen.insert(tcid.clone())
+                    }
+                    let name = cp_or(cp_jnonempty(tr, "name"), cp_jnonempty(tr, "toolName")) ?? "tool"
+                    let args: CpToolArgs = if tr.get_view("arguments") is .Some(av) {
+                        cp_tool_args(av)
+                    } else if tr.get_view("input") is .Some(iv) {
+                        cp_tool_args(iv)
+                    } else {
+                        CpToolArgs { path: .None, command: .None, summary: "" }
+                    }
+                    cp_emit_tool(meta, item_key, idx + 1, ts, name, args, tool_call_id, mut st)
+                }
+            }
+        }
+    } else if typ == "tool.execution_start" {
+        let tool_call_id = cp_jnonempty(data, "toolCallId")
+        if tool_call_id is .Some(tcid) {
+            if st.tool_seen.contains(tcid.clone()) { return }
+            let _ = st.tool_seen.insert(tcid.clone())
+        }
+        let name = cp_or(cp_jnonempty(data, "toolName"), cp_jnonempty(data, "name")) ?? "tool"
+        let args: CpToolArgs = if data.get_view("arguments") is .Some(av) {
+            cp_tool_args(av)
+        } else {
+            CpToolArgs { path: .None, command: .None, summary: "" }
+        }
+        cp_emit_tool(meta, item_key, 0, ts, name, args, tool_call_id, mut st)
+    } else if typ == "tool.execution_complete" {
+        let success = cp_bool_field(data, "success", true)
+        let err_text = cp_tool_complete_error(data)
+        if !success || err_text.len() > 0 {
+            let text = if err_text.len() > 0 { err_text } else { "tool failed" }
+            cp_emit_error(meta, item_key, 0, ts, text, cp_jnonempty(data, "toolCallId"), mut st)
+        }
+    }
+}
+
+priv fn cp_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(x) => .Some(x.clone())
+        .None => match b {
+            .Some(y) => .Some(y.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn cp_bool_field(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    x.as_bool() ?? fallback
+}
+
+priv fn cp_tool_complete_error(data: view std.json.Value) -> str {
+    if data.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let s = cp_value_text(ev)
+            if s.trim().len() > 0 { return s }
+        }
+    }
+    if data.get_view("result") is .Some(rv) {
+        if rv.is_object() {
+            if rv.get_view("error") is .Some(ev) {
+                if !ev.is_null() {
+                    let s = cp_value_text(ev)
+                    if s.trim().len() > 0 { return s }
+                }
+            }
+            if rv.get_view("content") is .Some(cv) {
+                if cp_bool_field(rv, "success", true) == false {
+                    let s = cp_value_text(cv)
+                    if s.trim().len() > 0 { return s }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cp_value_text(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return recap.own_text(s) }
+    if v.is_array() {
+        let out = ""
+        let n = v.len()
+        for i in 0..n {
+            let .Some(item) = v.at_view(i) else { continue }
+            if item.as_str() is .Some(s) {
+                if out.len() > 0 { out.push("\n") }
+                out.push(s)
+            } else if item.is_object() {
+                if item.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(t) {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(t)
+                    }
+                }
+            }
+        }
+        return out
+    }
+    v.to_owned().encode()
+}
+
+priv struct CpToolArgs {
+    path: Option<str>
+    command: Option<str>
+    summary: str
+}
+
+priv fn cp_tool_args(args: view std.json.Value) -> CpToolArgs {
+    let path: Option<str> = .None
+    let command: Option<str> = .None
+    let summary = ""
+    if args.is_object() {
+        path = cp_first_str(args, ["file_path", "path", "filePath", "target_file", "notebook_path"])
+        command = cp_first_str(args, ["command", "cmd"])
+        summary = recap.truncate_chars(recap.redact_secrets(args.to_owned().encode()), 200)
+    } else if args.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.starts_with("{") || trimmed.starts_with("[") {
+            let parsed = try { std.json.Value.parse(trimmed)? }
+            if parsed is .Ok(pv) {
+                if pv.is_object() {
+                    path = cp_first_str(pv, ["file_path", "path", "filePath", "target_file", "notebook_path"])
+                    command = cp_first_str(pv, ["command", "cmd"])
+                    summary = recap.truncate_chars(recap.redact_secrets(trimmed), 200)
+                }
+            }
+        }
+    }
+    CpToolArgs { path: path, command: command, summary: summary }
+}
+
+priv fn cp_first_str(v: view std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if v.get_view(key) is .Some(x) {
+            if x.as_str() is .Some(s) {
+                if s.trim().len() > 0 { return .Some(recap.own_text(s)) }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Event emission
+// ---------------------------------------------------------------------------
+
+priv fn cp_push_event(
+    mut st: CpState,
+    meta: CpSessionMeta,
+    item_key: str,
+    block_idx: u64,
+    kind: str,
+    ts: std.time.Timestamp,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "copilot|${meta.session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    if st.seen.contains(id.clone()) { return }
+    let _ = st.seen.insert(id.clone())
+    let final_title = if title.trim().len() == 0 { recap.clean_title(kind, CP_TOOL_TITLE_MAX) } else { title.clone() }
+    st.events.push(Event {
+        id: id
+        source: CP_SOURCE
+        kind: kind.clone()
+        started_at: recap.format_rfc3339(ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(final_title)
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: recap.now_rfc3339()
+    })
+}
+
+priv fn cp_base_object(meta: CpSessionMeta) -> std.json.ObjectBuilder {
+    let b = cp_new_object()
+    b.push("cwd", cp_vopt(meta.cwd))
+    b.push("file", cp_vstr(meta.file))
+    b.push("git_root", cp_vopt(meta.git_root))
+    b.push("git_branch", cp_vopt(meta.branch))
+    b.push("session_id", cp_vstr(meta.session_id))
+    b
+}
+
+priv fn cp_emit_prompt(
+    meta: CpSessionMeta,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    mut st: CpState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CP_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CP_PAYLOAD_TEXT_MAX)
+    let b = cp_base_object(meta)
+    b.push("text", cp_vstr(body))
+    cp_push_event(mut st, meta, item_key, block_idx, "prompt", ts, title, b.finish().encode())
+}
+
+priv fn cp_emit_assistant(
+    meta: CpSessionMeta,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    mut st: CpState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CP_ASSISTANT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CP_PAYLOAD_TEXT_MAX)
+    let b = cp_base_object(meta)
+    b.push("text", cp_vstr(body))
+    cp_push_event(mut st, meta, item_key, block_idx, "assistant_text", ts, title, b.finish().encode())
+}
+
+priv fn cp_emit_tool(
+    meta: CpSessionMeta,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    name: str,
+    args: CpToolArgs,
+    tool_use_id: Option<str>,
+    mut st: CpState,
+) needs { std.sys.Clock } {
+    let name_l = std.text.ascii_lower_str(name)
+    let is_command = name_l == "bash" || name_l == "shell" || name_l == "powershell"
+        || name_l == "run_in_terminal" || name_l == "terminal" || name_l == "execute"
+        || name_l == "exec" || name_l == "command" || name_l.contains("terminal")
+        || name_l.contains("command")
+    let is_read = !is_command && (name_l == "read" || name_l == "view" || name_l == "read_file"
+        || name_l == "readfile" || name_l == "open_file" || name_l.contains("readfile")
+        || name_l.starts_with("read"))
+    let is_write = !is_command && !is_read && (name_l == "write" || name_l == "edit" || name_l == "create"
+        || name_l == "apply_patch" || name_l == "str_replace" || name_l == "replace"
+        || name_l == "insert" || name_l == "patch" || name_l.contains("write")
+        || name_l.contains("edit") || name_l.contains("replace") || name_l.contains("patch"))
+    let kind = if is_command {
+        "command"
+    } else if is_read {
+        "file_read"
+    } else if is_write {
+        "file_write"
+    } else {
+        "tool_call"
+    }
+
+    let b = cp_base_object(meta)
+    b.push("tool", cp_vstr(recap.own_text(name)))
+    if tool_use_id is .Some(tid) { b.push("tool_use_id", cp_vstr(tid.clone())) }
+    let title_raw = if is_command {
+        if args.command is .Some(c) {
+            b.push("command", cp_vstr(recap.truncate_chars(recap.redact_secrets(c), CP_PAYLOAD_TEXT_MAX)))
+            c
+        } else {
+            let t = if args.summary.len() > 0 { args.summary } else { recap.own_text(name) }
+            let j = "command ${t}"
+            b.push("summary", cp_vstr(t))
+            j
+        }
+    } else if is_read || is_write {
+        if args.path is .Some(p) {
+            b.push("file_path", cp_vstr(recap.redact_secrets(p)))
+            p
+        } else {
+            let j = if args.summary.len() > 0 { "${name} ${args.summary}" } else { recap.own_text(name) }
+            j
+        }
+    } else {
+        let t = if args.summary.len() > 0 { args.summary } else { recap.own_text(name) }
+        b.push("summary", cp_vstr(t))
+        if args.path is .Some(p) { b.push("file_path", cp_vstr(recap.redact_secrets(p))) }
+        if args.command is .Some(c) { b.push("command", cp_vstr(recap.truncate_chars(recap.redact_secrets(c), CP_PAYLOAD_TEXT_MAX))) }
+        if t.len() > 0 { "${name} ${t}" } else { recap.own_text(name) }
+    }
+    let title = recap.clean_title(title_raw, CP_TOOL_TITLE_MAX)
+    cp_push_event(mut st, meta, item_key, block_idx, kind, ts, title, b.finish().encode())
+}
+
+priv fn cp_emit_error(
+    meta: CpSessionMeta,
+    item_key: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    error_text: str,
+    tool_use_id: Option<str>,
+    mut st: CpState,
+) needs { std.sys.Clock } {
+    let redacted = recap.redact_secrets(error_text)
+    let body = recap.truncate_chars(redacted, CP_PAYLOAD_TEXT_MAX)
+    let first = ""
+    for line in redacted.lines() {
+        let t = line.trim()
+        if t.len() > 0 {
+            first = t.clone()
+            break
+        }
+    }
+    let b = cp_base_object(meta)
+    b.push("error", cp_vstr(body))
+    if tool_use_id is .Some(tid) { b.push("tool_use_id", cp_vstr(tid.clone())) }
+    let t = recap.clean_title(first, CP_TOOL_TITLE_MAX)
+    let title = if t.len() == 0 { "Tool error".clone() } else { t }
+    cp_push_event(mut st, meta, item_key, block_idx, "tool_error", ts, title, b.finish().encode())
+}

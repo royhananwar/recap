@@ -1,0 +1,893 @@
+namespace recap
+
+//! VS Code Copilot Chat collector.
+//!
+//! Reads `workspaceStorage/<hash>/chatSessions/*.json` (with the sibling
+//! `workspace.json` providing the project folder), plus the chat turns stored
+//! in `globalStorage/github.copilot-chat/session-store.db` when present.
+//! Scans VS Code-family user directories on macOS and Linux.
+
+priv const CPC_SOURCE: str = "copilot_chat"
+priv const CPC_TITLE_MAX: u64 = 200
+priv const CPC_ASSISTANT_TITLE_MAX: u64 = 280
+priv const CPC_TOOL_TITLE_MAX: u64 = 120
+priv const CPC_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const CPC_WARNINGS_MAX: u64 = 50
+
+priv struct CpcState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+}
+
+priv struct CpcRoots {
+    dirs: Vec<str>
+    label: str
+}
+
+priv struct CpcWorkspaceInfo {
+    dir: str
+    cwd: Option<str>
+}
+
+/// Collect VS Code Copilot Chat events within `[req.start, req.end)`.
+pub fn collect_copilot_chat(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let roots = cpc_resolve_roots(cfg)
+    if roots.dirs.len() == 0 {
+        tr.line(CPC_SOURCE, "store not found (${roots.label})")
+        return recap.empty_outcome()
+    }
+
+    let st = CpcState {
+        events: Vec.new<Event>()
+        seen: Set.new<str>()
+        warnings: Vec.new<str>()
+    }
+    let session_count: u64 = 0
+    for dir in roots.dirs {
+        let ws_storage = std.path.join(dir, "workspaceStorage")
+        let n_ws = cpc_collect_workspace_storage(ws_storage, req, mut st)
+        session_count += n_ws
+        let global_chat = std.path.join(dir, "globalStorage/github.copilot-chat")
+        let n_db = cpc_collect_global_storage(global_chat, req, mut st)
+        session_count += n_db
+    }
+
+    if session_count == 0 {
+        tr.line(CPC_SOURCE, "no sessions found (${roots.label})")
+        return recap.empty_outcome()
+    }
+
+    cpc_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    let root_label = if roots.dirs.len() == 1 { roots.dirs[0].clone() } else { roots.label.clone() }
+    tr.line(CPC_SOURCE, "$root_label: $session_count session(s), $nevents event(s) in window")
+    CollectOutcome {
+        events: st.events
+        cursor: cursor
+        warnings: st.warnings
+    }
+}
+
+priv fn cpc_resolve_roots(cfg: AgentConfig) -> CpcRoots needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(p) {
+        let expanded = recap.expand_tilde(p)
+        let dirs = Vec.new<str>()
+        if cpc_is_dir(expanded) {
+            dirs.push(expanded.clone())
+        }
+        return CpcRoots { dirs: dirs, label: expanded }
+    }
+    let home = recap.home_dir()
+    let app_support = std.path.join(home, "Library/Application Support")
+    let config_root = std.path.join(home, ".config")
+    let variants: [str] = ["Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf"]
+    let dirs = Vec.new<str>()
+    let labels = Vec.new<str>()
+    for v in variants {
+        let mac = std.path.join(std.path.join(app_support, v), "User")
+        if cpc_is_dir(mac) {
+            dirs.push(mac.clone())
+            labels.push(mac)
+        }
+        let linux = std.path.join(std.path.join(config_root, v), "User")
+        if cpc_is_dir(linux) {
+            dirs.push(linux.clone())
+            labels.push(linux)
+        }
+    }
+    let label = if labels.len() > 0 {
+        std.text.join(labels, ", ")
+    } else {
+        std.path.join(std.path.join(app_support, "Code"), "User")
+    }
+    CpcRoots { dirs: dirs, label: label }
+}
+
+priv fn cpc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cpc_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn cpc_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let r = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(entries) => {
+            for e in entries {
+                out.push(e.name.clone())
+            }
+        }
+        .Err(_) => {}
+    }
+    cpc_sort_names(mut out)
+    out
+}
+
+priv fn cpc_sort_names(mut names: Vec<str>) {
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(names[j - 1], names[j]) is .Less | .Equal { break }
+            names.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cpc_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            if cmp is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cpc_warn(mut st: CpcState, msg: str) {
+    if st.warnings.len() < CPC_WARNINGS_MAX {
+        st.warnings.push(msg.clone())
+    }
+}
+
+priv fn cpc_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    match r {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(_) => .None
+    }
+}
+
+priv fn cpc_stem(path: str) -> str {
+    let name = recap.basename(path)
+    if name.ends_with(".json") && name.len() > 5 {
+        return recap.own_text(name[..name.len() - 5])
+    }
+    name
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn cpc_jstr(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn cpc_jnonempty(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cpc_jstr(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(recap.own_text(s))
+}
+
+priv fn cpc_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(x) => .Some(x.clone())
+        .None => match b {
+            .Some(y) => .Some(y.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn cpc_jint(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.as_i64() is .Some(n) { return .Some(n) }
+    if x.as_u64() is .Some(n) {
+        if n <= 9_223_372_036_854u64 { return .Some(n.to_i64()) }
+    }
+    .None
+}
+
+priv fn cpc_jbool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    x.as_bool() ?? fallback
+}
+
+priv fn cpc_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cpc_vopt(o: Option<str>) -> std.json.Value {
+    if o is .Some(s) {
+        std.json.Value.Str { value: s.clone() }
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn cpc_new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>()
+        values: std.buf.new<std.json.Value>()
+    }
+}
+
+priv fn cpc_parse_json_text(text: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.parse(text.trim())? }
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn cpc_ts_from_ms(ms: i64) -> Option<std.time.Timestamp> {
+    if ms > 9_223_372_036_854i64 || ms < -9_223_372_036_854i64 { return .None }
+    .Some(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn cpc_ts_str(v: view std.json.Value, key: str) -> Option<std.time.Timestamp> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.as_str() is .Some(s) {
+        if s.trim().len() > 0 { return recap.parse_rfc3339(s) }
+    }
+    if x.as_i64() is .Some(ms) { return cpc_ts_from_ms(ms) }
+    if x.as_u64() is .Some(ms) {
+        if ms <= 9_223_372_036_854u64 { return cpc_ts_from_ms(ms.to_i64()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Workspace storage / chatSessions JSON
+// ---------------------------------------------------------------------------
+
+priv fn cpc_collect_workspace_storage(
+    ws_storage: str,
+    req: CollectRequest,
+    mut st: CpcState,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if !cpc_is_dir(ws_storage) { return 0 }
+    let workspaces = Vec.new<CpcWorkspaceInfo>()
+    for name in cpc_list_names(ws_storage) {
+        let dir = std.path.join(ws_storage, name)
+        if !cpc_is_dir(dir) { continue }
+        let ws_json = std.path.join(dir, "workspace.json")
+        let mut_cwd: Option<str> = .None
+        if cpc_read_text(ws_json) is .Some(text) {
+            mut_cwd = cpc_workspace_cwd(text)
+        }
+        workspaces.push(CpcWorkspaceInfo { dir: dir, cwd: mut_cwd })
+    }
+    let sessions: u64 = 0
+    for ws in workspaces {
+        let chat_dir = std.path.join(ws.dir, "chatSessions")
+        if !cpc_is_dir(chat_dir) { continue }
+        for fname in cpc_list_names(chat_dir) {
+            if !fname.ends_with(".json") { continue }
+            let path = std.path.join(chat_dir, fname)
+            if !cpc_is_file(path) { continue }
+            let n = cpc_collect_chat_file(path, ws.cwd, req, mut st)
+            if n > 0 { sessions += 1 }
+        }
+    }
+    sessions
+}
+
+priv fn cpc_workspace_cwd(text: str) -> Option<str> {
+    let .Some(v) = cpc_parse_json_text(text) else { return .None }
+    if v.get_view("folder") is .Some(f) {
+        if f.as_str() is .Some(uri) {
+            let p = cpc_uri_to_path(uri)
+            if p.len() > 0 { return .Some(p) }
+        }
+    }
+    if v.get_view("workspace") is .Some(w) {
+        if w.as_str() is .Some(uri) {
+            let p = cpc_uri_to_path(uri)
+            if p.len() > 0 { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn cpc_uri_to_path(uri: str) -> str {
+    let s = uri.trim()
+    let out = if s.starts_with("file://") {
+        recap.own_text(s[7..])
+    } else {
+        recap.own_text(s)
+    }
+    let out2 = out.replace("%20", " ")
+    recap.own_text(out2)
+}
+
+priv fn cpc_collect_chat_file(
+    path: str,
+    cwd: Option<str>,
+    req: CollectRequest,
+    mut st: CpcState,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(text) = cpc_read_text(path) else {
+        cpc_warn(mut st, "copilot_chat: failed to read $path")
+        return 0
+    }
+    let .Some(root) = cpc_parse_json_text(text) else {
+        cpc_warn(mut st, "copilot_chat: skipped malformed session file $path")
+        return 0
+    }
+    if !root.is_object() { return 0 }
+    let session_id = cpc_jnonempty(root, "sessionId") ?? cpc_stem(path)
+    let fallback_ts_ms = cpc_jint(root, "creationDate")
+    let creation_ts: Option<std.time.Timestamp> = if fallback_ts_ms is .Some(ms) {
+        cpc_ts_from_ms(ms)
+    } else {
+        .None
+    }
+    let reqs_opt = root.get_view("requests")
+    let .Some(reqs) = reqs_opt else { return 1 }
+    if !reqs.is_array() { return 1 }
+    for idx in 0..reqs.len() {
+        let .Some(req_item) = reqs.at_view(idx) else { continue }
+        cpc_process_request(req_item, idx, path, session_id, cwd, creation_ts, req, mut st)
+    }
+    1
+}
+
+priv fn cpc_process_request(
+    req_v: view std.json.Value,
+    req_idx: u64,
+    file: str,
+    session_id: str,
+    cwd: Option<str>,
+    creation_ts: Option<std.time.Timestamp>,
+    req: CollectRequest,
+    mut st: CpcState,
+) needs { std.sys.Clock } {
+    let request_id = cpc_jnonempty(req_v, "requestId") ?? "req${req_idx}"
+    let ts_opt: Option<std.time.Timestamp> = match cpc_ts_str(req_v, "timestamp") {
+        .Some(t) => .Some(t)
+        .None => creation_ts
+    }
+    let .Some(base_ts) = ts_opt else { return }
+    let model_id = cpc_jnonempty(req_v, "modelId") ?? ""
+    let agent_id = ""
+    if req_v.get_view("agent") is .Some(av) {
+        if av.get_view("id") is .Some(idv) {
+            if idv.as_str() is .Some(s) { agent_id = s.clone() }
+        }
+    }
+
+    if req_v.get_view("message") is .Some(msg) {
+        let text = cpc_message_text(msg)
+        if text.trim().len() > 0 && base_ts.ns >= req.start.ns && base_ts.ns < req.end.ns {
+            cpc_emit_prompt(session_id, cwd, file, request_id, 0, base_ts, text, model_id, agent_id, mut st)
+        }
+    }
+
+    let .Some(response) = req_v.get_view("response") else { return }
+    if !response.is_array() { return }
+    for ridx in 0..response.len() {
+        let .Some(item) = response.at_view(ridx) else { continue }
+        if !item.is_object() { continue }
+        let kind = cpc_jstr(item, "kind") ?? ""
+        let item_ts = std.time.Timestamp { ns: base_ts.ns + (ridx.to_i64() + 1i64) * 1_000_000_000i64 }
+        if item_ts.ns < req.start.ns || item_ts.ns >= req.end.ns { continue }
+        if kind.len() == 0 || kind == "markdown" || kind == "text" {
+            let text = cpc_item_value_str(item)
+            if text.trim().len() > 0 {
+                cpc_emit_assistant(session_id, cwd, file, request_id, ridx + 1, item_ts, text, model_id, agent_id, mut st)
+            }
+        } else if kind == "toolInvocationSerialized" {
+            cpc_emit_tool_item(session_id, cwd, file, request_id, ridx + 1, item_ts, item, mut st)
+        } else if kind == "warning" || kind == "error" {
+            let text = cpc_content_str(item)
+            if text.trim().len() > 0 {
+                cpc_emit_error(session_id, cwd, file, request_id, ridx + 1, item_ts, text, .None, mut st)
+            }
+        }
+    }
+}
+
+priv fn cpc_message_text(msg: view std.json.Value) -> str {
+    if msg.as_str() is .Some(s) { return recap.own_text(s) }
+    let out = ""
+    if msg.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(s) { out.push(s) }
+    }
+    if out.trim().len() == 0 {
+        if msg.get_view("parts") is .Some(parts) {
+            if parts.is_array() {
+                for i in 0..parts.len() {
+                    let .Some(p) = parts.at_view(i) else { continue }
+                    let kind = cpc_jstr(p, "kind") ?? ""
+                    if kind == "text" {
+                        if p.get_view("text") is .Some(tv) {
+                            if tv.as_str() is .Some(s) { out.push(s) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cpc_item_value_str(item: view std.json.Value) -> str {
+    if item.get_view("value") is .Some(v) {
+        if v.as_str() is .Some(s) { return recap.own_text(s) }
+        if v.is_object() {
+            if v.get_view("value") is .Some(sv) {
+                if sv.as_str() is .Some(s) { return recap.own_text(s) }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpc_content_str(item: view std.json.Value) -> str {
+    if item.get_view("content") is .Some(c) {
+        if c.as_str() is .Some(s) { return recap.own_text(s) }
+        if c.is_object() {
+            if c.get_view("value") is .Some(cv) {
+                if cv.as_str() is .Some(s) { return recap.own_text(s) }
+            }
+        }
+    }
+    cpc_item_value_str(item)
+}
+
+// ---------------------------------------------------------------------------
+// Tool invocation items
+// ---------------------------------------------------------------------------
+
+priv struct CpcToolData {
+    name: str
+    path: Option<str>
+    command: Option<str>
+    summary: str
+    tool_call_id: Option<str>
+}
+
+priv fn cpc_emit_tool_item(
+    session_id: str,
+    cwd: Option<str>,
+    file: str,
+    request_id: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    item: view std.json.Value,
+    mut st: CpcState,
+) needs { std.sys.Clock } {
+    let tool_id = cpc_or(cpc_jnonempty(item, "toolId"), cpc_jnonempty(item, "toolName")) ?? "tool"
+    let tool_call_id = cpc_or(cpc_jnonempty(item, "toolCallId"), cpc_jnonempty(item, "id"))
+    let inv_msg = cpc_tool_invocation_text(item)
+    let command = cpc_tool_command(item)
+    let path = cpc_tool_path(item, inv_msg)
+    let summary = recap.truncate_chars(recap.redact_secrets(inv_msg), 200)
+    let data = CpcToolData {
+        name: tool_id
+        path: path
+        command: command
+        summary: summary
+        tool_call_id: tool_call_id
+    }
+    let lower = std.text.ascii_lower_str(data.name)
+    let is_command = data.command is .Some(_) || lower.contains("terminal") || lower.contains("command")
+        || lower.contains("runinterminal") || lower.contains("exec")
+    let is_read = !is_command && (lower.contains("readfile") || lower.contains("read_file")
+        || lower.contains("getfile") || lower.contains("get_file") || lower == "read")
+    let is_write = !is_command && !is_read && (lower.contains("createfile") || lower.contains("create_file")
+        || lower.contains("edit") || lower.contains("replace") || lower.contains("insert")
+        || lower.contains("write") || lower.contains("patch"))
+    let kind = if is_command {
+        "command"
+    } else if is_read {
+        "file_read"
+    } else if is_write {
+        "file_write"
+    } else {
+        "tool_call"
+    }
+    let b = cpc_base_object(session_id, cwd, file)
+    b.push("tool", cpc_vstr(recap.own_text(data.name)))
+    if data.tool_call_id is .Some(tid) { b.push("tool_use_id", cpc_vstr(tid.clone())) }
+    let title_raw = if is_command {
+        if data.command is .Some(c) {
+            b.push("command", cpc_vstr(recap.truncate_chars(recap.redact_secrets(c), CPC_PAYLOAD_TEXT_MAX)))
+            c
+        } else {
+            if data.summary.len() > 0 { b.push("summary", cpc_vstr(data.summary.clone())) }
+            if data.summary.len() > 0 { data.summary.clone() } else { recap.own_text(data.name) }
+        }
+    } else if is_read || is_write {
+        if data.path is .Some(p) {
+            b.push("file_path", cpc_vstr(recap.redact_secrets(p)))
+            p
+        } else {
+            if data.summary.len() > 0 { b.push("summary", cpc_vstr(data.summary.clone())) }
+            if data.summary.len() > 0 { "${data.name} ${data.summary}" } else { recap.own_text(data.name) }
+        }
+    } else {
+        if data.summary.len() > 0 { b.push("summary", cpc_vstr(data.summary.clone())) }
+        if data.path is .Some(p) { b.push("file_path", cpc_vstr(recap.redact_secrets(p))) }
+        if data.command is .Some(c) { b.push("command", cpc_vstr(recap.truncate_chars(recap.redact_secrets(c), CPC_PAYLOAD_TEXT_MAX))) }
+        if data.summary.len() > 0 { "${data.name} ${data.summary}" } else { recap.own_text(data.name) }
+    }
+    let title = recap.clean_title(title_raw, CPC_TOOL_TITLE_MAX)
+    cpc_push_event(mut st, session_id, cwd, file, request_id, block_idx, kind, ts, title, b.finish().encode())
+}
+
+priv fn cpc_tool_invocation_text(item: view std.json.Value) -> str {
+    for key in ["invocationMessage", "pastTenseMessage"] {
+        if item.get_view(key) is .Some(mv) {
+            if mv.as_str() is .Some(s) { return recap.own_text(s) }
+            if mv.is_object() {
+                if mv.get_view("value") is .Some(vv) {
+                    if vv.as_str() is .Some(s) { return recap.own_text(s) }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpc_tool_command(item: view std.json.Value) -> Option<str> {
+    if item.get_view("toolSpecificData") is .Some(tsd) {
+        if tsd.is_object() {
+            for key in ["command", "commandLine", "commandline"] {
+                if tsd.get_view(key) is .Some(cv) {
+                    if cv.as_str() is .Some(s) {
+                        if s.trim().len() > 0 { return .Some(recap.own_text(s)) }
+                    }
+                    if cv.is_object() {
+                        if cv.get_view("value") is .Some(vv) {
+                            if vv.as_str() is .Some(s) {
+                                if s.trim().len() > 0 { return .Some(recap.own_text(s)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cpc_tool_path(item: view std.json.Value, invocation_text: str) -> Option<str> {
+    if item.get_view("toolSpecificData") is .Some(tsd) {
+        if tsd.is_object() {
+            for key in ["filePath", "path", "uri"] {
+                if tsd.get_view(key) is .Some(pv) {
+                    if pv.as_str() is .Some(s) {
+                        if s.trim().len() > 0 {
+                            return .Some(cpc_uri_to_path(s))
+                        }
+                    }
+                    if pv.is_object() {
+                        if pv.get_view("path") is .Some(pp) {
+                            if pp.as_str() is .Some(s) {
+                                if s.trim().len() > 0 { return .Some(recap.own_text(s)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let idx = invocation_text.find("file://") ?? return .None
+    let rest = invocation_text[idx + 7..].clone()
+    let mut_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == ')' || c == ']' || c == ',' || c == ' ' || c == '\n' || c == '\t' {
+            mut_end = i
+            break
+        }
+    }
+    if mut_end > 0 { .Some(recap.own_text(rest[..mut_end])) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Global storage session-store.db
+// ---------------------------------------------------------------------------
+
+priv fn cpc_collect_global_storage(
+    dir: str,
+    req: CollectRequest,
+    mut st: CpcState,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !cpc_is_dir(dir) { return 0 }
+    let db_path = std.path.join(dir, "session-store.db")
+    if !cpc_is_file(db_path) { return 0 }
+    let sessions_opt = cpc_read_session_store(db_path, req, mut st)
+    match sessions_opt {
+        .Some(n) => n
+        .None => 0
+    }
+}
+
+priv fn cpc_open_db(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open(path)
+    let db = match opened {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    db.set_busy_timeout(std.time.seconds(2))
+    let probe = try db.query("SELECT count(*) FROM sqlite_master")
+    match probe {
+        .Ok(_) => .Some(db)
+        .Err(_) => {
+            bsqlite.Database.close(move db)
+            .None
+        }
+    }
+}
+
+priv fn cpc_read_session_store(
+    path: str,
+    req: CollectRequest,
+    mut st: CpcState,
+) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let direct = cpc_open_db(path)
+    match direct {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            return cpc_read_db(mut db, path, req, mut st)
+        }
+        .None => {}
+    }
+    let tmp_res = try std.r#test.TempDir.with_prefix("recap-copilot-chat-")
+    let tmp = match tmp_res {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let dest = std.path.join(dir, "session-store.db")
+    let copy_r = try std.sys.Fs.copy_file(path, dest)
+    match copy_r {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    for suffix in ["-wal", "-shm"] {
+        let src = "${path}${suffix}"
+        if cpc_is_file(src) {
+            let dst = "${dest}${suffix}"
+            let _ = try std.sys.Fs.copy_file(src, dst)
+        }
+    }
+    let snap = cpc_open_db(dest)
+    match snap {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            cpc_read_db(mut db, path, req, mut st)
+        }
+        .None => .None
+    }
+}
+
+priv fn cpc_db_has_turns(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let r = try db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'turns')")
+    let rs = match r {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let .Some(cell) = rs.cell(0, 0) else { return false }
+    let .Some(n) = cell.as_i64() else { return false }
+    n >= 2
+}
+
+priv fn cpc_read_db(
+    mut db: bsqlite.Database,
+    path: str,
+    req: CollectRequest,
+    mut st: CpcState,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if !cpc_db_has_turns(mut db) { return .Some(0) }
+    let sql = "SELECT COALESCE(t.session_id, ''), COALESCE(t.turn_index, 0), COALESCE(t.user_message, ''), COALESCE(t.assistant_response, ''), COALESCE(t.timestamp, ''), COALESCE(s.cwd, '') FROM turns t LEFT JOIN sessions s ON s.id = t.session_id ORDER BY t.session_id ASC, t.turn_index ASC"
+    let q = try db.query(sql)
+    let rs = match q {
+        .Ok(v) => v
+        .Err(_) => {
+            cpc_warn(mut st, "copilot_chat: failed to read session-store.db at $path")
+            return .Some(0)
+        }
+    }
+    let session_ids = Set.new<str>()
+    let nrows = rs.len()
+    for i in 0..nrows {
+        let session_id = cpc_cell_str(rs, i, 0) ?? ""
+        if session_id.len() == 0 { continue }
+        let turn_index = cpc_cell_i64(rs, i, 1) ?? 0
+        let user_msg = cpc_cell_str(rs, i, 2) ?? ""
+        let assistant_msg = cpc_cell_str(rs, i, 3) ?? ""
+        let ts_text = cpc_cell_str(rs, i, 4) ?? ""
+        let cwd_text = cpc_cell_str(rs, i, 5) ?? ""
+        let .Some(ts) = recap.parse_rfc3339(ts_text) else { continue }
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
+        let cwd: Option<str> = if cwd_text.trim().len() > 0 { .Some(cwd_text) } else { .None }
+        let item_key = "turn-${turn_index}"
+        if user_msg.trim().len() > 0 {
+            cpc_emit_prompt(session_id, cwd, path, item_key, 0, ts, user_msg, "", "", mut st)
+        }
+        if assistant_msg.trim().len() > 0 {
+            let ats = std.time.Timestamp { ns: ts.ns + 1_000_000_000i64 }
+            if ats.ns < req.end.ns {
+                cpc_emit_assistant(session_id, cwd, path, item_key, 1, ats, assistant_msg, "", "", mut st)
+            }
+        }
+        let _ = session_ids.insert(session_id.clone())
+    }
+    .Some(session_ids.len())
+}
+
+priv fn cpc_cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rs.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_str()
+}
+
+priv fn cpc_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(cell) = rs.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Event emission
+// ---------------------------------------------------------------------------
+
+priv fn cpc_push_event(
+    mut st: CpcState,
+    session_id: str,
+    cwd: Option<str>,
+    file: str,
+    request_id: str,
+    block_idx: u64,
+    kind: str,
+    ts: std.time.Timestamp,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "copilot_chat|${session_id}|${request_id}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    if st.seen.contains(id.clone()) { return }
+    let _ = st.seen.insert(id.clone())
+    let final_title = if title.trim().len() == 0 { recap.clean_title(kind, CPC_TOOL_TITLE_MAX) } else { title.clone() }
+    st.events.push(Event {
+        id: id
+        source: CPC_SOURCE
+        kind: kind.clone()
+        started_at: recap.format_rfc3339(ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(final_title)
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: recap.now_rfc3339()
+    })
+}
+
+priv fn cpc_base_object(session_id: str, cwd: Option<str>, file: str) -> std.json.ObjectBuilder {
+    let b = cpc_new_object()
+    b.push("cwd", cpc_vopt(cwd))
+    b.push("file", cpc_vstr(file))
+    b.push("session_id", cpc_vstr(session_id))
+    b
+}
+
+priv fn cpc_emit_prompt(
+    session_id: str,
+    cwd: Option<str>,
+    file: str,
+    request_id: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    model_id: str,
+    agent_id: str,
+    mut st: CpcState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CPC_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CPC_PAYLOAD_TEXT_MAX)
+    let b = cpc_base_object(session_id, cwd, file)
+    b.push("text", cpc_vstr(body))
+    b.push("request_id", cpc_vstr(request_id))
+    if model_id.len() > 0 { b.push("model", cpc_vstr(model_id)) }
+    if agent_id.len() > 0 { b.push("agent", cpc_vstr(agent_id)) }
+    cpc_push_event(mut st, session_id, cwd, file, request_id, block_idx, "prompt", ts, title, b.finish().encode())
+}
+
+priv fn cpc_emit_assistant(
+    session_id: str,
+    cwd: Option<str>,
+    file: str,
+    request_id: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    text: str,
+    model_id: str,
+    agent_id: str,
+    mut st: CpcState,
+) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, CPC_ASSISTANT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CPC_PAYLOAD_TEXT_MAX)
+    let b = cpc_base_object(session_id, cwd, file)
+    b.push("text", cpc_vstr(body))
+    b.push("request_id", cpc_vstr(request_id))
+    if model_id.len() > 0 { b.push("model", cpc_vstr(model_id)) }
+    if agent_id.len() > 0 { b.push("agent", cpc_vstr(agent_id)) }
+    cpc_push_event(mut st, session_id, cwd, file, request_id, block_idx, "assistant_text", ts, title, b.finish().encode())
+}
+
+priv fn cpc_emit_error(
+    session_id: str,
+    cwd: Option<str>,
+    file: str,
+    request_id: str,
+    block_idx: u64,
+    ts: std.time.Timestamp,
+    error_text: str,
+    tool_use_id: Option<str>,
+    mut st: CpcState,
+) needs { std.sys.Clock } {
+    let redacted = recap.redact_secrets(error_text)
+    let body = recap.truncate_chars(redacted, CPC_PAYLOAD_TEXT_MAX)
+    let b = cpc_base_object(session_id, cwd, file)
+    b.push("error", cpc_vstr(body))
+    b.push("request_id", cpc_vstr(request_id))
+    if tool_use_id is .Some(tid) { b.push("tool_use_id", cpc_vstr(tid.clone())) }
+    let first = ""
+    for line in redacted.lines() {
+        let t = line.trim()
+        if t.len() > 0 {
+            first = t.clone()
+            break
+        }
+    }
+    let ttl = recap.clean_title(first, CPC_TOOL_TITLE_MAX)
+    let title = if ttl.len() == 0 { "Tool error".clone() } else { ttl }
+    cpc_push_event(mut st, session_id, cwd, file, request_id, block_idx, "tool_error", ts, title, b.finish().encode())
+}

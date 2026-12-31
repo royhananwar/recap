@@ -1,0 +1,155 @@
+namespace recap
+
+priv fn cpt_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cpt_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cpt_fixture_root() -> str {
+    "tests/fixtures/agents/copilot/session-state"
+}
+
+priv fn cpt_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cpt_pstr(ev: Event, key: str) -> str {
+    let p = cpt_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn cpt_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn cpt_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+test "copilot fixture parses events, kinds, sessions and window" {
+    provide { std.sys.Host } {
+        let root = cpt_fixture_root()
+        let out = recap.collect_copilot(cpt_cfg(root), cpt_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 8
+        assert out.cursor is .Some(_)
+
+        let prompts = cpt_by_kind(out.events, "prompt")
+        assert prompts.len() == 3
+        assert cpt_title_of(prompts[0]) == "Fix the login bug"
+        assert cpt_pstr(prompts[0], "session_id") == "11111111-1111-4111-8111-111111111111"
+        assert cpt_pstr(prompts[0], "cwd") == "/Users/demo/projects/app"
+        assert cpt_pstr(prompts[0], "text") == "Fix the login bug"
+
+        // Legacy flat session file uses the file stem as session id.
+        let legacy = prompts[1]
+        assert cpt_pstr(legacy, "session_id") == "33333333-3333-4333-8333-333333333333"
+        assert cpt_title_of(legacy) == "Legacy flat session prompt"
+        assert cpt_title_of(prompts[2]) == "Summarize the README"
+        assert cpt_pstr(prompts[2], "session_id") == "22222222-2222-4222-8222-222222222222"
+
+        let texts = cpt_by_kind(out.events, "assistant_text")
+        assert texts.len() == 2
+        assert cpt_title_of(texts[0]) == "I'll inspect the login code."
+        assert cpt_title_of(texts[1]) == "The README explains the setup."
+
+        let reads = cpt_by_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert cpt_title_of(reads[0]) == "/Users/demo/projects/app/src/login.ts"
+        assert cpt_pstr(reads[0], "tool") == "view"
+        assert cpt_pstr(reads[0], "tool_use_id") == "call_1"
+
+        let cmds = cpt_by_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert cpt_title_of(cmds[0]) == "npm test"
+        assert cpt_pstr(cmds[0], "command") == "npm test"
+        assert cpt_pstr(cmds[0], "tool") == "bash"
+
+        let errs = cpt_by_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert cpt_title_of(errs[0]) == "tests failed"
+        assert cpt_pstr(errs[0], "error") == "tests failed"
+
+        for ev in out.events {
+            assert ev.source == "copilot"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ev.started_at.starts_with("2026-01-15T")
+            assert cpt_title_of(ev) != "Next day prompt"
+        }
+
+        // Deterministic event id derived from source/session/item/block.
+        let expected_hash = recap.sha256_hex("copilot|11111111-1111-4111-8111-111111111111|ev-1|0")
+        assert prompts[0].id == "evt_${expected_hash[..16].clone()}"
+        let out2 = recap.collect_copilot(cpt_cfg(root), cpt_window(), recap.Trace.off())?
+        assert out2.events.len() == 8
+        assert out2.events[0].id == out.events[0].id
+    }
+}
+
+test "copilot missing store is a quiet skip with trace" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-such-store")
+        let out = recap.collect_copilot(cpt_cfg(missing), cpt_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot: store not found ($missing)\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_copilot(cpt_cfg(missing), cpt_window(), recap.Trace.off())?
+        assert out2.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "copilot empty store traces no sessions found" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-empty")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let out = recap.collect_copilot(cpt_cfg(root), cpt_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot: no sessions found ($root)\n"
+    }
+}
+
+test "copilot trace line reports sessions and events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = cpt_fixture_root()
+        let out = recap.collect_copilot(cpt_cfg(root), cpt_window(), recap.Trace.on())?
+        assert out.events.len() == 8
+        assert std.sys.Stdio.Capture.stderr_text()? == "copilot: $root: 3 session(s), 8 event(s) in window\n"
+    }
+}
+
+test "copilot redacts secrets in prompt text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-redact")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sdir = std.path.join(root, "sess-r")
+        std.sys.Fs.make_dir_all(sdir)?
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz1234"
+        let line = r#"{"type":"user.message","data":{"content":"Use key sk-abcdefghijklmnopqrstuvwxyz1234 to call the API"},"id":"r1","timestamp":"2026-01-15T10:00:00Z"}"#
+        std.sys.Fs.write(std.path.join(sdir, "events.jsonl"), std.bytes.of_str(line))?
+        let out = recap.collect_copilot(cpt_cfg(root), cpt_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert !out.events[0].payload_json.contains(secret)
+        assert cpt_title_of(out.events[0]) == "Use key [REDACTED] to call the API"
+    }
+}
