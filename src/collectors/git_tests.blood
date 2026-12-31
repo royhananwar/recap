@@ -1,0 +1,851 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Test helpers: real git repositories under temp directories
+// ---------------------------------------------------------------------------
+
+fn test_git_status(
+    dir: str,
+    args: Vec<str>,
+    env_assign: Vec<str>,
+) -> std.sys.Output
+needs { std.sys.Process }
+fails { std.sys.IoError } {
+    let cmd = std.sys.command("env")
+    for a in ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for e in env_assign {
+        std.sys.arg(mut cmd, e)
+    }
+    for a in ["git", "-c", "user.name=Recap Test", "-c", "user.email=recap-test@example.com"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    std.sys.Process.run_status(cmd)?
+}
+
+fn test_git_ok(
+    dir: str,
+    args: Vec<str>,
+    env_assign: Vec<str>,
+) -> std.sys.Output
+needs { std.sys.Process }
+fails { std.sys.IoError, CollectorError } {
+    let out = test_git_status(dir, args, env_assign)?
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        fail CollectorError { message: "git failed: ${out.stderr}" }
+    }
+    out
+}
+
+fn test_git_plain(
+    dir: str,
+    args: Vec<str>,
+) -> std.sys.Output
+needs { std.sys.Process }
+fails { std.sys.IoError, CollectorError } {
+    let none: Vec<str> = []
+    test_git_ok(dir, args, none)?
+}
+
+fn test_git_dated(
+    dir: str,
+    args: Vec<str>,
+    date: str,
+) -> std.sys.Output
+needs { std.sys.Process }
+fails { std.sys.IoError, CollectorError } {
+    let env: Vec<str> = ["GIT_AUTHOR_DATE=$date", "GIT_COMMITTER_DATE=$date"]
+    test_git_ok(dir, args, env)?
+}
+
+fn test_init_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, CollectorError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let args: Vec<str> = ["init", "-b", "main"]
+    test_git_plain(dir, args)?
+    ()
+}
+
+fn test_touch_git(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, ".git"))?
+    ()
+}
+
+fn test_write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(path, content)?
+    ()
+}
+
+fn test_commit_files(
+    repo: str,
+    files: Vec<(str, str)>,
+    message: str,
+    date: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, CollectorError } {
+    for f in files {
+        test_write_file(std.path.join(repo, f.0), f.1)?
+    }
+    let add: Vec<str> = ["add", "-A"]
+    test_git_plain(repo, add)?
+    let commit: Vec<str> = ["commit", "-m", message.clone()]
+    test_git_dated(repo, commit, date)?
+    ()
+}
+
+fn test_req(start: str, end: str) -> CollectRequest {
+    let s = parse_rfc3339(start) ?? std.time.Timestamp { ns: 0i64 }
+    let e = parse_rfc3339(end) ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: s, end: e }
+}
+
+fn test_cfg(scan_roots: Vec<str>) -> GitConfig {
+    GitConfig { enabled: true, scan_roots: scan_roots.clone() }
+}
+
+fn test_parse_payload(ev: Event) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(ev.payload_json)?
+}
+
+fn test_payload_str(p: std.json.Value, key: str) -> str {
+    let .Some(v) = p.get_view(key) else { return "" }
+    let .Some(s) = v.as_str() else { return "" }
+    own_text(s)
+}
+
+fn test_payload_list(p: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = p.get_view(key) else { return out }
+    if !v.is_array() {
+        return out
+    }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let .Some(s) = item.as_str() else { continue }
+        out.push(own_text(s))
+    }
+    out
+}
+
+fn test_find_kind(events: Vec<Event>, kind: str) -> Option<u64> {
+    for i in 0..events.len() {
+        if events[i].kind == kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn test_count_kind(events: Vec<Event>, kind: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..events.len() {
+        if events[i].kind == kind {
+            n += 1
+        }
+    }
+    n
+}
+
+fn test_sort_events(mut events: Vec<Event>) {
+    events.sort_by { a, b =>
+        let c = std.text.cmp(a.started_at, b.started_at)
+        if c == .Equal {
+            std.text.cmp(a.id, b.id)
+        } else {
+            c
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery / URL / decoration helpers
+// ---------------------------------------------------------------------------
+
+test "git_root_lookup_walks_up" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap-git-root-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_touch_git(repo)?
+            let nested = std.path.join(std.path.join(repo, "src"), "deep")
+            std.sys.Fs.make_dir_all(nested)?
+            assert git_root_for(nested) == .Some(normalize_path(repo))
+            assert git_root_for(std.path.join(repo, "src/main.rs")) == .Some(normalize_path(repo))
+            assert git_root_for(dir) is .None
+        })?
+    }
+}
+
+test "remote_project_path_is_parsed_from_common_urls" {
+    assert remote_path_from_url("https://gitlab.com/royhananwar/calendar-weather-service.git") == .Some("royhananwar/calendar-weather-service")
+    assert remote_path_from_url("git@gitlab.com:group/sub/project.git") == .Some("group/sub/project")
+    assert remote_path_from_url("ssh://git@gitlab.com/group/proj.git") == .Some("group/proj")
+    assert remote_path_from_url("https://user:token@gitlab.com/group/proj") == .Some("group/proj")
+    assert remote_path_from_url("") is .None
+    assert remote_path_from_url("/local/path/repo") is .None
+    assert remote_path_from_url("not a url") is .None
+}
+
+test "canonical_root_collapses_linked_worktree" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap-git-wt-", |dir| {
+            let main_repo = std.path.join(dir, "main-repo")
+            test_init_repo(main_repo)?
+            let files: Vec<(str, str)> = [("README.md", "hi\n")]
+            test_commit_files(main_repo, files, "init", "2026-12-25T01:00:00Z")?
+            let wt = std.path.join(dir, "wt-feature")
+            let args: Vec<str> = ["worktree", "add", "-b", "feature", wt.clone()]
+            test_git_plain(main_repo, args)?
+            let git_stat = std.sys.Fs.stat(std.path.join(wt, ".git"))?
+            assert git_stat.kind is .File
+            let canonical_wt = std.path.resolve(canonical_repo_root(wt) ?? "")?
+            let canonical_main = std.path.resolve(normalize_path(main_repo))?
+            assert canonical_wt == canonical_main
+            let main_canon = std.path.resolve(canonical_repo_root(main_repo) ?? "")?
+            assert main_canon == canonical_main
+            assert canonical_repo_root(dir) is .None
+        })?
+    }
+}
+
+test "discover_repos_finds_nested_and_skips_hidden" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap-git-discover-", |dir| {
+            let a = std.path.join(dir, "alpha")
+            let b = std.path.join(std.path.join(dir, "group"), "beta")
+            let hidden = std.path.join(std.path.join(dir, ".hidden"), "gamma")
+            test_touch_git(a)?
+            test_touch_git(b)?
+            test_touch_git(hidden)?
+            std.sys.Fs.make_dir_all(std.path.join(a, "src"))?
+            let roots: Vec<str> = [dir]
+            let repos = discover_repos(roots)
+            let expected: Vec<str> = [normalize_path(a), normalize_path(b)]
+            assert repos == expected
+        })?
+    }
+}
+
+test "branch_from_decorations_handles_common_forms" {
+    assert branch_from_decorations("HEAD -> main, origin/main") == "main"
+    assert branch_from_decorations("HEAD -> feature/x, tag: v1, origin/feature/x") == "feature/x"
+    assert branch_from_decorations("origin/develop, tag: v2") == "develop"
+    assert branch_from_decorations("tag: v1.0") == "v1.0"
+    assert branch_from_decorations("") == "HEAD"
+    assert branch_from_decorations("HEAD") == "HEAD"
+}
+
+// ---------------------------------------------------------------------------
+// collect_git / collect_git_roots
+// ---------------------------------------------------------------------------
+
+test "window_filters_commits_and_maps_fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-window-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let old_files: Vec<(str, str)> = [("old.txt", "old")]
+            test_commit_files(repo, old_files, "older work", "2026-12-24T10:00:00Z")?
+            let files: Vec<(str, str)> = [("src/a.txt", "a"), ("b.txt", "b")]
+            test_commit_files(repo, files, "second commit", "2026-12-25T11:30:00Z")?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+
+            assert outcome.warnings.len() == 0
+            assert outcome.events.len() == 1
+            let ev = outcome.events[0].clone()
+            assert ev.source == "git"
+            assert ev.kind == "git_commit"
+            assert ev.started_at == "2026-12-25T11:30:00Z"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert !ev.created_at.is_empty()
+            assert ev.title is .Some(title) && title == "second commit"
+
+            let payload = test_parse_payload(ev)?
+            let hash = test_payload_str(payload, "hash")
+            assert hash.len() == 40
+            let short_hash = test_payload_str(payload, "short_hash")
+            assert short_hash == hash[0..7]
+            assert test_payload_str(payload, "message") == "second commit"
+            assert test_payload_str(payload, "body") == ""
+            assert test_payload_str(payload, "branch") == "main"
+            let got_files = test_payload_list(payload, "files")
+            let expected_files: Vec<str> = ["b.txt", "src/a.txt"]
+            assert got_files == expected_files
+            let expected_root = normalize_path(repo)
+            assert test_payload_str(payload, "repo_root") == expected_root
+            assert test_payload_str(payload, "remote_url") == ""
+            assert test_payload_str(payload, "author") == "Recap Test"
+
+            let digest = sha256_hex("git|commit|$hash")
+            let expected_short = own_text(digest[0..16])
+            assert ev.id == "evt_$expected_short"
+            assert outcome.cursor is .Some(c) && c == "2026-12-25T11:30:00Z"
+        })?
+    }
+}
+
+test "multiline_commit_body_is_not_confused_with_files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-body-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            test_write_file(std.path.join(repo, "a.txt"), "a")?
+            let add: Vec<str> = ["add", "-A"]
+            test_git_plain(repo, add)?
+            let args: Vec<str> = ["commit", "-m", "subject line", "-m", "first body\nsecond body"]
+            test_git_dated(repo, args, "2026-12-25T09:00:00Z")?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.events.len() == 1
+            let payload = test_parse_payload(outcome.events[0].clone())?
+            assert test_payload_str(payload, "message") == "subject line"
+            assert test_payload_str(payload, "body") == "first body\nsecond body"
+            let got_files = test_payload_list(payload, "files")
+            let expected: Vec<str> = ["a.txt"]
+            assert got_files == expected
+        })?
+    }
+}
+
+test "redacts_secrets_in_commit_message_and_body" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-redact-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            test_write_file(std.path.join(repo, "a.txt"), "a")?
+            let add: Vec<str> = ["add", "-A"]
+            test_git_plain(repo, add)?
+            let args: Vec<str> = [
+                "commit",
+                "-m",
+                "use token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "-m",
+                "export API_KEY=supersecretvalue123",
+            ]
+            test_git_dated(repo, args, "2026-12-25T09:00:00Z")?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.events.len() == 1
+            let ev = outcome.events[0].clone()
+            let .Some(title) = ev.title else { assert false }
+            assert !title.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+            assert title.contains("[REDACTED]")
+            let payload = test_parse_payload(ev)?
+            let body = test_payload_str(payload, "body")
+            assert !body.contains("supersecretvalue123")
+            assert body.contains("[REDACTED]")
+        })?
+    }
+}
+
+test "dirty_tree_emits_one_stable_status_event" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-dirty-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let now = std.sys.Clock.wall()
+            let commit_ts = std.time.add(now, std.time.seconds(-3600i64)) ?? now
+            let commit_date = format_rfc3339(commit_ts)
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", commit_date)?
+            test_write_file(std.path.join(repo, "dirty.txt"), "uncommitted")?
+
+            let touched: Vec<str> = []
+            let request = CollectRequest {
+                start: std.time.add(now, std.time.seconds(-6i64 * 3600i64)) ?? now
+                end: std.time.add(now, std.time.seconds(6i64 * 3600i64)) ?? now
+            }
+            let window_end = format_rfc3339(request.end)
+            let roots1: Vec<str> = [dir.clone()]
+            let first = collect_git(test_cfg(roots1), request, touched, Trace.off())?
+            let roots2: Vec<str> = [dir]
+            let second = collect_git(test_cfg(roots2), request, touched, Trace.off())?
+
+            assert first.warnings.len() == 0
+            assert test_count_kind(first.events, "git_status") == 1
+            let .Some(idx) = test_find_kind(first.events, "git_status") else { assert false }
+            let status = first.events[idx].clone()
+            assert status.source == "git"
+            let .Some(stamp) = parse_rfc3339(status.started_at) else { assert false }
+            assert stamp >= request.start && stamp < request.end
+            let cutoff = std.time.add(now, std.time.seconds(-1i64)) ?? now
+            assert stamp >= cutoff
+            assert status.ended_at is .None
+            assert status.title is .Some(t) && t == "Uncommitted changes in 1 file"
+
+            let repo_root = normalize_path(repo)
+            let digest = sha256_hex("git|status|${repo_root}|${window_end}")
+            let expected_short = own_text(digest[0..16])
+            assert status.id == "evt_$expected_short"
+            let payload = test_parse_payload(status)?
+            let got_files = test_payload_list(payload, "files")
+            let expected_files: Vec<str> = ["dirty.txt"]
+            assert got_files == expected_files
+            assert test_payload_str(payload, "repo_root") == repo_root
+
+            let .Some(idx2) = test_find_kind(second.events, "git_status") else { assert false }
+            let second_status = second.events[idx2].clone()
+            assert second_status.id == status.id
+
+            assert first.events.len() == 2
+            assert first.events[0].kind == "git_commit"
+            assert first.events[1].kind == "git_status"
+            assert first.cursor is .Some(c) && c == status.started_at
+        })?
+    }
+}
+
+test "dirty_tree_title_pluralizes_multiple_files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-plural-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", "2026-12-20T10:00:00Z")?
+            test_write_file(std.path.join(repo, "dirty-one.txt"), "x")?
+            test_write_file(std.path.join(repo, "dirty-two.txt"), "y")?
+
+            let now = std.sys.Clock.wall()
+            let request = CollectRequest {
+                start: std.time.add(now, std.time.seconds(-6i64 * 3600i64)) ?? now
+                end: std.time.add(now, std.time.seconds(6i64 * 3600i64)) ?? now
+            }
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = [repo]
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            let .Some(idx) = test_find_kind(outcome.events, "git_status") else { assert false }
+            let status = outcome.events[idx].clone()
+            assert status.title is .Some(t) && t == "Uncommitted changes in 2 files"
+        })?
+    }
+}
+
+test "untouched_dirty_repo_gets_status_only_when_touched" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-touched-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "old commit", "2026-12-20T10:00:00Z")?
+            test_write_file(std.path.join(repo, "dirty.txt"), "uncommitted")?
+
+            let now = std.sys.Clock.wall()
+            let request = CollectRequest {
+                start: std.time.add(now, std.time.seconds(-6i64 * 3600i64)) ?? now
+                end: std.time.add(now, std.time.seconds(6i64 * 3600i64)) ?? now
+            }
+            let touched_none: Vec<str> = []
+            let roots1: Vec<str> = [dir.clone()]
+            let untouched = collect_git(test_cfg(roots1), request, touched_none, Trace.off())?
+            assert untouched.events.len() == 0
+
+            let touched: Vec<str> = [repo]
+            let roots2: Vec<str> = [dir]
+            let with_touch = collect_git(test_cfg(roots2), request, touched, Trace.off())?
+            assert with_touch.events.len() == 1
+            assert with_touch.events[0].kind == "git_status"
+        })?
+    }
+}
+
+test "historical_window_never_emits_status_event" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-historical-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", "2026-12-20T10:00:00Z")?
+            test_write_file(std.path.join(repo, "dirty.txt"), "uncommitted")?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.warnings.len() == 0
+            assert test_count_kind(outcome.events, "git_status") == 0
+            assert outcome.events.len() == 1
+            assert outcome.events[0].kind == "git_commit"
+        })?
+    }
+}
+
+test "clean_tree_emits_no_status_event" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-clean-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", "2026-12-24T10:00:00Z")?
+
+            let roots: Vec<str> = [dir.clone()]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.warnings.len() == 0
+            assert outcome.events.len() == 1
+            assert outcome.events[0].kind == "git_commit"
+            assert test_count_kind(outcome.events, "git_status") == 0
+
+            // Current window: git status actually runs and reports clean.
+            let now = std.sys.Clock.wall()
+            let commit_ts = std.time.add(now, std.time.seconds(-3600i64)) ?? now
+            let files2: Vec<(str, str)> = [("clean.txt", "c")]
+            test_commit_files(repo, files2, "recent clean", format_rfc3339(commit_ts))?
+            let request2 = CollectRequest {
+                start: std.time.add(now, std.time.seconds(-6i64 * 3600i64)) ?? now
+                end: std.time.add(now, std.time.seconds(6i64 * 3600i64)) ?? now
+            }
+            let roots2: Vec<str> = [dir]
+            let outcome2 = collect_git(test_cfg(roots2), request2, touched, Trace.off())?
+            assert outcome2.warnings.len() == 0
+            assert test_count_kind(outcome2.events, "git_status") == 0
+            assert test_count_kind(outcome2.events, "git_commit") == 1
+        })?
+    }
+}
+
+test "non_repo_and_missing_roots_are_skipped_silently" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-nonrepo-", |dir| {
+            let plain = std.path.join(dir, "plain")
+            std.sys.Fs.make_dir_all(plain)?
+            let missing = std.path.join(dir, "does-not-exist")
+            let roots: Vec<str> = [plain, missing]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.events.len() == 0
+            assert outcome.warnings.len() == 0
+            assert outcome.cursor is .None
+        })?
+    }
+}
+
+test "empty_roots_yield_empty_outcome" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let roots: Vec<str> = []
+        let cfg = test_cfg(roots)
+        let touched: Vec<str> = []
+        let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+        let outcome = collect_git(cfg, request, touched, Trace.off())?
+        assert outcome.events.len() == 0
+        assert outcome.warnings.len() == 0
+        assert outcome.cursor is .None
+    }
+}
+
+test "multiple_roots_are_merged_chronologically_and_deduped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-multi-", |dir| {
+            let alpha = std.path.join(dir, "alpha")
+            let beta = std.path.join(dir, "beta")
+            test_init_repo(alpha)?
+            test_init_repo(beta)?
+            let fa: Vec<(str, str)> = [("a.txt", "a")]
+            let fb: Vec<(str, str)> = [("b.txt", "b")]
+            test_commit_files(alpha, fa, "alpha work", "2026-12-24T09:00:00Z")?
+            test_commit_files(beta, fb, "beta work", "2026-12-24T12:00:00Z")?
+
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let scan: Vec<str> = [dir.clone()]
+            let cfg = test_cfg(scan)
+            let touched: Vec<str> = []
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.warnings.len() == 0
+            assert outcome.events.len() == 2
+            assert outcome.events[0].title is .Some(t0) && t0 == "alpha work"
+            assert outcome.events[1].title is .Some(t1) && t1 == "beta work"
+            assert outcome.events[0].started_at < outcome.events[1].started_at
+            assert outcome.cursor is .Some(c) && c == "2026-12-24T12:00:00Z"
+
+            // Explicit duplicate roots (including alpha/.) dedupe in root order.
+            let roots: Vec<str> = [
+                beta
+                alpha.clone()
+                std.path.join(alpha, ".")
+                std.path.join(dir, "beta")
+            ]
+            let touched2: Vec<str> = []
+            let outcome2 = collect_git_roots(request, roots, touched2, Trace.off())?
+            assert outcome2.events.len() == 2
+            assert outcome2.events[0].title is .Some(a0) && a0 == "alpha work"
+            assert outcome2.events[1].title is .Some(b0) && b0 == "beta work"
+        })?
+    }
+}
+
+test "worktree_scans_dedupe_commits_across_roots" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-dedupe-", |dir| {
+            let main_repo = std.path.join(dir, "main")
+            test_init_repo(main_repo)?
+            let fa: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(main_repo, fa, "base commit", "2026-12-24T09:00:00Z")?
+            let wt = std.path.join(dir, "wt")
+            let args: Vec<str> = ["worktree", "add", "-b", "feature", wt.clone()]
+            test_git_plain(main_repo, args)?
+            let fb: Vec<(str, str)> = [("b.txt", "b")]
+            test_commit_files(wt, fb, "feature commit", "2026-12-24T10:00:00Z")?
+
+            let roots: Vec<str> = [main_repo.clone(), wt]
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git_roots(request, roots, touched, Trace.off())?
+            assert outcome.events.len() == 2
+            assert outcome.events[0].title is .Some(t0) && t0 == "base commit"
+            assert outcome.events[1].title is .Some(t1) && t1 == "feature commit"
+            let expected_root = normalize_path(main_repo)
+            for ev in outcome.events {
+                let payload = test_parse_payload(ev)?
+                assert test_payload_str(payload, "repo_root") == expected_root
+            }
+        })?
+    }
+}
+
+test "remote_url_is_recorded_when_origin_exists" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-remote-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let remote_args: Vec<str> = [
+                "remote",
+                "add",
+                "origin",
+                "https://example.com/acme/recap.git",
+            ]
+            test_git_plain(repo, remote_args)?
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", "2026-12-24T10:00:00Z")?
+
+            let roots: Vec<str> = [dir.clone()]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.events.len() == 1
+            let payload = test_parse_payload(outcome.events[0].clone())?
+            assert test_payload_str(payload, "remote_url") == "https://example.com/acme/recap.git"
+            assert origin_project_path(repo) == .Some("acme/recap")
+        })?
+    }
+}
+
+test "git_log_failures_become_warnings" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-warn-", |dir| {
+            let bad = std.path.join(dir, "bad")
+            test_touch_git(bad)?
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.events.len() == 0
+            assert outcome.cursor is .None
+            assert outcome.warnings.len() == 1
+            let expected = "git collector: ${normalize_path(bad)}: git log failed:"
+            assert outcome.warnings[0].starts_with(expected)
+        })?
+    }
+}
+
+test "warnings_follow_root_order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-warn-order-", |dir| {
+            let bad_z = std.path.join(dir, "z-bad")
+            let bad_a = std.path.join(dir, "a-bad")
+            test_touch_git(bad_z)?
+            test_touch_git(bad_a)?
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+            assert outcome.warnings.len() == 2
+            let expected_a = "git collector: ${normalize_path(bad_a)}: git log failed:"
+            let expected_z = "git collector: ${normalize_path(bad_z)}: git log failed:"
+            assert outcome.warnings[0].starts_with(expected_a)
+            assert outcome.warnings[1].starts_with(expected_z)
+        })?
+    }
+}
+
+test "parallel_scan_matches_sequential_merge" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-parallel-", |dir| {
+            let alpha = std.path.join(dir, "alpha")
+            let beta = std.path.join(dir, "beta")
+            let gamma = std.path.join(dir, "gamma")
+            let bad = std.path.join(dir, "zbad")
+            test_init_repo(alpha)?
+            test_init_repo(beta)?
+            test_init_repo(gamma)?
+            test_touch_git(bad)?
+            let fa: Vec<(str, str)> = [("a.txt", "a")]
+            let fb: Vec<(str, str)> = [("b.txt", "b")]
+            let fg: Vec<(str, str)> = [("g.txt", "g")]
+            test_commit_files(alpha, fa, "alpha work", "2026-12-24T06:00:00Z")?
+            test_commit_files(beta, fb, "beta work", "2026-12-24T07:00:00Z")?
+            test_commit_files(gamma, fg, "gamma work", "2026-12-24T08:00:00Z")?
+
+            let request = test_req("2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z")
+            let scan: Vec<str> = [dir.clone()]
+            let cfg = test_cfg(scan)
+            let touched: Vec<str> = []
+            let parallel = collect_git(cfg, request, touched, Trace.off())?
+
+            let discovered_roots: Vec<str> = [dir]
+            let roots = discover_repos(discovered_roots)
+            let seq_events: Vec<Event> = []
+            let seq_warnings: Vec<str> = []
+            for r in move roots {
+                let one_root: Vec<str> = [r]
+                let none_touched: Vec<str> = []
+                let part = collect_git_roots(request, one_root, none_touched, Trace.off())?
+                for ev in move part.events {
+                    seq_events.push(ev)
+                }
+                for w in move part.warnings {
+                    seq_warnings.push(w)
+                }
+            }
+            test_sort_events(mut seq_events)
+
+            assert parallel.events.len() == seq_events.len()
+            for i in 0..parallel.events.len() {
+                let a = parallel.events[i]
+                let b = seq_events[i]
+                assert a.id == b.id
+                assert a.source == b.source
+                assert a.kind == b.kind
+                assert a.started_at == b.started_at
+                assert a.ended_at == b.ended_at
+                assert a.project_id == b.project_id
+                assert a.title == b.title
+                assert a.payload_json == b.payload_json
+                assert a.confidence == b.confidence
+            }
+            assert parallel.warnings == seq_warnings
+            let seq_cursor: Option<str> = .None
+            for ev in seq_events {
+                seq_cursor = .Some(ev.started_at.clone())
+            }
+            assert parallel.cursor == seq_cursor
+        })?
+    }
+}
+
+test "trace_reports_candidates_commits_and_status" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+      provide { std.sys.Stdio.Capture } {
+        std.test.with_temp_dir("recap-git-trace-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let now = std.sys.Clock.wall()
+            let commit_ts = std.time.add(now, std.time.seconds(-3600i64)) ?? now
+            let files: Vec<(str, str)> = [("a.txt", "a")]
+            test_commit_files(repo, files, "initial", format_rfc3339(commit_ts))?
+            test_write_file(std.path.join(repo, "dirty.txt"), "x")?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = CollectRequest {
+                start: std.time.add(now, std.time.seconds(-6i64 * 3600i64)) ?? now
+                end: std.time.add(now, std.time.seconds(6i64 * 3600i64)) ?? now
+            }
+            let outcome = collect_git(cfg, request, touched, Trace.on())?
+            assert test_count_kind(outcome.events, "git_commit") == 1
+            assert test_count_kind(outcome.events, "git_status") == 1
+            let stderr = std.sys.Stdio.Capture.stderr_text()?
+            let repo_root = normalize_path(repo)
+            assert stderr.contains("git: 1 candidate repo(s) (0 touched by this window's events)\n")
+            assert stderr.contains("git: ${repo_root}: 1 commit(s) in window, dirty (1 file(s))\n")
+        })?
+      }
+    }
+}
+
+test "touched_repo_roots_extracts_canonical_roots_from_event_payloads" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap-git-touched-roots-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            let nested = std.path.join(std.path.join(repo, "src"), "deep")
+            std.sys.Fs.make_dir_all(nested)?
+
+            let e1: Event = Event {
+                id: "e1"
+                source: "claude_code"
+                kind: "prompt"
+                started_at: "2026-12-24T10:00:00Z"
+                ended_at: .None
+                project_id: .None
+                title: .None
+                payload_json: "{\"cwd\":\"$nested\"}"
+                confidence: 0.0
+                created_at: "2026-12-24T10:00:00Z"
+            }
+            let e2: Event = Event {
+                id: "e2"
+                source: "git"
+                kind: "git_commit"
+                started_at: "2026-12-24T10:00:00Z"
+                ended_at: .None
+                project_id: .None
+                title: .None
+                payload_json: "{\"repo_root\":\"$repo\"}"
+                confidence: 0.0
+                created_at: "2026-12-24T10:00:00Z"
+            }
+            let e3: Event = Event {
+                id: "e3"
+                source: "claude_code"
+                kind: "prompt"
+                started_at: "2026-12-24T10:00:00Z"
+                ended_at: .None
+                project_id: .None
+                title: .None
+                payload_json: "{\"cwd\":\"relative/path\"}"
+                confidence: 0.0
+                created_at: "2026-12-24T10:00:00Z"
+            }
+            let events: Vec<Event> = [e1, e2, e3]
+            let roots = touched_repo_roots(events)
+            let expected: Vec<str> = [normalize_path(repo)]
+            assert roots == expected
+        })?
+    }
+}

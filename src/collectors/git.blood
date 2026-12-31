@@ -1,0 +1,775 @@
+namespace recap
+
+// Git history collector ported from src/collectors/git.rs.
+// Shared discovery helpers (`git_root_for`, `discover_repos`,
+// `canonical_repo_root`, `origin_project_path`) mirror the Rust API while
+// paths are plain `str` values. `collect_git` assembles the candidate roots
+// (configured scan roots expanded + touched roots), `collect_git_roots`
+// mirrors Rust's `collect` core (explicit roots + touched).
+
+priv const MAX_GIT_WORKERS: u64 = 8
+priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Eq, Show)
+priv struct GitRunError {
+    pub message: str
+}
+
+@derive(std.Json)
+struct GitCommitPayload {
+    author: str
+    body: str
+    branch: str
+    files: Vec<str>
+    hash: str
+    message: str
+    remote_url: str
+    repo_root: str
+    short_hash: str
+}
+
+@derive(std.Json)
+struct GitStatusPayload {
+    files: Vec<str>
+    repo_root: str
+}
+
+struct RootScan {
+    req: CollectRequest
+    touched_canon: Vec<str>
+    now_in_window: bool
+    status_stamp: str
+    now: str
+    window_end: str
+    since_arg: str
+    until_arg: str
+    format_arg: str
+}
+
+struct RootFragment {
+    commits: Vec<(str, Event)>
+    statuses: Vec<Event>
+    warnings: Vec<str>
+}
+
+struct ParsedCommit {
+    hash: str
+    short_hash: str
+    author_date: str
+    decorations: str
+    author: str
+    subject: str
+    body: str
+    files: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Shared path / repo discovery helpers
+// ---------------------------------------------------------------------------
+
+priv fn git_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn git_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.stat(path)? }
+    match res {
+        .Ok(st) => match st.kind {
+            .Dir => true
+            .Symlink => {
+                let real_res = try { std.path.resolve(path)? }
+                let .Ok(real) = real_res else { return false }
+                let stat_res = try { std.sys.Fs.stat(real)? }
+                match stat_res {
+                    .Ok(target) => target.kind is .Dir
+                    .Err(_) => false
+                }
+            }
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn git_resolve_path(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) ?? path.clone()
+}
+
+/// Nearest ancestor of `path` (or `path` itself) that contains a `.git` entry.
+pub fn git_root_for(path: str) -> Option<str> needs { std.sys.Fs } {
+    let start = if git_is_dir(path) {
+        path.clone()
+    } else {
+        let res = try { std.path.parent(path)? }
+        let .Ok(parent) = res else { return .None }
+        parent
+    }
+    let cur = normalize_path(start)
+    loop {
+        if git_path_exists(std.path.join(cur, ".git")) {
+            return .Some(cur.clone())
+        }
+        let pres = try { std.path.parent(cur)? }
+        let .Ok(parent) = pres else { return .None }
+        if parent == cur || parent.is_empty() {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+fn git_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+priv fn git_status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: ${code}"
+        .Signal { number } => "signal: ${number}"
+        .Unknown => "unknown status"
+    }
+}
+
+/// Run `git -C <root> <args...>` via `env -u` so ambient repository variables
+/// cannot override `-C` (std.sys.Command exposes no env-mutation helper in
+/// Blood 0.0.28). Returns stdout on success or a Rust-compatible error text.
+fn git_run(root: str, args: [str]) -> Result<str, GitRunError> needs { std.sys.Process } {
+    let sub = if args.len() > 0 { args[0].clone() } else { "command" }
+    let cmd = std.sys.command("env")
+    for a in ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let out_res = try std.sys.Process.run_status(cmd)
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(e) => {
+            let msg = if e.kind is .TimedOut {
+                "git $sub timed out"
+            } else {
+                "failed to spawn git: ${std.sys.IoKind.message(e.kind)}"
+            }
+            return .Err(GitRunError { message: msg })
+        }
+    }
+    if out.timed_out {
+        return .Err(GitRunError { message: "git $sub timed out" })
+    }
+    if !git_exit_ok(out.status) {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() {
+            "git $sub exited with status ${git_status_text(out.status)}"
+        } else {
+            "git $sub failed: $detail"
+        }
+        return .Err(GitRunError { message: msg })
+    }
+    .Ok(out.stdout)
+}
+
+/// Canonical repository root for `path`: resolves linked git worktrees to the
+/// main worktree root (`--git-common-dir`'s parent). Falls back to the plain
+/// `git_root_for` result when git cannot be queried.
+pub fn canonical_repo_root(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(top) = git_root_for(path) else { return .None }
+    if git_is_dir(std.path.join(top, ".git")) {
+        return .Some(top)
+    }
+    match git_run(top, ["rev-parse", "--git-common-dir"]) {
+        .Ok(common) => {
+            let c = common.trim()
+            if c.is_empty() {
+                return .Some(top)
+            }
+            let abs = if c.starts_with("/") {
+                normalize_path(c)
+            } else {
+                normalize_path(std.path.join(top, c))
+            }
+            if abs.ends_with("/.git") || abs == ".git" {
+                let parent = try { std.path.parent(abs)? }
+                match parent {
+                    .Ok(p) => return .Some(p)
+                    .Err(_) => {}
+                }
+            }
+            .Some(top)
+        }
+        .Err(_) => .Some(top)
+    }
+}
+
+/// Extract `group/project` from an HTTPS or scp-style git remote URL.
+pub fn remote_path_from_url(url: str) -> Option<str> {
+    let u = url.trim()
+    if u.is_empty() {
+        return .None
+    }
+    let rest: str = ""
+    if u.contains("://") {
+        let idx = u.find("://") ?? 0
+        let after = u[idx + 3..]
+        if !after.contains("/") {
+            return .None
+        }
+        let slash = after.find("/") ?? 0
+        rest = own_text(after[slash + 1..])
+    } else if u.contains(":") {
+        let idx = u.find(":") ?? 0
+        rest = own_text(u[idx + 1..])
+    } else {
+        return .None
+    }
+    let cur = rest
+    while cur.starts_with("/") {
+        cur = own_text(cur[1..])
+    }
+    while cur.ends_with("/") {
+        cur = own_text(cur[0..cur.len() - 1])
+    }
+    while cur.ends_with(".git") {
+        cur = own_text(cur[0..cur.len() - 4])
+    }
+    while cur.ends_with("/") {
+        cur = own_text(cur[0..cur.len() - 1])
+    }
+    if cur.is_empty() || !cur.contains("/") {
+        return .None
+    }
+    for i in 0..cur.len() {
+        let c = cur.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// Project path (e.g. `group/project`) of a repository's `origin` remote, if parseable.
+pub fn origin_project_path(root: str) -> Option<str> needs { std.sys.Process } {
+    match git_run(root, ["remote", "get-url", "origin"]) {
+        .Ok(url) => remote_path_from_url(url.trim()),
+        .Err(_) => .None
+    }
+}
+
+priv fn detect_remote(root: str) -> str needs { std.sys.Process } {
+    match git_run(root, ["remote", "get-url", "origin"]) {
+        .Ok(out) => {
+            let url = out.trim()
+            if !url.is_empty() {
+                return url.clone()
+            }
+        }
+        .Err(_) => {}
+    }
+    match git_run(root, ["remote", "-v"]) {
+        .Ok(out) => {
+            for line in out.lines() {
+                let trimmed = line.trim()
+                if !trimmed.is_empty() {
+                    return trimmed.clone()
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    ""
+}
+
+priv fn walk_repos(dir: str, depth: u64, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if git_path_exists(std.path.join(dir, ".git")) {
+        out.push(normalize_path(dir))
+        return
+    }
+    if depth >= max_depth {
+        return
+    }
+    let res = try { std.sys.Fs.list(dir)? }
+    let .Ok(entries) = res else { return }
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with(".") {
+            continue
+        }
+        let path = std.path.join(dir, name)
+        if git_is_dir(path) {
+            walk_repos(path, depth + 1, max_depth, mut out)
+        }
+    }
+}
+
+/// Find git repositories under the given scan roots (depth-limited, skips hidden dirs).
+pub fn discover_repos(scan_roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for root in scan_roots {
+        if git_is_dir(root) {
+            walk_repos(root, 0, 3, mut found)
+        }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// Canonical repository roots touched by a slice of events (agent working
+/// directories, edited/read files, git roots). Missing paths are ignored.
+pub fn touched_repo_roots(events: Vec<Event>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let roots: Vec<str> = []
+    for event in events {
+        if event.source == "git" {
+            continue
+        }
+        let pres = try { std.json.Value.parse(event.payload_json)? }
+        let .Ok(payload) = pres else { continue }
+        for key in ["cwd", "directory", "project_dir", "file_path"] {
+            let .Some(v) = payload.get_view(key) else { continue }
+            let .Some(raw_s) = v.as_str() else { continue }
+            let raw = raw_s.trim()
+            if raw.is_empty() {
+                continue
+            }
+            if !raw.starts_with("/") {
+                continue
+            }
+            let .Some(root) = git_root_for(raw) else { continue }
+            let canonical = canonical_repo_root(root) ?? normalize_path(root)
+            let norm = normalize_path(canonical)
+            if !roots.contains(norm) {
+                roots.push(norm)
+            }
+        }
+    }
+    roots.sort()
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Commit parsing / branch decorations
+// ---------------------------------------------------------------------------
+
+priv fn strip_leading_crlf(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 13 || s.byte(i) == 10) {
+        i += 1
+    }
+    own_text(s[i..])
+}
+
+priv fn splitn_fields(record: str, sep: str, max_parts: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while out.len() + 1 < max_parts {
+        if !record[start..].contains(sep) {
+            break
+        }
+        let rel = record[start..].find(sep) ?? 0
+        let idx = start + rel
+        out.push(own_text(record[start..idx]))
+        start = idx + sep.len()
+    }
+    out.push(own_text(record[start..]))
+    out
+}
+
+/// Parse one `git log` record produced by the collector's `--format` string.
+priv fn parse_commit_record(record_in: str) -> Option<ParsedCommit> {
+    let record = strip_leading_crlf(record_in)
+    if record.trim().is_empty() {
+        return .None
+    }
+    let fields = splitn_fields(record, "\x1f", 9)
+    if fields.len() < 9 {
+        return .None
+    }
+    let hash = fields[0].trim()
+    if hash.is_empty() {
+        return .None
+    }
+    let short_hash = fields[1].trim()
+    let author_date = fields[2].trim()
+    let decorations = fields[4].clone()
+    let author = fields[5].trim()
+    let subject = fields[6].clone()
+    let body = fields[7].clone()
+    let files_part = fields[8]
+    let files: Vec<str> = []
+    for line in files_part.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            files.push(t.clone())
+        }
+    }
+    .Some(ParsedCommit {
+        hash: hash.clone()
+        short_hash: short_hash.clone()
+        author_date: author_date.clone()
+        decorations: decorations
+        author: author.clone()
+        subject: subject
+        body: body
+        files: files
+    })
+}
+
+/// Extract the branch name from git's `%D` decoration list.
+priv fn branch_from_decorations(decorations: str) -> str {
+    let parts: Vec<str> = []
+    for raw in decorations.split(",") {
+        let p = raw.trim()
+        if !p.is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    for part in parts {
+        if part.starts_with("HEAD -> ") {
+            let rest = part[8..].trim()
+            if !rest.is_empty() {
+                return rest.clone()
+            }
+        }
+    }
+    if parts.len() > 0 {
+        let first = parts[0].trim()
+        let name = first
+        if name.starts_with("HEAD -> ") {
+            name = name[8..].trim()
+        }
+        if name.starts_with("tag: ") {
+            name = name[5..].trim()
+        }
+        if name.starts_with("origin/") {
+            name = name[7..].trim()
+        }
+        if !name.is_empty() {
+            return name.clone()
+        }
+    }
+    "HEAD"
+}
+
+// ---------------------------------------------------------------------------
+// Collection
+// ---------------------------------------------------------------------------
+
+/// Collect git events for the window across candidate roots assembled from
+/// `cfg.scan_roots` (tilde-expanded, discovered up to depth 3) plus the
+/// caller-supplied `touched` repository roots (typically from
+/// `touched_repo_roots(events)`). Emits the candidate-repo trace line that
+/// Rust's `collect_range` emitted before calling `git::collect`.
+pub fn collect_git(
+    cfg: GitConfig,
+    req: CollectRequest,
+    touched: Vec<str>,
+    tr: Trace,
+) -> CollectOutcome
+needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks,
+}
+fails { CollectorError } {
+    let scan_roots: Vec<str> = []
+    for p in cfg.scan_roots {
+        scan_roots.push(expand_tilde(p))
+    }
+    let discovered = discover_repos(scan_roots)
+    let roots: Vec<str> = []
+    for t in touched {
+        let norm = normalize_path(t)
+        if !roots.contains(norm) {
+            roots.push(norm)
+        }
+    }
+    for r in move discovered {
+        if !roots.contains(r) {
+            roots.push(r)
+        }
+    }
+    let filtered: Vec<str> = []
+    for r in move roots {
+        if git_path_exists(std.path.join(r, ".git")) {
+            filtered.push(r)
+        }
+    }
+    filtered.sort()
+    tr.line(
+        "git",
+        "${filtered.len()} candidate repo(s) (${touched.len()} touched by this window's events)",
+    )
+    collect_git_roots(req, filtered, touched, tr)?
+}
+
+/// Core collector mirroring Rust `git::collect(cfg, req, roots, touched)`:
+/// explicit candidate roots plus touched roots, parallel per-root scans, and
+/// deterministic merge in root order.
+pub fn collect_git_roots(
+    req: CollectRequest,
+    roots: Vec<str>,
+    touched: Vec<str>,
+    tr: Trace,
+) -> CollectOutcome
+needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks,
+}
+fails { CollectorError } {
+    let window_end = format_rfc3339(req.end)
+    let now_utc = std.sys.Clock.wall()
+    let now = format_rfc3339(now_utc)
+    let now_in_window = now_utc >= req.start && now_utc < req.end
+    let status_stamp = now.clone()
+
+    let touched_canon: Vec<str> = []
+    for r in touched {
+        if git_is_dir(r) {
+            let key = canonical_repo_root(r) ?? normalize_path(r)
+            if !touched_canon.contains(key) {
+                touched_canon.push(key)
+            }
+        }
+    }
+
+    let seen_roots = Set.new<str>()
+    let unique_roots: Vec<str> = []
+    for r in roots {
+        let norm = normalize_path(r)
+        if !git_is_dir(norm) {
+            continue
+        }
+        if !git_path_exists(std.path.join(norm, ".git")) {
+            continue
+        }
+        let key = git_resolve_path(norm)
+        if seen_roots.insert(move key) {
+            unique_roots.push(norm)
+        }
+    }
+
+    let since_ts = std.time.add(req.start, std.time.seconds(-86400i64)) ?? req.start
+    let until_ts = std.time.add(req.end, std.time.seconds(86400i64)) ?? req.end
+    let since_s = format_rfc3339(since_ts)
+    let until_s = format_rfc3339(until_ts)
+    let since_arg = "--since=$since_s"
+    let until_arg = "--until=$until_s"
+    let format_arg = "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f"
+
+    let scan = RootScan {
+        req: CollectRequest { start: req.start, end: req.end }
+        touched_canon: touched_canon
+        now_in_window: now_in_window
+        status_stamp: status_stamp
+        now: now
+        window_end: window_end
+        since_arg: since_arg
+        until_arg: until_arg
+        format_arg: format_arg
+    }
+
+    // Scan candidate repos concurrently, each into its own fragment. Results
+    // stay in original root order, so dedupe/warnings/events are deterministic.
+    let fragments: Vec<RootFragment> = if unique_roots.len() == 0 {
+        Vec.new<RootFragment>()
+    } else {
+        let n = unique_roots.len()
+        let workers = if n < MAX_GIT_WORKERS { n } else { MAX_GIT_WORKERS }
+        std.tasks.for_n_bounded(n, workers) { i => collect_root(unique_roots[i], scan, tr) }
+    }
+
+    let outcome = CollectOutcome { events: [], cursor: .None, warnings: [] }
+    let seen_commits = Set.new<str>()
+    for fragment in move fragments {
+        for pair in move fragment.commits {
+            if seen_commits.insert(move pair.0) {
+                outcome.events.push(pair.1)
+            }
+        }
+        for status in move fragment.statuses {
+            outcome.events.push(status)
+        }
+        for warning in move fragment.warnings {
+            outcome.warnings.push(warning)
+        }
+    }
+
+    outcome.events.sort_by { a, b =>
+        let c = std.text.cmp(a.started_at, b.started_at)
+        if c == .Equal {
+            std.text.cmp(a.id, b.id)
+        } else {
+            c
+        }
+    }
+    let cursor: Option<str> = .None
+    for ev in outcome.events {
+        cursor = .Some(ev.started_at.clone())
+    }
+    outcome.cursor = cursor
+    outcome
+}
+
+priv fn collect_root(root: str, scan: RootScan, tr: Trace) -> RootFragment
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fragment = RootFragment {
+        commits: []
+        statuses: []
+        warnings: []
+    }
+    // Linked worktrees belong to the main repository's project; commits are
+    // read from the passed root but attributed to the canonical repository root.
+    let canonical = canonical_repo_root(root) ?? root.clone()
+    let repo_root = canonical.clone()
+    // Remote URLs may embed credentials (https://user:token@host/...).
+    let remote_url = redact_secrets(detect_remote(canonical))
+    let root_key = root.clone()
+    let window_commits: u64 = 0
+
+    let log_args: Vec<str> = [
+        "log",
+        scan.since_arg.clone(),
+        scan.until_arg.clone(),
+        scan.format_arg.clone(),
+        "--name-only",
+    ]
+    match git_run(root, log_args) {
+        .Ok(stdout) => {
+            for record in stdout.split("\x1e") {
+                let .Some(commit) = parse_commit_record(record) else { continue }
+                let ad = commit.author_date.trim()
+                let .Some(author_dt) = parse_rfc3339(ad) else { continue }
+                if author_dt < scan.req.start || author_dt >= scan.req.end {
+                    continue
+                }
+                window_commits += 1
+                let hash_key = commit.hash.clone()
+                let title = clean_title(commit.subject, 120)
+                let body = truncate_chars(redact_secrets(commit.body.trim()), 1000)
+                let branch = branch_from_decorations(commit.decorations)
+                let digest = sha256_hex("git|commit|${commit.hash}")
+                let short = digest[0..16].clone()
+                let id = "evt_$short"
+                let payload = GitCommitPayload {
+                    author: commit.author.clone()
+                    body: body.clone()
+                    branch: branch.clone()
+                    files: commit.files.clone()
+                    hash: commit.hash.clone()
+                    message: title.clone()
+                    remote_url: remote_url.clone()
+                    repo_root: repo_root.clone()
+                    short_hash: commit.short_hash.clone()
+                }
+                let payload_json = std.json.encode(payload)
+                let started_at = format_rfc3339(author_dt)
+                fragment.commits.push((
+                    hash_key,
+                    Event {
+                        id: id
+                        source: "git"
+                        kind: "git_commit"
+                        started_at: started_at
+                        ended_at: .None
+                        project_id: .None
+                        title: .Some(title)
+                        payload_json: payload_json
+                        confidence: 0.0
+                        created_at: scan.now.clone()
+                    },
+                ))
+            }
+        }
+        .Err(err) => {
+            tr.line("git", "${repo_root}: git log failed: ${err.message}")
+            fragment.warnings.push("git collector: ${repo_root}: ${err.message}")
+        }
+    }
+
+    // Only repos with in-window commits or real agent activity get a
+    // dirty-tree snapshot; untouched scan-root repos stay out of the report.
+    let repo_touched = scan.touched_canon.contains(canonical)
+    let status_desc = "status skipped"
+    if scan.now_in_window && (repo_touched || window_commits > 0) {
+        match git_run(root, ["status", "--porcelain"]) {
+            .Ok(stdout) => {
+                let lines: Vec<str> = []
+                for line in stdout.lines() {
+                    if !line.trim().is_empty() {
+                        lines.push(line.clone())
+                    }
+                }
+                if lines.len() == 0 {
+                    status_desc = "clean"
+                } else {
+                    let file_count = lines.len()
+                    status_desc = "dirty ($file_count file(s))"
+                    let files: Vec<str> = []
+                    for line in lines {
+                        let rest_full = if line.len() >= 3 {
+                            line[3..].trim()
+                        } else {
+                            ""
+                        }
+                        let first = if rest_full.contains(" -> ") {
+                            let idx = rest_full.find(" -> ") ?? 0
+                            rest_full[0..idx].trim()
+                        } else {
+                            rest_full
+                        }
+                        files.push(own_text(first.trim()))
+                    }
+                    // Stable per repo + window (so a day's snapshot id is
+                    // stable), stamped at collection time inside the window.
+                    let digest = sha256_hex("git|status|${root_key}|${scan.window_end}")
+                    let short = digest[0..16].clone()
+                    let id = "evt_$short"
+                    let payload = GitStatusPayload {
+                        files: files
+                        repo_root: repo_root.clone()
+                    }
+                    let payload_json = std.json.encode(payload)
+                    let status_title = if file_count == 1 {
+                        "Uncommitted changes in 1 file"
+                    } else {
+                        "Uncommitted changes in $file_count files"
+                    }
+                    fragment.statuses.push(Event {
+                        id: id
+                        source: "git"
+                        kind: "git_status"
+                        started_at: scan.status_stamp.clone()
+                        ended_at: .None
+                        project_id: .None
+                        title: .Some(status_title)
+                        payload_json: payload_json
+                        confidence: 0.0
+                        created_at: scan.now.clone()
+                    })
+                }
+            }
+            .Err(err) => {
+                status_desc = "status failed: ${err.message}"
+                fragment.warnings.push("git collector: ${repo_root}: ${err.message}")
+            }
+        }
+    }
+    tr.line(
+        "git",
+        "${repo_root}: ${window_commits} commit(s) in window, ${status_desc}",
+    )
+    fragment
+}
