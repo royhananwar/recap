@@ -1294,7 +1294,7 @@ priv fn cp_vintro(provider: ProviderConfig, tr: Trace) needs { std.sys.Stdio } {
     tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${provider.endpoint}$reasoning")
 }
 
-priv fn cp_warn(msg: str) needs { std.sys.Stdio } {
+priv fn lc_warn(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("warning: llm: $msg — using deterministic text")
 }
 
@@ -1378,7 +1378,7 @@ pub fn compose_daily(
 
     let api_key = cp_api_key(cfg)
     if cp_missing_config_reason(provider, api_key) is .Some(reason) {
-        cp_warn(reason)
+        lc_warn(reason)
         tr.line("llm", "compose skipped: $reason → deterministic report")
         return report.clone()
     }
@@ -1392,7 +1392,7 @@ pub fn compose_daily(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose request failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             return report.clone()
         }
     }
@@ -1435,7 +1435,7 @@ pub fn compose_daily(
             if rewritten == 0 {
                 let secs = cp_fmt_secs(cp_elapsed_secs(timer))
                 tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
-                cp_warn("compose reply matched no known project")
+                lc_warn("compose reply matched no known project")
                 return report.clone()
             }
             let md = recap.render_plain(updated)
@@ -1453,7 +1453,7 @@ pub fn compose_daily(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             report.clone()
         }
     }
@@ -1480,7 +1480,7 @@ pub fn compose_week(
 
     let api_key = cp_api_key(cfg)
     if cp_missing_config_reason(provider, api_key) is .Some(reason) {
-        cp_warn(reason)
+        lc_warn(reason)
         tr.line("llm", "compose skipped: $reason → deterministic report")
         return report.clone()
     }
@@ -1494,7 +1494,7 @@ pub fn compose_week(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose request failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             return report.clone()
         }
     }
@@ -1537,7 +1537,7 @@ pub fn compose_week(
             if rewritten == 0 {
                 let secs = cp_fmt_secs(cp_elapsed_secs(timer))
                 tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
-                cp_warn("compose reply matched no known project")
+                lc_warn("compose reply matched no known project")
                 return report.clone()
             }
             let md = recap.render_week_plain(updated)
@@ -1555,7 +1555,7 @@ pub fn compose_week(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             report.clone()
         }
     }
@@ -1584,7 +1584,7 @@ pub fn compose_standup(
 
     let api_key = cp_api_key(cfg)
     if cp_missing_config_reason(provider, api_key) is .Some(reason) {
-        cp_warn(reason)
+        lc_warn(reason)
         tr.line("llm", "compose skipped: $reason → deterministic report")
         return report.clone()
     }
@@ -1599,7 +1599,7 @@ pub fn compose_standup(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose request failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             return report.clone()
         }
     }
@@ -1643,7 +1643,7 @@ pub fn compose_standup(
             if rewritten_projects == 0 && !blockers_rewritten {
                 let secs = cp_fmt_secs(cp_elapsed_secs(timer))
                 tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
-                cp_warn("compose reply matched no known project")
+                lc_warn("compose reply matched no known project")
                 return report.clone()
             }
             let after = if repaired { " (after repair)" } else { "" }
@@ -1654,7 +1654,7 @@ pub fn compose_standup(
         .Err(e) => {
             let secs = cp_fmt_secs(cp_elapsed_secs(timer))
             tr.line("llm", "compose failed in $secs: $e → deterministic report")
-            cp_warn(e)
+            lc_warn(e)
             report.clone()
         }
     }

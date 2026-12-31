@@ -190,21 +190,21 @@ priv fn codex_walk_jsonl(dir: str, mut files: Vec<str>, mut st: CodexState) need
 }
 
 // ---------------------------------------------------------------------------
-// JSON helpers (all private names prefixed `cd_`)
+// JSON helpers (all private names prefixed `cdx_`)
 // ---------------------------------------------------------------------------
 
-priv fn cd_vstr(s: str) -> std.json.Value {
+priv fn cdx_vstr(s: str) -> std.json.Value {
     std.json.Value.Str { value: s.clone() }
 }
 
-priv fn cd_new_object() -> std.json.ObjectBuilder {
+priv fn cdx_new_object() -> std.json.ObjectBuilder {
     std.json.ObjectBuilder {
         keys: std.buf.new<str>(),
         values: std.buf.new<std.json.Value>(),
     }
 }
 
-priv fn cd_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+priv fn cdx_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
     let r = try { v.get(key)? }
     match r {
         .Ok(x) => .Some(x)
@@ -212,20 +212,20 @@ priv fn cd_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
     }
 }
 
-priv fn cd_json_str(v: std.json.Value, key: str) -> Option<str> {
-    let .Some(x) = cd_json_field(v, key) else { return .None }
+priv fn cdx_json_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = cdx_json_field(v, key) else { return .None }
     if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
 }
 
-priv fn cd_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
-    let .Some(s) = cd_json_str(v, key) else { return .None }
+priv fn cdx_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cdx_json_str(v, key) else { return .None }
     let t = s.trim()
     if t.len() == 0 { return .None }
     .Some(t.clone())
 }
 
-priv fn cd_parse_ts_field(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
-    let .Some(s) = cd_json_str(v, key) else { return .None }
+priv fn cdx_parse_ts_field(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
+    let .Some(s) = cdx_json_str(v, key) else { return .None }
     recap.parse_rfc3339(s)
 }
 
@@ -233,52 +233,52 @@ priv fn cd_parse_ts_field(v: std.json.Value, key: str) -> Option<std.time.Timest
 // Payload builders
 // ---------------------------------------------------------------------------
 
-priv fn cd_payload_text(ctx: CodexFileCtx, text: str) -> str {
-    let b = cd_new_object()
-    if ctx.cwd is .Some(c) { b.push("cwd", cd_vstr(c)) }
-    b.push("file", cd_vstr(ctx.file))
-    b.push("session_id", cd_vstr(ctx.session_id))
-    b.push("text", cd_vstr(text))
+priv fn cdx_payload_text(ctx: CodexFileCtx, text: str) -> str {
+    let b = cdx_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", cdx_vstr(c)) }
+    b.push("file", cdx_vstr(ctx.file))
+    b.push("session_id", cdx_vstr(ctx.session_id))
+    b.push("text", cdx_vstr(text))
     b.finish().encode()
 }
 
-priv fn cd_payload_error(ctx: CodexFileCtx, tool: str, error: str) -> str {
-    let b = cd_new_object()
-    if ctx.cwd is .Some(c) { b.push("cwd", cd_vstr(c)) }
-    b.push("error", cd_vstr(error))
-    b.push("file", cd_vstr(ctx.file))
-    b.push("session_id", cd_vstr(ctx.session_id))
-    b.push("tool", cd_vstr(tool))
+priv fn cdx_payload_error(ctx: CodexFileCtx, tool: str, error: str) -> str {
+    let b = cdx_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", cdx_vstr(c)) }
+    b.push("error", cdx_vstr(error))
+    b.push("file", cdx_vstr(ctx.file))
+    b.push("session_id", cdx_vstr(ctx.session_id))
+    b.push("tool", cdx_vstr(tool))
     b.finish().encode()
 }
 
-priv fn cd_payload_file(ctx: CodexFileCtx, tool: str, file_path: str) -> str {
-    let b = cd_new_object()
-    if ctx.cwd is .Some(c) { b.push("cwd", cd_vstr(c)) }
-    b.push("file", cd_vstr(ctx.file))
-    b.push("file_path", cd_vstr(file_path))
-    b.push("session_id", cd_vstr(ctx.session_id))
-    b.push("tool", cd_vstr(tool))
+priv fn cdx_payload_file(ctx: CodexFileCtx, tool: str, file_path: str) -> str {
+    let b = cdx_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", cdx_vstr(c)) }
+    b.push("file", cdx_vstr(ctx.file))
+    b.push("file_path", cdx_vstr(file_path))
+    b.push("session_id", cdx_vstr(ctx.session_id))
+    b.push("tool", cdx_vstr(tool))
     b.finish().encode()
 }
 
-priv fn cd_payload_command(ctx: CodexFileCtx, tool: str, command: str) -> str {
-    let b = cd_new_object()
-    b.push("command", cd_vstr(command))
-    if ctx.cwd is .Some(c) { b.push("cwd", cd_vstr(c)) }
-    b.push("file", cd_vstr(ctx.file))
-    b.push("session_id", cd_vstr(ctx.session_id))
-    b.push("tool", cd_vstr(tool))
+priv fn cdx_payload_command(ctx: CodexFileCtx, tool: str, command: str) -> str {
+    let b = cdx_new_object()
+    b.push("command", cdx_vstr(command))
+    if ctx.cwd is .Some(c) { b.push("cwd", cdx_vstr(c)) }
+    b.push("file", cdx_vstr(ctx.file))
+    b.push("session_id", cdx_vstr(ctx.session_id))
+    b.push("tool", cdx_vstr(tool))
     b.finish().encode()
 }
 
-priv fn cd_payload_tool_call(ctx: CodexFileCtx, tool: str, summary: str) -> str {
-    let b = cd_new_object()
-    if ctx.cwd is .Some(c) { b.push("cwd", cd_vstr(c)) }
-    b.push("file", cd_vstr(ctx.file))
-    b.push("session_id", cd_vstr(ctx.session_id))
-    b.push("summary", cd_vstr(summary))
-    b.push("tool", cd_vstr(tool))
+priv fn cdx_payload_tool_call(ctx: CodexFileCtx, tool: str, summary: str) -> str {
+    let b = cdx_new_object()
+    if ctx.cwd is .Some(c) { b.push("cwd", cdx_vstr(c)) }
+    b.push("file", cdx_vstr(ctx.file))
+    b.push("session_id", cdx_vstr(ctx.session_id))
+    b.push("summary", cdx_vstr(summary))
+    b.push("tool", cdx_vstr(tool))
     b.finish().encode()
 }
 
@@ -327,10 +327,10 @@ priv fn codex_has_response_records(lines: Vec<str>) -> bool {
         if trimmed.len() == 0 { continue }
         let parsed = try { std.json.Value.parse(trimmed)? }
         let .Ok(value) = parsed else { continue }
-        if cd_json_str(value, "type") is .Some(t) {
+        if cdx_json_str(value, "type") is .Some(t) {
             if t == "response_item" {
-                if cd_json_field(value, "payload") is .Some(payload) {
-                    if cd_json_str(payload, "type") is .Some(pt) {
+                if cdx_json_field(value, "payload") is .Some(payload) {
+                    if cdx_json_str(payload, "type") is .Some(pt) {
                         if pt == "message" || pt == "function_call" || pt == "custom_tool_call" {
                             return true
                         }
@@ -385,15 +385,15 @@ priv fn codex_process_line(
     mut ctx: CodexFileCtx,
     mut st: CodexState,
 ) needs { std.sys.Clock } {
-    let .Some(typ) = cd_json_str(value, "type") else { return }
-    let payload_opt = cd_json_field(value, "payload")
+    let .Some(typ) = cdx_json_str(value, "type") else { return }
+    let payload_opt = cdx_json_field(value, "payload")
 
     if typ == "session_meta" {
         if payload_opt is .Some(payload) {
-            if cd_nonempty_str(payload, "id") is .Some(id) {
+            if cdx_nonempty_str(payload, "id") is .Some(id) {
                 ctx.session_id = id.clone()
             }
-            if cd_nonempty_str(payload, "cwd") is .Some(c) {
+            if cdx_nonempty_str(payload, "cwd") is .Some(c) {
                 ctx.cwd = .Some(c.clone())
             }
         }
@@ -401,14 +401,14 @@ priv fn codex_process_line(
     }
     if typ == "turn_context" {
         if payload_opt is .Some(payload) {
-            if cd_nonempty_str(payload, "cwd") is .Some(c) {
+            if cdx_nonempty_str(payload, "cwd") is .Some(c) {
                 ctx.cwd = .Some(c.clone())
             }
         }
         return
     }
 
-    let .Some(ts_text) = cd_json_str(value, "timestamp") else { return }
+    let .Some(ts_text) = cdx_json_str(value, "timestamp") else { return }
     let .Some(ts) = recap.parse_rfc3339(ts_text) else { return }
     if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
 
@@ -427,30 +427,30 @@ priv fn codex_process_event_msg(
     mut ctx: CodexFileCtx,
     mut st: CodexState,
 ) needs { std.sys.Clock } {
-    let .Some(pt) = cd_json_str(payload, "type") else { return }
+    let .Some(pt) = cdx_json_str(payload, "type") else { return }
     let item_key = "L${line_idx}"
     if pt == "user_message" {
         let .Some(text) = codex_message_text(payload) else { return }
         if text.trim().len() == 0 { return }
         let title = recap.clean_title(text, CODEX_PROMPT_TITLE_MAX)
         let excerpt = recap.truncate_chars(recap.redact_secrets(text), CODEX_PAYLOAD_TEXT_MAX)
-        let payload_json = cd_payload_text(ctx, excerpt)
+        let payload_json = cdx_payload_text(ctx, excerpt)
         codex_emit(mut st, ctx, item_key, 0, ts, "prompt", title, payload_json)
     } else if pt == "agent_message" {
         let .Some(text) = codex_message_text(payload) else { return }
         if text.trim().len() == 0 { return }
         let title = recap.clean_title(text, CODEX_ASSIST_TITLE_MAX)
         let excerpt = recap.truncate_chars(recap.redact_secrets(text), CODEX_PAYLOAD_TEXT_MAX)
-        let payload_json = cd_payload_text(ctx, excerpt)
+        let payload_json = cdx_payload_text(ctx, excerpt)
         codex_emit(mut st, ctx, item_key, 0, ts, "assistant_text", title, payload_json)
     }
 }
 
 priv fn codex_message_text(payload: std.json.Value) -> Option<str> {
-    if cd_json_str(payload, "message") is .Some(s) {
+    if cdx_json_str(payload, "message") is .Some(s) {
         if s.trim().len() > 0 { return .Some(s.clone()) }
     }
-    if cd_json_str(payload, "text") is .Some(s) {
+    if cdx_json_str(payload, "text") is .Some(s) {
         if s.trim().len() > 0 { return .Some(s.clone()) }
     }
     .None
@@ -463,19 +463,19 @@ priv fn codex_process_response_item(
     mut ctx: CodexFileCtx,
     mut st: CodexState,
 ) needs { std.sys.Clock } {
-    let .Some(pt) = cd_json_str(payload, "type") else { return }
+    let .Some(pt) = cdx_json_str(payload, "type") else { return }
     if pt == "message" {
         codex_process_message(payload, line_idx, ts, mut ctx, mut st)
     } else if pt == "function_call" || pt == "custom_tool_call" {
         codex_process_tool_call(payload, line_idx, ts, mut ctx, mut st)
     } else if pt == "function_call_output" || pt == "custom_tool_call_output" {
-        if cd_nonempty_str(payload, "error") is .Some(err_text) {
+        if cdx_nonempty_str(payload, "error") is .Some(err_text) {
             let tool = "tool"
-            let item_key = cd_nonempty_str(payload, "call_id") ?? "L${line_idx}"
+            let item_key = cdx_nonempty_str(payload, "call_id") ?? "L${line_idx}"
             let red = recap.truncate_chars(recap.redact_secrets(err_text), CODEX_PAYLOAD_TEXT_MAX)
             let title = recap.clean_title(err_text, CODEX_PATH_TITLE_MAX)
             let t = if title.trim().len() == 0 { "Tool error" } else { title }
-            let payload_json = cd_payload_error(ctx, tool, red)
+            let payload_json = cdx_payload_error(ctx, tool, red)
             codex_emit(mut st, ctx, item_key, 0, ts, "tool_error", t, payload_json)
         }
     }
@@ -488,10 +488,10 @@ priv fn codex_process_message(
     mut ctx: CodexFileCtx,
     mut st: CodexState,
 ) needs { std.sys.Clock } {
-    let .Some(role) = cd_json_str(payload, "role") else { return }
+    let .Some(role) = cdx_json_str(payload, "role") else { return }
     if role != "user" && role != "assistant" { return }
-    let item_key = cd_nonempty_str(payload, "id") ?? "L${line_idx}"
-    let .Some(content) = cd_json_field(payload, "content") else { return }
+    let item_key = cdx_nonempty_str(payload, "id") ?? "L${line_idx}"
+    let .Some(content) = cdx_json_field(payload, "content") else { return }
     if content.as_str() is .Some(text) {
         codex_emit_message_text(role, text, item_key, 0, ts, mut ctx, mut st)
         return
@@ -503,7 +503,7 @@ priv fn codex_process_message(
             let text_opt: Option<str> = if block.as_str() is .Some(s) {
                 .Some(s.clone())
             } else {
-                cd_json_str(block, "text")
+                cdx_json_str(block, "text")
             }
             let .Some(text) = text_opt else { continue }
             codex_emit_message_text(role, text, item_key, idx, ts, mut ctx, mut st)
@@ -525,11 +525,11 @@ priv fn codex_emit_message_text(
     let excerpt = recap.truncate_chars(recap.redact_secrets(text), CODEX_PAYLOAD_TEXT_MAX)
     if role == "user" {
         let title = recap.clean_title(text, CODEX_PROMPT_TITLE_MAX)
-        let payload_json = cd_payload_text(ctx, excerpt)
+        let payload_json = cdx_payload_text(ctx, excerpt)
         codex_emit(mut st, ctx, item_key, block_idx, ts, "prompt", title, payload_json)
     } else {
         let title = recap.clean_title(text, CODEX_ASSIST_TITLE_MAX)
-        let payload_json = cd_payload_text(ctx, excerpt)
+        let payload_json = cdx_payload_text(ctx, excerpt)
         codex_emit(mut st, ctx, item_key, block_idx, ts, "assistant_text", title, payload_json)
     }
 }
@@ -541,11 +541,11 @@ priv fn codex_process_tool_call(
     mut ctx: CodexFileCtx,
     mut st: CodexState,
 ) needs { std.sys.Clock } {
-    let name = cd_nonempty_str(payload, "name") ?? "tool"
-    let item_key = cd_nonempty_str(payload, "call_id") ?? "L${line_idx}"
-    let args_raw: std.json.Value = if cd_json_field(payload, "arguments") is .Some(v) {
+    let name = cdx_nonempty_str(payload, "name") ?? "tool"
+    let item_key = cdx_nonempty_str(payload, "call_id") ?? "L${line_idx}"
+    let args_raw: std.json.Value = if cdx_json_field(payload, "arguments") is .Some(v) {
         v
-    } else if cd_json_field(payload, "input") is .Some(v) {
+    } else if cdx_json_field(payload, "input") is .Some(v) {
         v
     } else {
         std.json.Value.Null
@@ -567,26 +567,26 @@ priv fn codex_process_tool_call(
         let redacted = recap.redact_secrets(command)
         let title = recap.clean_title(command, CODEX_PATH_TITLE_MAX)
         if title.trim().len() == 0 { return }
-        let payload_json = cd_payload_command(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
+        let payload_json = cdx_payload_command(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
         codex_emit(mut st, ctx, item_key, 0, ts, "command", title, payload_json)
     } else if lname == "apply_patch" || lname == "patch" {
         let patch_text = if raw_text.len() > 0 {
             raw_text.clone()
         } else if args_parsed.is_object() {
-            cd_json_str(args_parsed, "input") ?? cd_json_str(args_parsed, "patch") ?? ""
+            cdx_json_str(args_parsed, "input") ?? cdx_json_str(args_parsed, "patch") ?? ""
         } else {
             args_parsed.encode()
         }
         let path = codex_patch_path(patch_text) ?? "apply_patch"
         let redacted = recap.redact_secrets(path)
         let title = recap.clean_title(path, CODEX_PATH_TITLE_MAX)
-        let payload_json = cd_payload_file(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
+        let payload_json = cdx_payload_file(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
         codex_emit(mut st, ctx, item_key, 0, ts, "file_write", title, payload_json)
     } else if lname == "read_file" || lname == "view_file" || lname == "view_image" || lname == "read" {
         let path = codex_args_path(args_parsed) ?? ""
         let redacted = recap.redact_secrets(path)
         let title = recap.clean_title(path, CODEX_PATH_TITLE_MAX)
-        let payload_json = cd_payload_file(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
+        let payload_json = cdx_payload_file(ctx, name, recap.truncate_chars(redacted, CODEX_PAYLOAD_TEXT_MAX))
         codex_emit(mut st, ctx, item_key, 0, ts, "file_read", title, payload_json)
     } else {
         let summary_raw = if args_parsed.is_null() {
@@ -601,14 +601,14 @@ priv fn codex_process_tool_call(
             let combined = "$name $summary"
             recap.clean_title(combined, CODEX_PATH_TITLE_MAX)
         }
-        let payload_json = cd_payload_tool_call(ctx, name, summary)
+        let payload_json = cdx_payload_tool_call(ctx, name, summary)
         codex_emit(mut st, ctx, item_key, 0, ts, "tool_call", title, payload_json)
     }
 }
 
 priv fn codex_command_from_args(args: std.json.Value) -> Option<str> {
     if !args.is_object() { return .None }
-    let .Some(cmd) = cd_json_field(args, "command") else { return .None }
+    let .Some(cmd) = cdx_json_field(args, "command") else { return .None }
     if cmd.as_str() is .Some(s) {
         let t = s.trim()
         if t.len() > 0 { return .Some(t.clone()) }
@@ -630,7 +630,7 @@ priv fn codex_command_from_args(args: std.json.Value) -> Option<str> {
 priv fn codex_args_path(args: std.json.Value) -> Option<str> {
     if args.is_object() {
         for key in ["file_path", "path", "absolute_path", "target_file", "filename"] {
-            if cd_nonempty_str(args, key) is .Some(p) { return .Some(p) }
+            if cdx_nonempty_str(args, key) is .Some(p) { return .Some(p) }
         }
     }
     .None
@@ -661,7 +661,7 @@ priv fn codex_patch_path(text: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 priv fn codex_history_ts(value: std.json.Value) -> Option<std.time.Timestamp> {
-    if cd_json_field(value, "ts") is .Some(ts_val) {
+    if cdx_json_field(value, "ts") is .Some(ts_val) {
         if ts_val.as_u64() is .Some(n) {
             let secs = if n > 1_000_000_000_000 { n / 1000 } else { n }
             return .Some(std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000i64 })
@@ -677,7 +677,7 @@ priv fn codex_history_ts(value: std.json.Value) -> Option<std.time.Timestamp> {
             if recap.parse_rfc3339(s) is .Some(t) { return .Some(t) }
         }
     }
-    if cd_json_str(value, "timestamp") is .Some(s) {
+    if cdx_json_str(value, "timestamp") is .Some(s) {
         if recap.parse_rfc3339(s) is .Some(t) { return .Some(t) }
     }
     .None
@@ -703,26 +703,26 @@ priv fn codex_collect_history(
                     malformed += 1
                     continue
                 }
-                let .Some(sid_full) = cd_nonempty_str(value, "session_id") else { continue }
+                let .Some(sid_full) = cdx_nonempty_str(value, "session_id") else { continue }
                 if st.session_ids.contains(sid_full) { continue }
                 let .Some(ts) = codex_history_ts(value) else { continue }
                 if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
-                let text_opt: Option<str> = if cd_json_str(value, "text") is .Some(s) {
+                let text_opt: Option<str> = if cdx_json_str(value, "text") is .Some(s) {
                     .Some(s.clone())
                 } else {
-                    cd_json_str(value, "prompt")
+                    cdx_json_str(value, "prompt")
                 }
                 let .Some(prompt_text) = text_opt else { continue }
                 if prompt_text.trim().len() == 0 { continue }
                 let ctx = CodexFileCtx {
                     session_id: sid_full.clone(),
-                    cwd: cd_nonempty_str(value, "cwd"),
+                    cwd: cdx_nonempty_str(value, "cwd"),
                     file: path.clone(),
                     has_response: false,
                 }
                 let title = recap.clean_title(prompt_text, CODEX_PROMPT_TITLE_MAX)
                 let excerpt = recap.truncate_chars(recap.redact_secrets(prompt_text), CODEX_PAYLOAD_TEXT_MAX)
-                let payload_json = cd_payload_text(ctx, excerpt)
+                let payload_json = cdx_payload_text(ctx, excerpt)
                 codex_emit(mut st, ctx, "hist-${line_idx}", 0, ts, "prompt", title, payload_json)
                 count += 1
             }

@@ -203,6 +203,27 @@ priv struct CmdCollectTask {
     elapsed: f64
 }
 
+priv fn cmd_agent_source(idx: u64) -> str {
+    match idx {
+        0 => "claude_code"
+        1 => "opencode"
+        2 => "gitlab"
+        3 => "github"
+        4 => "copilot"
+        5 => "copilot_chat"
+        6 => "cursor"
+        7 => "windsurf"
+        8 => "claude_desktop"
+        9 => "codex"
+        10 => "gemini"
+        11 => "aider"
+        12 => "cline"
+        13 => "continue"
+        14 => "amp"
+        _ => "zed"
+    }
+}
+
 priv fn cmd_collect_one(
     idx: u64,
     source: str,
@@ -228,7 +249,19 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, 
             0 => recap.collect_claude_code(cfg.collectors.claude_code.clone(), req, tr)?
             1 => recap.collect_opencode(cfg.collectors.opencode.clone(), req, tr)?
             2 => recap.collect_gitlab(cfg.collectors.gitlab.clone(), req, tr)?
-            _ => recap.collect_github(cfg.collectors.github.clone(), req, tr)?
+            3 => recap.collect_github(cfg.collectors.github.clone(), req, tr)?
+            4 => recap.collect_copilot(cfg.collectors.copilot.clone(), req, tr)?
+            5 => recap.collect_copilot_chat(cfg.collectors.copilot_chat.clone(), req, tr)?
+            6 => recap.collect_cursor(cfg.collectors.cursor.clone(), req, tr)?
+            7 => recap.collect_windsurf(cfg.collectors.windsurf.clone(), req, tr)?
+            8 => recap.collect_claude_desktop(cfg.collectors.claude_desktop.clone(), req, tr)?
+            9 => recap.collect_codex(cfg.collectors.codex.clone(), req, tr)?
+            10 => recap.collect_gemini(cfg.collectors.gemini.clone(), req, tr)?
+            11 => recap.collect_aider(cfg.collectors.aider.clone(), req, tr)?
+            12 => recap.collect_cline(cfg.collectors.cline.clone(), req, tr)?
+            13 => recap.collect_continue(cfg.collectors.continue_ai.clone(), req, tr)?
+            14 => recap.collect_amp(cfg.collectors.amp.clone(), req, tr)?
+            _ => recap.collect_zed(cfg.collectors.zed.clone(), req, tr)?
         }
     }
     let elapsed = recap.elapsed_secs(0, timer.elapsed_ns())
@@ -279,6 +312,18 @@ fails { AppError } {
         cfg.collectors.opencode.enabled,
         cfg.collectors.gitlab.enabled,
         cfg.collectors.github.enabled,
+        cfg.collectors.copilot.enabled,
+        cfg.collectors.copilot_chat.enabled,
+        cfg.collectors.cursor.enabled,
+        cfg.collectors.windsurf.enabled,
+        cfg.collectors.claude_desktop.enabled,
+        cfg.collectors.codex.enabled,
+        cfg.collectors.gemini.enabled,
+        cfg.collectors.aider.enabled,
+        cfg.collectors.cline.enabled,
+        cfg.collectors.continue_ai.enabled,
+        cfg.collectors.amp.enabled,
+        cfg.collectors.zed.enabled,
     ].to_vec()
     let enabled_agents: u64 = 0
     for f in enabled_flags {
@@ -293,15 +338,51 @@ fails { AppError } {
             let t1 = fork { cmd_collect_one(1, "opencode", cfg.clone(), req, tr, enabled_flags[1]) }
             let t2 = fork { cmd_collect_one(2, "gitlab", cfg.clone(), req, tr, enabled_flags[2]) }
             let t3 = fork { cmd_collect_one(3, "github", cfg.clone(), req, tr, enabled_flags[3]) }
+            let t4 = fork { cmd_collect_one(4, "copilot", cfg.clone(), req, tr, enabled_flags[4]) }
+            let t5 = fork { cmd_collect_one(5, "copilot_chat", cfg.clone(), req, tr, enabled_flags[5]) }
+            let t6 = fork { cmd_collect_one(6, "cursor", cfg.clone(), req, tr, enabled_flags[6]) }
+            let t7 = fork { cmd_collect_one(7, "windsurf", cfg.clone(), req, tr, enabled_flags[7]) }
+            let t8 = fork { cmd_collect_one(8, "claude_desktop", cfg.clone(), req, tr, enabled_flags[8]) }
+            let t9 = fork { cmd_collect_one(9, "codex", cfg.clone(), req, tr, enabled_flags[9]) }
+            let t10 = fork { cmd_collect_one(10, "gemini", cfg.clone(), req, tr, enabled_flags[10]) }
+            let t11 = fork { cmd_collect_one(11, "aider", cfg.clone(), req, tr, enabled_flags[11]) }
+            let t12 = fork { cmd_collect_one(12, "cline", cfg.clone(), req, tr, enabled_flags[12]) }
+            let t13 = fork { cmd_collect_one(13, "continue", cfg.clone(), req, tr, enabled_flags[13]) }
+            let t14 = fork { cmd_collect_one(14, "amp", cfg.clone(), req, tr, enabled_flags[14]) }
+            let t15 = fork { cmd_collect_one(15, "zed", cfg.clone(), req, tr, enabled_flags[15]) }
             let r0 = std.tasks.Task.join_ok(move t0)
             let r1 = std.tasks.Task.join_ok(move t1)
             let r2 = std.tasks.Task.join_ok(move t2)
             let r3 = std.tasks.Task.join_ok(move t3)
+            let r4 = std.tasks.Task.join_ok(move t4)
+            let r5 = std.tasks.Task.join_ok(move t5)
+            let r6 = std.tasks.Task.join_ok(move t6)
+            let r7 = std.tasks.Task.join_ok(move t7)
+            let r8 = std.tasks.Task.join_ok(move t8)
+            let r9 = std.tasks.Task.join_ok(move t9)
+            let r10 = std.tasks.Task.join_ok(move t10)
+            let r11 = std.tasks.Task.join_ok(move t11)
+            let r12 = std.tasks.Task.join_ok(move t12)
+            let r13 = std.tasks.Task.join_ok(move t13)
+            let r14 = std.tasks.Task.join_ok(move t14)
+            let r15 = std.tasks.Task.join_ok(move t15)
             let out: Vec<CmdCollectTask> = []
             out.push(r0)
             out.push(r1)
             out.push(r2)
             out.push(r3)
+            out.push(r4)
+            out.push(r5)
+            out.push(r6)
+            out.push(r7)
+            out.push(r8)
+            out.push(r9)
+            out.push(r10)
+            out.push(r11)
+            out.push(r12)
+            out.push(r13)
+            out.push(r14)
+            out.push(r15)
             out
         }
     }
