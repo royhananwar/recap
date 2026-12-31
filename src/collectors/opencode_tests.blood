@@ -1,0 +1,861 @@
+namespace recap
+
+priv const PROJECT_DDL: str = "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);"
+priv const V2_DDL: str = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER); CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE session_part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);"
+priv const LEGACY_DDL: str = "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);"
+
+priv fn ms(y: i32, mo: u8, d: u8, h: u8, mi: u8) -> i64 {
+    let date_res: Result<std.time.Date, std.Malformed> = try std.time.date(y, std.time.Month(mo), std.time.Day(d))
+    let date = match date_res {
+        .Ok(v) => v
+        .Err(_) => return 0
+    }
+    let secs = std.time.days_from_civil(date) * 86400i64 + h.to_i64() * 3600i64 + mi.to_i64() * 60i64
+    secs * 1000i64
+}
+
+priv fn day_req(y: i32, mo: u8, d: u8) -> CollectRequest {
+    let start = std.time.Timestamp { ns: ms(y, mo, d, 0, 0) * 1_000_000i64 }
+    let end = std.time.Timestamp { ns: (ms(y, mo, d, 0, 0) + 86_400_000i64) * 1_000_000i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn rfc(y: i32, mo: u8, d: u8, h: u8, mi: u8) -> str {
+    let ts = std.time.Timestamp { ns: ms(y, mo, d, h, mi) * 1_000_000i64 }
+    recap.format_rfc3339(ts)
+}
+
+priv fn create_db(path: str, ddl: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(ddl)?
+}
+
+priv fn db_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ov_opt(v: Option<str>) -> bsqlite.OwnedVal {
+    if v is .Some(s) { bsqlite.OwnedVal.text(s) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn insert_project(path: str, id: str, worktree: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO project (id, worktree) VALUES (?1, ?2)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(worktree),
+    ])?
+}
+
+priv fn insert_v2_session(
+    path: str,
+    id: str,
+    project_id: Option<str>,
+    directory: str,
+    created: i64,
+    updated: i64,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO session_v2 (id, project_id, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)", [
+        bsqlite.OwnedVal.text(id),
+        ov_opt(project_id),
+        bsqlite.OwnedVal.text(directory),
+        bsqlite.OwnedVal.Int(created),
+        bsqlite.OwnedVal.Int(updated),
+    ])?
+}
+
+priv fn insert_v2_message(
+    path: str,
+    id: str,
+    session_id: str,
+    typ: str,
+    seq: i64,
+    ts: i64,
+    data: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(typ),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(data),
+    ])?
+}
+
+priv fn insert_v2_part(
+    path: str,
+    id: str,
+    message_id: str,
+    session_id: str,
+    ordinal: i64,
+    typ: str,
+    call_id: Option<str>,
+    ts: i64,
+    data: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO session_part (id, message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(ordinal),
+        bsqlite.OwnedVal.text(typ),
+        ov_opt(call_id),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(data),
+    ])?
+}
+
+priv fn insert_legacy_session(
+    path: str,
+    id: str,
+    project_id: Option<str>,
+    directory: str,
+    created: i64,
+    updated: i64,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO session (id, project_id, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)", [
+        bsqlite.OwnedVal.text(id),
+        ov_opt(project_id),
+        bsqlite.OwnedVal.text(directory),
+        bsqlite.OwnedVal.Int(created),
+        bsqlite.OwnedVal.Int(updated),
+    ])?
+}
+
+priv fn insert_legacy_message(
+    path: str,
+    id: str,
+    session_id: str,
+    role: str,
+    ts: i64,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let data = "{\"role\":\"$role\"}"
+    db_exec_params(path, "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?3, ?4)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(data),
+    ])?
+}
+
+priv fn insert_legacy_part(
+    path: str,
+    id: str,
+    message_id: str,
+    session_id: str,
+    ts: i64,
+    data: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec_params(path, "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?4, ?5)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(data),
+    ])?
+}
+
+priv fn set_session_meta(
+    path: str,
+    table: str,
+    id: str,
+    title: Option<str>,
+    parent_id: Option<str>,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE $table SET title = ?1, parent_id = ?2 WHERE id = ?3"
+    db_exec_params(path, sql, [
+        ov_opt(title),
+        ov_opt(parent_id),
+        bsqlite.OwnedVal.text(id),
+    ])?
+}
+
+priv fn find_kind(events: Vec<Event>, kind: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..events.len() {
+        if events[i].kind == kind {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn payload_value(ev: Event) -> std.json.Value {
+    let res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(ev.payload_json)
+    match res {
+        .Ok(v) => v
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn payload_str_opt(ev: Event, key: str) -> Option<str> {
+    let p = payload_value(ev)
+    if p.get_view(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn payload_str(ev: Event, key: str) -> str {
+    match payload_str_opt(ev, key) {
+        .Some(s) => s
+        .None => "",
+    }
+}
+
+priv fn payload_bool(ev: Event, key: str) -> bool {
+    let p = payload_value(ev)
+    if p.get_view(key) is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+}
+
+priv fn find_event_by_payload(
+    events: Vec<Event>,
+    kind: str,
+    key: str,
+    value: str,
+) -> Option<u64> {
+    for i in 0..events.len() {
+        if events[i].kind == kind {
+            if payload_str_opt(events[i], key) is .Some(s) && s == value {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+test "v2_only_db_emits_expected_events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-v2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_v2", .Some("prj1"), "/work/recap/sub", ms(2026, 12, 24, 23, 0), ms(2026, 12, 25, 12, 0))?
+        insert_v2_session(path, "ses_old", .Some("prj1"), "/work/recap/sub", ms(2026, 12, 24, 8, 0), ms(2026, 12, 24, 9, 0))?
+        insert_v2_message(path, "msg_u1", "ses_v2", "user", 1, ms(2026, 12, 25, 9, 30), r#"{"text":"Fix login bug\nuse sk-abcdefghijklmnopqrstuvwxyz123456 please","time":{}}"#)?
+        insert_v2_message(path, "msg_u_old", "ses_v2", "user", 0, ms(2026, 12, 24, 23, 30), r#"{"text":"old prompt"}"#)?
+        insert_v2_message(path, "msg_syn", "ses_v2", "system", 2, ms(2026, 12, 25, 9, 40), r#"{"text":"system noise"}"#)?
+        insert_v2_message(path, "msg_a1", "ses_v2", "assistant", 3, ms(2026, 12, 25, 10, 0), r#"{"content":[]}"#)?
+        insert_v2_part(path, "prt_shell", "msg_a1", "ses_v2", 1, "tool", .Some("call_shell"), ms(2026, 12, 25, 10, 1), r#"{"type":"tool","id":"call_shell","name":"shell","state":{"status":"completed","input":{"command":"cargo test"}}}"#)?
+        insert_v2_part(path, "prt_read", "msg_a1", "ses_v2", 2, "tool", .Some("call_read"), ms(2026, 12, 25, 10, 2), r#"{"type":"tool","id":"call_read","name":"read","state":{"status":"completed","input":{"filePath":"/work/recap/src/main.rs"}}}"#)?
+        insert_v2_part(path, "prt_write", "msg_a1", "ses_v2", 3, "tool", .Some("call_write"), ms(2026, 12, 25, 10, 3), r#"{"type":"tool","id":"call_write","name":"write","state":{"status":"completed","input":{"path":"/work/recap/src/util.rs"}}}"#)?
+        insert_v2_part(path, "prt_edit", "msg_a1", "ses_v2", 4, "tool", .Some("call_edit"), ms(2026, 12, 25, 10, 4), r#"{"type":"tool","id":"call_edit","name":"edit","state":{"status":"completed","input":{"filePath":"/work/recap/src/config.rs"}}}"#)?
+        insert_v2_part(path, "prt_err", "msg_a1", "ses_v2", 5, "tool", .Some("call_err"), ms(2026, 12, 25, 10, 5), r#"{"type":"tool","id":"call_err","name":"shell","state":{"status":"error","input":{"command":"rm -rf /"},"error":{"message":"permission denied"}}}"#)?
+        insert_v2_part(path, "prt_text", "msg_a1", "ses_v2", 6, "text", .None, ms(2026, 12, 25, 10, 6), r#"{"type":"text","text":"Fixed the login bug and ran the tests."}"#)?
+        insert_v2_part(path, "prt_reason", "msg_a1", "ses_v2", 7, "reasoning", .None, ms(2026, 12, 25, 10, 7), r#"{"type":"reasoning","text":"internal reasoning"}"#)?
+        insert_v2_message(path, "msg_a2", "ses_v2", "assistant", 4, ms(2026, 12, 25, 11, 0), r#"{"content":[{"type":"tool","id":"call_patch","name":"apply_patch","state":{"status":"completed","input":{"filePath":"/work/recap/patch.rs"}}},{"type":"text","text":"Applied the patch from content."},{"type":"reasoning","text":"ignored"}]}"#)?
+        insert_v2_message(path, "msg_a3", "ses_v2", "assistant", 5, ms(2026, 12, 25, 11, 30), r#"{"content":[{"type":"text","text":"   "}]}"#)?
+        insert_v2_message(path, "msg_old_day", "ses_old", "user", 1, ms(2026, 12, 24, 8, 30), r#"{"text":"yesterday prompt"}"#)?
+
+        let req = day_req(2026, 12, 25)
+        let tr = recap.Trace.off()
+        let outcome = recap.collect_opencode_from_path(path, req, tr)?
+        let events = outcome.events
+        assert outcome.warnings.len() == 0
+
+        // Ascending started_at order.
+        for i in 1..events.len() {
+            assert events[i - 1].started_at <= events[i].started_at
+        }
+
+        let prompts = find_kind(events, "prompt")
+        assert prompts.len() == 1
+        let prompt_idx = prompts[0]
+        let prompt = events[prompt_idx]
+        assert prompt.source == "opencode"
+        assert prompt.project_id is .None
+        assert prompt.confidence == 0.0
+        assert prompt.ended_at is .None
+        let title = prompt.title ?? ""
+        assert !title.contains("\n")
+        assert title.contains("[REDACTED]")
+        assert !title.contains("sk-abcdefghijklmnopqrstuvwxyz123456")
+        assert std.text.char_count(title) <= 200
+        assert payload_str(prompt, "session_id") == "ses_v2"
+        assert payload_str(prompt, "directory") == "/work/recap/sub"
+        assert payload_str(prompt, "project_dir") == "/work/recap"
+        assert payload_str(prompt, "cwd") == "/work/recap/sub"
+        assert payload_str(prompt, "opencode_schema") == "v2"
+        let text = payload_str(prompt, "text")
+        assert text.contains("[REDACTED]")
+        assert !text.contains("sk-abcdefghijklmnopqrstuvwxyz123456")
+        assert std.text.char_count(text) <= 2000
+        assert prompt.started_at == rfc(2026, 12, 25, 9, 30)
+        assert prompt.id == "evt_22307546e8f9110a"
+        assert prompt.payload_json == "{\"cwd\":\"/work/recap/sub\",\"directory\":\"/work/recap/sub\",\"is_subagent\":false,\"opencode_schema\":\"v2\",\"project_dir\":\"/work/recap\",\"session_id\":\"ses_v2\",\"session_title\":\"\",\"text\":\"Fix login bug\\nuse [REDACTED] please\"}"
+
+        let commands = find_kind(events, "command")
+        assert commands.len() == 1
+        let cmd = events[commands[0]]
+        assert cmd.title is .Some("cargo test")
+        assert payload_str(cmd, "command") == "cargo test"
+        assert payload_str(cmd, "tool") == "shell"
+        assert payload_str(cmd, "tool_use_id") == "call_shell"
+
+        let reads = find_kind(events, "file_read")
+        assert reads.len() == 1
+        let read_ev = events[reads[0]]
+        assert read_ev.title is .Some("/work/recap/src/main.rs")
+        assert payload_str(read_ev, "file_path") == "/work/recap/src/main.rs"
+
+        let writes = find_kind(events, "file_write")
+        assert writes.len() == 3
+        let write_paths = Vec.new<str>()
+        for wi in writes {
+            write_paths.push(payload_str(events[wi], "file_path"))
+        }
+        assert write_paths.contains("/work/recap/src/util.rs")
+        assert write_paths.contains("/work/recap/src/config.rs")
+        assert write_paths.contains("/work/recap/patch.rs")
+        let patch_idx = find_event_by_payload(events, "file_write", "file_path", "/work/recap/patch.rs") ?? 0
+        assert payload_str(events[patch_idx], "tool") == "apply_patch"
+        assert payload_str(events[patch_idx], "tool_use_id") == "call_patch"
+
+        let errors = find_kind(events, "tool_error")
+        assert errors.len() == 1
+        let err_ev = events[errors[0]]
+        assert err_ev.title is .Some("shell failed: permission denied")
+        assert payload_str(err_ev, "tool") == "shell"
+        assert payload_str(err_ev, "error") == "permission denied"
+        assert payload_str(err_ev, "tool_use_id") == "call_err"
+
+        let texts = find_kind(events, "assistant_text")
+        assert texts.len() == 2
+        let text_titles = Vec.new<str>()
+        for ti in texts {
+            let t = recap.own_text(events[ti].title ?? "")
+            assert std.text.char_count(t) <= 280
+            assert payload_str(events[ti], "session_id") == "ses_v2"
+            text_titles.push(t)
+        }
+        assert text_titles.contains("Fixed the login bug and ran the tests.")
+        assert text_titles.contains("Applied the patch from content.")
+
+        for i in 0..events.len() {
+            assert payload_str(events[i], "session_id") == "ses_v2"
+            let t = events[i].title ?? ""
+            assert !t.contains("system noise")
+            assert !t.contains("internal reasoning")
+        }
+        assert events.len() == 9
+
+        // Deterministic ids + cursor.
+        let again = recap.collect_opencode_from_path(path, req, tr)?
+        assert events.len() == again.events.len()
+        for i in 0..events.len() {
+            assert events[i].id == again.events[i].id
+            assert events[i].id.starts_with("evt_")
+            assert events[i].id.len() == 20
+        }
+        assert outcome.cursor is .Some(c) && c == events[events.len() - 1].started_at
+    }
+}
+
+test "v2_part_timestamps_are_clamped_into_window" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-clamp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_clamp", .Some("prj1"), "/work/recap", ms(2026, 12, 24, 23, 0), ms(2026, 12, 25, 1, 0))?
+        // Message inside window, part timestamp is yesterday.
+        insert_v2_message(path, "m_in", "ses_clamp", "assistant", 1, ms(2026, 12, 25, 0, 30), r#"{"content":[]}"#)?
+        insert_v2_part(path, "p_late", "m_in", "ses_clamp", 1, "tool", .None, ms(2026, 12, 24, 23, 50), r#"{"type":"tool","name":"read","state":{"status":"completed","input":{"filePath":"/work/recap/src/a.rs"}}}"#)?
+        // Message outside window (yesterday), part timestamp inside today -> emit at part time.
+        insert_v2_message(path, "m_prev", "ses_clamp", "assistant", 0, ms(2026, 12, 24, 23, 55), r#"{"content":[]}"#)?
+        insert_v2_part(path, "p_early", "m_prev", "ses_clamp", 1, "tool", .None, ms(2026, 12, 25, 0, 10), r#"{"type":"tool","name":"write","state":{"status":"completed","input":{"path":"/work/recap/src/b.rs"}}}"#)?
+        // Both outside window -> nothing.
+        insert_v2_message(path, "m_way_old", "ses_clamp", "assistant", -1, ms(2026, 12, 23, 22, 0), r#"{"content":[]}"#)?
+        insert_v2_part(path, "p_way_old", "m_way_old", "ses_clamp", 1, "tool", .None, ms(2026, 12, 23, 22, 5), r#"{"type":"tool","name":"read","state":{"status":"completed","input":{"filePath":"/work/recap/src/old.rs"}}}"#)?
+
+        let tr = recap.Trace.off()
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), tr)?
+        assert find_kind(outcome.events, "file_read").len() == 0
+        let writes = find_kind(outcome.events, "file_write")
+        assert writes.len() == 1
+        assert outcome.events[writes[0]].started_at == rfc(2026, 12, 25, 0, 10)
+        for i in 0..outcome.events.len() {
+            assert payload_str(outcome.events[i], "file_path") != "/work/recap/src/old.rs"
+        }
+
+        let prev_day = recap.collect_opencode_from_path(path, day_req(2026, 12, 24), tr)?
+        let reads = find_kind(prev_day.events, "file_read")
+        assert reads.len() == 1
+        assert payload_str(prev_day.events[reads[0]], "file_path") == "/work/recap/src/a.rs"
+        assert prev_day.events[reads[0]].started_at == rfc(2026, 12, 24, 23, 50)
+        assert find_kind(prev_day.events, "file_write").len() == 0
+    }
+}
+
+test "legacy_only_db_emits_expected_events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-legacy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $LEGACY_DDL")?
+
+        insert_project(path, "prjL", "/work/legacy")?
+        insert_legacy_session(path, "ses_legacy", .Some("prjL"), "/work/legacy/app", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 11, 0))?
+        insert_legacy_session(path, "ses_legacy_old", .Some("prjL"), "/work/legacy/app", ms(2026, 12, 24, 9, 0), ms(2026, 12, 24, 11, 0))?
+        insert_legacy_message(path, "ml_u1", "ses_legacy", "user", ms(2026, 12, 25, 9, 30))?
+        insert_legacy_message(path, "ml_a1", "ses_legacy", "assistant", ms(2026, 12, 25, 10, 0))?
+        insert_legacy_message(path, "ml_u_old", "ses_legacy", "user", ms(2026, 12, 24, 23, 30))?
+        insert_legacy_message(path, "ml_u_other", "ses_legacy_old", "user", ms(2026, 12, 24, 9, 30))?
+        insert_legacy_part(path, "pl_prompt", "ml_u1", "ses_legacy", ms(2026, 12, 25, 9, 30), r#"{"type":"text","text":"Refactor the legacy parser"}"#)?
+        insert_legacy_part(path, "pl_bash", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 1), r#"{"type":"tool","tool":"bash","callID":"call_legacy_bash","state":{"status":"completed","input":{"command":"cargo build"}}}"#)?
+        insert_legacy_part(path, "pl_read", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 2), r#"{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"/work/legacy/src/lib.rs"}}}"#)?
+        insert_legacy_part(path, "pl_write", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 3), r#"{"type":"tool","tool":"write","state":{"status":"completed","input":{"path":"/work/legacy/src/new.rs"}}}"#)?
+        insert_legacy_part(path, "pl_glob", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 4), r#"{"type":"tool","tool":"glob","state":{"status":"completed","input":{"pattern":"**/*.rs"}}}"#)?
+        insert_legacy_part(path, "pl_err", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 5), r#"{"type":"tool","tool":"bash","state":{"status":"error","input":{"command":"false"},"error":"Tool execution aborted"}}"#)?
+        insert_legacy_part(path, "pl_text", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 30), r#"{"type":"text","text":"Legacy parser refactored."}"#)?
+        insert_legacy_part(path, "pl_old", "ml_u_old", "ses_legacy", ms(2026, 12, 24, 23, 30), r#"{"type":"text","text":"Yesterday prompt"}"#)?
+        insert_legacy_part(path, "pl_other_session", "ml_u_other", "ses_legacy_old", ms(2026, 12, 24, 9, 30), r#"{"type":"text","text":"Other session prompt"}"#)?
+        insert_legacy_part(path, "pl_bash_old", "ml_a1", "ses_legacy", ms(2026, 12, 24, 10, 0), r#"{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"echo old"}}}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        let events = outcome.events
+
+        let prompts = find_kind(events, "prompt")
+        assert prompts.len() == 1
+        let prompt = events[prompts[0]]
+        assert prompt.title is .Some("Refactor the legacy parser")
+        assert payload_str(prompt, "session_id") == "ses_legacy"
+        assert payload_str(prompt, "directory") == "/work/legacy/app"
+        assert payload_str(prompt, "project_dir") == "/work/legacy"
+        assert payload_str(prompt, "cwd") == "/work/legacy/app"
+        assert payload_str(prompt, "opencode_schema") == "legacy"
+        assert payload_str(prompt, "text") == "Refactor the legacy parser"
+
+        let commands = find_kind(events, "command")
+        assert commands.len() == 1
+        let cmd = events[commands[0]]
+        assert cmd.title is .Some("cargo build")
+        assert payload_str(cmd, "command") == "cargo build"
+        assert payload_str(cmd, "tool_use_id") == "call_legacy_bash"
+
+        let reads = find_kind(events, "file_read")
+        assert reads.len() == 1
+        assert payload_str(events[reads[0]], "file_path") == "/work/legacy/src/lib.rs"
+
+        let writes = find_kind(events, "file_write")
+        assert writes.len() == 1
+        assert payload_str(events[writes[0]], "file_path") == "/work/legacy/src/new.rs"
+
+        let calls = find_kind(events, "tool_call")
+        assert calls.len() == 1
+        let call = events[calls[0]]
+        assert call.title is .Some("glob")
+        assert payload_str(call, "tool") == "glob"
+
+        let errors = find_kind(events, "tool_error")
+        assert errors.len() == 1
+        let err_ev = events[errors[0]]
+        assert err_ev.title is .Some("bash failed: Tool execution aborted")
+        assert payload_str(err_ev, "error") == "Tool execution aborted"
+
+        let texts = find_kind(events, "assistant_text")
+        assert texts.len() == 1
+        let text_ev = events[texts[0]]
+        assert text_ev.title is .Some("Legacy parser refactored.")
+        assert payload_str(text_ev, "opencode_schema") == "legacy"
+
+        for i in 0..events.len() {
+            assert payload_str(events[i], "session_id") == "ses_legacy"
+            let t = events[i].title ?? ""
+            assert !t.contains("echo old")
+            assert !t.contains("Yesterday")
+        }
+        assert events.len() == 7
+    }
+}
+
+test "same_session_in_v2_and_legacy_prefers_v2" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-both")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL $LEGACY_DDL")?
+
+        insert_project(path, "prj1", "/work/shared")?
+        insert_v2_session(path, "ses_shared", .Some("prj1"), "/work/shared", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "mv_u", "ses_shared", "user", 1, ms(2026, 12, 25, 9, 10), r#"{"text":"v2 prompt wins"}"#)?
+        insert_legacy_session(path, "ses_shared", .Some("prj1"), "/work/shared", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_legacy_message(path, "ml_u", "ses_shared", "user", ms(2026, 12, 25, 9, 10))?
+        insert_legacy_part(path, "pl_u", "ml_u", "ses_shared", ms(2026, 12, 25, 9, 10), r#"{"type":"text","text":"legacy duplicate"}"#)?
+        insert_legacy_part(path, "pl_tool", "ml_u", "ses_shared", ms(2026, 12, 25, 9, 20), r#"{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"echo duplicate"}}}"#)?
+        insert_legacy_session(path, "ses_legacy_only", .Some("prj1"), "/work/shared", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_legacy_message(path, "ml_only", "ses_legacy_only", "user", ms(2026, 12, 25, 9, 30))?
+        insert_legacy_part(path, "pl_only", "ml_only", "ses_legacy_only", ms(2026, 12, 25, 9, 30), r#"{"type":"text","text":"legacy only prompt"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        let events = outcome.events
+        let prompts = find_kind(events, "prompt")
+        let titles = Vec.new<str>()
+        for pi in prompts {
+            titles.push(recap.own_text(events[pi].title ?? ""))
+        }
+        assert titles.len() == 2
+        assert titles.contains("v2 prompt wins")
+        assert titles.contains("legacy only prompt")
+        assert !titles.contains("legacy duplicate")
+
+        let shared = Vec.new<u64>()
+        for i in 0..events.len() {
+            if payload_str_opt(events[i], "session_id") is .Some(s) && s == "ses_shared" {
+                shared.push(i)
+            }
+        }
+        assert shared.len() == 1
+        assert payload_str(events[shared[0]], "opencode_schema") == "v2"
+        for i in 0..events.len() {
+            let t = events[i].title ?? ""
+            assert !t.contains("echo duplicate")
+        }
+        let legacy_only_idx = find_event_by_payload(events, "prompt", "session_id", "ses_legacy_only") ?? 0
+        assert payload_str(events[legacy_only_idx], "opencode_schema") == "legacy"
+    }
+}
+
+test "collect_missing_database_returns_error" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.r#test.TempDir.path(tmp)
+        let missing = std.path.join(home, "no-such-dir/opencode.db")
+        std.sys.Env.Test.set("OPENCODE_DB", missing)
+        std.sys.Env.Test.set("XDG_DATA_HOME", home)
+        std.sys.Env.Test.set("HOME", home)
+        let cfg = OpencodeConfig.new()
+        let res: Result<CollectOutcome, CollectorError> = try recap.collect_opencode(cfg, day_req(2026, 12, 25), recap.Trace.off())
+        match res {
+            .Err(e) => assert e.message.contains("opencode database not found")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "collect_public_uses_configured_path" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-cfg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(home, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_cfg", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "m_cfg", "ses_cfg", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"configured path works"}"#)?
+
+        std.sys.Env.Test.unset("OPENCODE_DB")
+        std.sys.Env.Test.set("XDG_DATA_HOME", home)
+        std.sys.Env.Test.set("HOME", home)
+        let cfg = OpencodeConfig { enabled: true, path: .Some(path.clone()) }
+        let outcome = recap.collect_opencode(cfg, day_req(2026, 12, 25), recap.Trace.off())?
+        assert outcome.events.len() == 1
+        assert outcome.events[0].title is .Some("configured path works")
+    }
+}
+
+test "missing_file_at_path_returns_error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-missing-file")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "missing.db")
+        let res: Result<CollectOutcome, CollectorError> = try recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())
+        match res {
+            .Err(e) => assert e.message.contains("not found")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "unrecognized_schema_returns_error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "CREATE TABLE unrelated (id TEXT);")?
+        let res: Result<CollectOutcome, CollectorError> = try recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())
+        match res {
+            .Err(e) => assert e.message.contains("unrecognized opencode database schema")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "copy_db_to_temp_copies_wal_and_opens" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = std.path.join(dir, "opencode.db")
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+        let _ = db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")?
+        let wal = "$db_path-wal"
+        assert std.sys.Fs.exists(wal)?
+
+        let copy_tmp = std.r#test.TempDir.with_prefix("opencode-wal-copy")?
+        defer std.r#test.TempDir.close_quiet(move copy_tmp)
+        let copy_dir = std.r#test.TempDir.path(copy_tmp)
+        let copy_path = recap.copy_opencode_db_snapshot(db_path, copy_dir)?
+        assert std.sys.Fs.exists(copy_path)?
+        assert std.sys.Fs.exists("$copy_path-wal")?
+        let copy_db = bsqlite.Database.open(copy_path)?
+        defer bsqlite.Database.close(move copy_db)
+        let rs = copy_db.query("SELECT x FROM t")?
+        let .Some(cell) = rs.cell(0, 0) else { assert false }
+        assert cell.as_i64() == .Some(42)
+    }
+}
+
+test "opencode_trace_lines_read_only_mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-trace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_trace", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "m_trace", "ses_trace", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"trace me"}"#)?
+
+        let _ = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.on())?
+        assert outcome.events.len() == 1
+        let expected = "opencode: db $path (read-only mode)\nopencode: 1 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "v2_session_title_and_subagent_flag_are_stamped_on_all_events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-title")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+
+        insert_v2_session(path, "ses_main", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        set_session_meta(path, "session_v2", "ses_main", .Some("Building PRD-Recap v0.2"), .None)?
+        insert_v2_message(path, "m_main_u", "ses_main", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"Main prompt"}"#)?
+        insert_v2_message(path, "m_main_a", "ses_main", "assistant", 2, ms(2026, 12, 25, 9, 6), r#"{"content":[{"type":"tool","id":"call_main","name":"read","state":{"status":"completed","input":{"filePath":"/work/recap/a.rs"}}},{"type":"text","text":"Main reply"}]}"#)?
+
+        insert_v2_session(path, "ses_sub", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        set_session_meta(path, "session_v2", "ses_sub", .None, .Some("ses_main"))?
+        insert_v2_message(path, "m_sub_u", "ses_sub", "user", 1, ms(2026, 12, 25, 9, 10), r#"{"text":"Delegated prompt"}"#)?
+
+        insert_v2_session(path, "ses_long_title", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        let long_title = "Building "
+        for _ in 0..30 {
+            long_title.push("very long title ")
+        }
+        set_session_meta(path, "session_v2", "ses_long_title", .Some(long_title.clone()), .None)?
+        insert_v2_message(path, "m_long_u", "ses_long_title", "user", 1, ms(2026, 12, 25, 9, 20), r#"{"text":"long title prompt"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        assert outcome.warnings.len() == 0
+        let events = outcome.events
+
+        let main_events = Vec.new<u64>()
+        let sub_events = Vec.new<u64>()
+        for i in 0..events.len() {
+            if payload_str_opt(events[i], "session_id") is .Some(s) {
+                if s == "ses_main" {
+                    main_events.push(i)
+                } else if s == "ses_sub" {
+                    sub_events.push(i)
+                }
+            }
+        }
+        assert main_events.len() == 3
+        for mi in main_events {
+            assert payload_str_opt(events[mi], "session_title") is .Some("Building PRD-Recap v0.2")
+            assert !payload_bool(events[mi], "is_subagent")
+        }
+        assert sub_events.len() == 1
+        assert payload_bool(events[sub_events[0]], "is_subagent")
+        assert payload_str(events[sub_events[0]], "session_title") == ""
+
+        let long_idx = find_event_by_payload(events, "prompt", "session_id", "ses_long_title") ?? 0
+        let long_title_payload = payload_str(events[long_idx], "session_title")
+        assert std.text.char_count(long_title_payload) == 160
+    }
+}
+
+test "v2_secret_session_title_is_redacted_on_events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-secret")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_secret", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        let full_title = "Fix auth with $secret right now"
+        set_session_meta(path, "session_v2", "ses_secret", .Some(full_title), .None)?
+        insert_v2_message(path, "m_sec_u", "ses_secret", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"Prompt"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        assert outcome.events.len() == 1
+        let title = payload_str(outcome.events[0], "session_title")
+        assert !title.contains(secret)
+        assert title == "Fix auth with [REDACTED] right now"
+    }
+}
+
+test "legacy_session_title_and_parent_flag_are_stamped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-legacy-title")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $LEGACY_DDL")?
+        insert_project(path, "prjL", "/work/legacy")?
+        insert_legacy_session(path, "ses_legacy", .Some("prjL"), "/work/legacy/app", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 11, 0))?
+        set_session_meta(path, "session", "ses_legacy", .Some("Refactor legacy parser"), .None)?
+        insert_legacy_message(path, "ml_u", "ses_legacy", "user", ms(2026, 12, 25, 9, 30))?
+        insert_legacy_part(path, "pl_prompt", "ml_u", "ses_legacy", ms(2026, 12, 25, 9, 30), r#"{"type":"text","text":"Refactor the legacy parser"}"#)?
+
+        insert_legacy_session(path, "ses_legacy_sub", .Some("prjL"), "/work/legacy/app", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 11, 0))?
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        let sub_title = "Sub task $secret"
+        set_session_meta(path, "session", "ses_legacy_sub", .Some(sub_title), .Some("ses_legacy"))?
+        insert_legacy_message(path, "ml_sub", "ses_legacy_sub", "user", ms(2026, 12, 25, 9, 40))?
+        insert_legacy_part(path, "pl_sub_prompt", "ml_sub", "ses_legacy_sub", ms(2026, 12, 25, 9, 40), r#"{"type":"text","text":"Sub prompt"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        let events = outcome.events
+        let prompts = find_kind(events, "prompt")
+        assert prompts.len() == 2
+        let main_idx = find_event_by_payload(events, "prompt", "session_id", "ses_legacy") ?? 0
+        let main_ev = events[main_idx]
+        assert payload_str(main_ev, "session_title") == "Refactor legacy parser"
+        assert !payload_bool(main_ev, "is_subagent")
+        assert payload_str(main_ev, "opencode_schema") == "legacy"
+        let sub_idx = find_event_by_payload(events, "prompt", "session_id", "ses_legacy_sub") ?? 0
+        let sub_ev = events[sub_idx]
+        assert payload_bool(sub_ev, "is_subagent")
+        let sub_title_payload = payload_str(sub_ev, "session_title")
+        assert !sub_title_payload.contains(secret)
+        assert sub_title_payload == "Sub task [REDACTED]"
+    }
+}
+
+test "missing_session_meta_columns_fall_back_to_empty_title_and_main_flag" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-nometa")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let v2_ddl = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER); CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+        let path = std.path.join(dir, "v2.db")
+        create_db(path, "$PROJECT_DDL $v2_ddl")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_nocols", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "m_nocols", "ses_nocols", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"No meta columns"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        assert outcome.events.len() == 1
+        assert payload_str(outcome.events[0], "session_title") == ""
+        assert !payload_bool(outcome.events[0], "is_subagent")
+
+        let legacy_ddl = "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);"
+        let path2 = std.path.join(dir, "legacy.db")
+        create_db(path2, "$PROJECT_DDL $legacy_ddl")?
+        insert_project(path2, "prj1", "/work/recap")?
+        insert_legacy_session(path2, "ses_legacy_nocols", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_legacy_message(path2, "ml_nocols", "ses_legacy_nocols", "user", ms(2026, 12, 25, 9, 5))?
+        insert_legacy_part(path2, "pl_nocols", "ml_nocols", "ses_legacy_nocols", ms(2026, 12, 25, 9, 5), r#"{"type":"text","text":"Legacy no meta columns"}"#)?
+
+        let legacy_outcome = recap.collect_opencode_from_path(path2, day_req(2026, 12, 25), recap.Trace.off())?
+        assert legacy_outcome.events.len() == 1
+        assert payload_str(legacy_outcome.events[0], "session_title") == ""
+        assert !payload_bool(legacy_outcome.events[0], "is_subagent")
+    }
+}
+
+test "malformed_v2_message_data_warns_and_is_skipped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-warn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_warn", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "m_bad", "ses_warn", "user", 1, ms(2026, 12, 25, 9, 5), "not json")?
+        insert_v2_message(path, "m_good", "ses_warn", "user", 2, ms(2026, 12, 25, 9, 6), r#"{"text":"good prompt"}"#)?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.off())?
+        assert outcome.events.len() == 1
+        let titles = Vec.new<str>()
+        for i in 0..outcome.events.len() {
+            titles.push(recap.own_text(outcome.events[i].title ?? ""))
+        }
+        assert titles.contains("good prompt")
+        assert outcome.warnings.len() == 1
+        assert outcome.warnings[0] == "opencode: skipped malformed message data in m_bad"
+    }
+}
+
+test "open_db_reads_directly_then_falls_back_when_locked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("opencode-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "opencode.db")
+        create_db(path, "$PROJECT_DDL $V2_DDL")?
+        insert_project(path, "prj1", "/work/recap")?
+        insert_v2_session(path, "ses_lock", .Some("prj1"), "/work/recap", ms(2026, 12, 25, 9, 0), ms(2026, 12, 25, 10, 0))?
+        insert_v2_message(path, "m_lock", "ses_lock", "user", 1, ms(2026, 12, 25, 9, 5), r#"{"text":"before lock"}"#)?
+
+        let holder = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move holder)
+        let _ = holder.exec("BEGIN EXCLUSIVE")?
+        let _ = holder.exec_params("INSERT INTO session_v2 (id, project_id, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)", [
+            bsqlite.OwnedVal.text("ses_uncommitted"),
+            bsqlite.OwnedVal.text("prj1"),
+            bsqlite.OwnedVal.text("/work/recap"),
+            bsqlite.OwnedVal.Int(ms(2026, 12, 25, 9, 0)),
+            bsqlite.OwnedVal.Int(ms(2026, 12, 25, 10, 0)),
+        ])?
+        let _ = holder.exec_params("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)", [
+            bsqlite.OwnedVal.text("m_uncommitted"),
+            bsqlite.OwnedVal.text("ses_uncommitted"),
+            bsqlite.OwnedVal.text("user"),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(ms(2026, 12, 25, 9, 6)),
+            bsqlite.OwnedVal.text(r#"{"text":"uncommitted prompt"}"#),
+        ])?
+
+        let outcome = recap.collect_opencode_from_path(path, day_req(2026, 12, 25), recap.Trace.on())?
+        assert outcome.events.len() == 1
+        assert outcome.events[0].title is .Some("before lock")
+        let trace = std.sys.Stdio.Capture.stderr_text()?
+        assert trace.contains("(snapshot copy mode)")
+        assert trace.contains("opencode: 1 event(s) in window")
+    }
+}

@@ -1,0 +1,1070 @@
+namespace recap
+
+// OpenCode SQLite collector supporting both schema generations (v2 and legacy).
+//
+// The database is opened read-only first; if it is locked/busy/unreadable, the
+// database plus its `-wal`/`-shm` siblings are snapshot-copied into a temp dir
+// and opened there. Collectors never write to the source database.
+
+priv const PROMPT_TITLE_MAX: u64 = 200
+priv const ASSISTANT_TITLE_MAX: u64 = 280
+priv const PATH_OR_COMMAND_MAX: u64 = 120
+priv const PAYLOAD_TEXT_MAX: u64 = 2000
+priv const SESSION_TITLE_MAX: u64 = 160
+
+/// Resolve the OpenCode database path and collect events in `[req.start, req.end)`.
+pub fn collect_opencode(
+    cfg: OpencodeConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    let full = Config.new()
+    full.collectors.opencode = cfg.clone()
+    let resolved: Result<Option<str>, std.sys.IoError> = try full.opencode_db_path()
+    let path = match resolved {
+        .Ok(p) => p,
+        .Err(_) => fail CollectorError { message: "failed to resolve opencode database path" },
+    }
+    let .Some(db_path) = path else {
+        fail CollectorError { message: "opencode database not found (checked $$OPENCODE_DB, collectors.opencode.path, $$XDG_DATA_HOME/opencode/opencode.db, ~/.local/share/opencode/opencode.db and macOS Application Support)" }
+    }
+    collect_opencode_from_path(db_path, req, tr)?
+}
+
+/// Collect from an explicit OpenCode database path.
+pub fn collect_opencode_from_path(
+    path: str,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    if !is_regular_file(path) {
+        fail CollectorError { message: "opencode database not found at $path" }
+    }
+    let direct = open_readonly(path)
+    match direct {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            tr.line("opencode", "db $path (read-only mode)")
+            collect_in_db(mut db, path, req, tr)?
+        }
+        .Err(direct_err) => {
+            let snap: Result<CollectOutcome, CollectorError> = try collect_snapshot(path, req, tr)
+            match snap {
+                .Ok(out) => out,
+                .Err(e) => fail CollectorError { message: "${direct_err} (snapshot fallback also failed: ${e.message})" },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database opening / snapshot fallback
+// ---------------------------------------------------------------------------
+
+priv fn sibling_with_suffix(path: str, suffix: str) -> str {
+    "$path$suffix"
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match res {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// Copy `path`, plus any `-wal`/`-shm` siblings, into `dest_dir/opencode.db`.
+/// Returns the copied database path. Never opens the source database.
+pub fn copy_opencode_db_snapshot(path: str, dest_dir: str) -> str needs { std.sys.Fs } fails { CollectorError } {
+    let dest = std.path.join(dest_dir, "opencode.db")
+    copy_file_checked(path, dest, "failed to copy opencode database $path")?
+    let suffixes = ["-wal", "-shm"]
+    for suffix in suffixes {
+        let src = sibling_with_suffix(path, suffix)
+        if is_regular_file(src) {
+            let dst = sibling_with_suffix(dest, suffix)
+            copy_file_checked(src, dst, "failed to copy $src into snapshot")?
+        }
+    }
+    dest
+}
+
+priv fn copy_file_checked(from: str, to: str, what: str) needs { std.sys.Fs } fails { CollectorError } {
+    let res: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(from, to)
+    match res {
+        .Ok(_) => ()
+        .Err(_) => fail CollectorError { message: what.clone() },
+    }
+}
+
+priv fn open_readonly(path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(path)
+    let db = match opened {
+        .Ok(d) => d,
+        .Err(e) => return .Err("failed to open opencode database $path: ${bsqlite.error_text(e)}"),
+    }
+    db.set_busy_timeout(std.time.seconds(2))
+    let probe: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT count(*) FROM sqlite_master")
+    match probe {
+        .Ok(_) => .Ok(db)
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            .Err("opencode database is locked or unreadable: ${bsqlite.error_text(e)}")
+        }
+    }
+}
+
+priv fn collect_snapshot(
+    path: str,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try std.r#test.TempDir.with_prefix("recap-opencode-")
+    let tmp = match tmp_res {
+        .Ok(t) => t,
+        .Err(_) => fail CollectorError { message: "failed to create temp directory for opencode snapshot" },
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let dest = copy_opencode_db_snapshot(path, dir)?
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(dest)
+    let db = match opened {
+        .Ok(d) => d,
+        .Err(e) => fail CollectorError { message: "failed to open opencode snapshot at $dest: ${bsqlite.error_text(e)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    let probe: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT count(*) FROM sqlite_master")
+    match probe {
+        .Ok(_) => ()
+        .Err(e) => fail CollectorError { message: "opencode snapshot is not readable: ${bsqlite.error_text(e)}" },
+    }
+    tr.line("opencode", "db $path (snapshot copy mode)")
+    collect_in_db(mut db, path, req, tr)?
+}
+
+// ---------------------------------------------------------------------------
+// Schema inspection helpers
+// ---------------------------------------------------------------------------
+
+priv fn table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { CollectorError } {
+    let rs = db_query(mut db, "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")?
+    let names = Vec.new<str>()
+    for i in 0..rs.len() {
+        names.push(cell_text_req(rs, i, 0)?)
+    }
+    names
+}
+
+priv fn table_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { CollectorError } {
+    let sql = "PRAGMA table_info($table)"
+    let rs = db_query(mut db, sql)?
+    let cols = Vec.new<str>()
+    for i in 0..rs.len() {
+        cols.push(cell_text_req(rs, i, 1)?)
+    }
+    cols
+}
+
+priv fn db_query(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { CollectorError } {
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.query(sql)
+    match res {
+        .Ok(rs) => rs,
+        .Err(e) => fail CollectorError { message: "opencode database query failed: ${bsqlite.error_text(e)}" },
+    }
+}
+
+priv fn db_query_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { CollectorError } {
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(sql, params)
+    match res {
+        .Ok(rs) => rs,
+        .Err(e) => fail CollectorError { message: "opencode database query failed: ${bsqlite.error_text(e)}" },
+    }
+}
+
+priv fn cell_text_req(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { CollectorError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail CollectorError { message: "opencode database returned a missing cell" }
+    }
+    if cell.is_null() {
+        fail CollectorError { message: "opencode database returned NULL for a required column" }
+    }
+    let .Some(s) = cell.as_str() else {
+        fail CollectorError { message: "opencode database cell is not valid text" }
+    }
+    s
+}
+
+priv fn cell_text_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { CollectorError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail CollectorError { message: "opencode database returned a missing cell" }
+    }
+    if cell.is_null() {
+        return .None
+    }
+    let .Some(s) = cell.as_str() else {
+        fail CollectorError { message: "opencode database cell is not valid text" }
+    }
+    .Some(s)
+}
+
+priv fn cell_i64_req(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { CollectorError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail CollectorError { message: "opencode database returned a missing cell" }
+    }
+    if cell.is_null() {
+        fail CollectorError { message: "opencode database returned NULL for a required column" }
+    }
+    let .Some(v) = cell.as_i64() else {
+        fail CollectorError { message: "opencode database cell is not an integer" }
+    }
+    v
+}
+
+priv fn cell_i64_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { CollectorError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail CollectorError { message: "opencode database returned a missing cell" }
+    }
+    if cell.is_null() {
+        return .None
+    }
+    let .Some(v) = cell.as_i64() else {
+        fail CollectorError { message: "opencode database cell is not an integer" }
+    }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Accumulator + event construction
+// ---------------------------------------------------------------------------
+
+priv struct PayloadField {
+    key: str
+    value: std.json.Value
+}
+
+priv struct Accumulator {
+    start_ms: i64
+    end_ms: i64
+    created_at: str
+    events: Vec<Event>
+    warnings: Vec<str>
+    v2_sessions: Vec<str>
+}
+
+priv fn Accumulator.new(start_ms: i64, end_ms: i64) -> Accumulator needs { std.sys.Clock } {
+    Accumulator {
+        start_ms: start_ms
+        end_ms: end_ms
+        created_at: recap.now_rfc3339()
+        events: []
+        warnings: []
+        v2_sessions: []
+    }
+}
+
+priv fn Accumulator.in_window(acc: Accumulator, ts_ms: i64) -> bool {
+    ts_ms >= acc.start_ms && ts_ms < acc.end_ms
+}
+
+/// Canonical timestamp: the part's own time when it has one, else the message
+/// time. The same value is used for window filtering, so an event's timestamp
+/// never depends on which window happened to collect it.
+priv fn Accumulator.resolve_ts(acc: Accumulator, msg_ts: i64, part_ts: Option<i64>) -> Option<i64> {
+    let ts = match part_ts {
+        .Some(v) => v,
+        .None => msg_ts,
+    }
+    if acc.in_window(ts) { .Some(ts) } else { .None }
+}
+
+priv fn Accumulator.warn(mut acc: Accumulator, msg: str) {
+    if acc.warnings.len() < 50 {
+        acc.warnings.push(msg.clone())
+    }
+}
+
+priv fn finish_accumulator(move acc: Accumulator) -> CollectOutcome {
+    acc.events.sort_by({ (a: Event, b: Event) -> std.Ordering => a.started_at.cmp(b.started_at) })
+    let cursor: Option<str> = if acc.events.len() > 0 {
+        .Some(acc.events[acc.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    CollectOutcome {
+        events: acc.events
+        cursor: cursor
+        warnings: acc.warnings
+    }
+}
+
+priv struct SessionCtx {
+    session_id: str
+    directory: str
+    project_dir: str
+    /// Redacted, single-line, ≤160-char session title; empty when absent.
+    session_title: str
+    /// True when the session has a non-empty parent (delegated/subagent).
+    is_subagent: bool
+}
+
+priv fn session_ctx_new(session_id: str, directory: str, worktree: str) -> SessionCtx {
+    let d = directory.trim().clone()
+    let w = worktree.trim().clone()
+    if d.is_empty() {
+        d = w.clone()
+    }
+    let project_dir = if w.is_empty() { d.clone() } else { w.clone() }
+    SessionCtx {
+        session_id: session_id.clone()
+        directory: d
+        project_dir: project_dir
+        session_title: ""
+        is_subagent: false
+    }
+}
+
+priv fn SessionCtx.with_meta(ctx: SessionCtx, title: str, parent_id: str) -> SessionCtx {
+    SessionCtx {
+        session_id: ctx.session_id.clone()
+        directory: ctx.directory.clone()
+        project_dir: ctx.project_dir.clone()
+        session_title: recap.clean_title(title, SESSION_TITLE_MAX)
+        is_subagent: !parent_id.trim().is_empty()
+    }
+}
+
+priv fn format_event_time(ts_ms: i64) -> str {
+    if ts_ms > 9_223_372_036_854i64 || ts_ms < -9_223_372_036_854i64 {
+        return "1970-01-01T00:00:00Z"
+    }
+    let sec_ms = if ts_ms < 0i64 { (ts_ms - 999i64) / 1000i64 } else { ts_ms / 1000i64 }
+    let ts = std.time.Timestamp { ns: sec_ms * 1_000_000_000i64 }
+    recap.format_rfc3339(ts)
+}
+
+priv fn push_event(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    schema: str,
+    kind: str,
+    ts_ms: i64,
+    title: str,
+    message_id: str,
+    part_key: str,
+    move extra: Vec<PayloadField>,
+) {
+    let final_title = if title.trim().is_empty() { recap.own_text(kind) } else { title.clone() }
+    let entries = Vec.new<PayloadField>()
+    entries.push(PayloadField { key: "cwd", value: std.json.Value.Str { value: ctx.directory.clone() } })
+    entries.push(PayloadField { key: "directory", value: std.json.Value.Str { value: ctx.directory.clone() } })
+    entries.push(PayloadField { key: "is_subagent", value: std.json.Value.Bool { value: ctx.is_subagent } })
+    entries.push(PayloadField { key: "opencode_schema", value: std.json.Value.Str { value: schema.clone() } })
+    entries.push(PayloadField { key: "project_dir", value: std.json.Value.Str { value: ctx.project_dir.clone() } })
+    entries.push(PayloadField { key: "session_id", value: std.json.Value.Str { value: ctx.session_id.clone() } })
+    entries.push(PayloadField { key: "session_title", value: std.json.Value.Str { value: ctx.session_title.clone() } })
+    for e in move extra {
+        entries.push(e)
+    }
+    entries.sort_by({ (a: PayloadField, b: PayloadField) -> std.Ordering => a.key.cmp(b.key) })
+    let obj = std.json.object()
+    for e in move entries {
+        obj.push(e.key, e.value)
+    }
+    let payload_json = std.json.Value.encode(obj.finish())
+
+    let id_source = "opencode|${ctx.session_id}|${message_id}|${part_key}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    acc.events.push(Event {
+        id: id
+        source: "opencode"
+        kind: recap.own_text(kind)
+        started_at: format_event_time(ts_ms)
+        ended_at: .None
+        project_id: .None
+        title: .Some(final_title)
+        payload_json: payload_json
+        confidence: 0.0
+        created_at: acc.created_at.clone()
+    })
+}
+
+priv fn emit_prompt(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    schema: str,
+    ts_ms: i64,
+    message_id: str,
+    part_key: str,
+    text: str,
+) {
+    if text.trim().is_empty() {
+        return
+    }
+    let title = recap.clean_title(text, PROMPT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), PAYLOAD_TEXT_MAX)
+    let extra = Vec.new<PayloadField>()
+    extra.push(PayloadField { key: "text", value: std.json.Value.Str { value: body } })
+    push_event(mut acc, ctx, schema, "prompt", ts_ms, title, message_id, part_key, move extra)
+}
+
+priv fn emit_assistant_text(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    schema: str,
+    ts_ms: i64,
+    message_id: str,
+    part_key: str,
+    text: str,
+) {
+    if text.trim().is_empty() {
+        return
+    }
+    let title = recap.clean_title(text, ASSISTANT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), PAYLOAD_TEXT_MAX)
+    let extra = Vec.new<PayloadField>()
+    extra.push(PayloadField { key: "text", value: std.json.Value.Str { value: body } })
+    push_event(mut acc, ctx, schema, "assistant_text", ts_ms, title, message_id, part_key, move extra)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn json_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        x.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn json_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    match json_str_opt(v, key) {
+        .Some(s) => s,
+        .None => recap.own_text(fallback),
+    }
+}
+
+priv fn json_field_or_null(v: view std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+/// Interpret a state/input value that may have been stored as a JSON string.
+priv fn parse_maybe_json(v: view std.json.Value) -> std.json.Value {
+    if v.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.starts_with("{") || trimmed.starts_with("[") {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(trimmed)
+            if parsed is .Ok(parsed_val) {
+                return parsed_val
+            }
+        }
+    }
+    v.to_owned()
+}
+
+priv fn input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+    if !input.is_object() {
+        return .None
+    }
+    for key in keys {
+        if json_str_opt(input, key) is .Some(s) {
+            if !s.trim().is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tool_use_id_from(data: view std.json.Value, fallback: Option<str>) -> Option<str> {
+    let keys = ["id", "callID", "callId", "call_id"]
+    for key in keys {
+        if json_str_opt(data, key) is .Some(s) {
+            if !s.trim().is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    if fallback is .Some(f) {
+        let t = f.trim()
+        if !t.is_empty() {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn error_message(err: view std.json.Value) -> str {
+    if err.as_str() is .Some(s) {
+        return s
+    }
+    if err.is_object() {
+        if err.get_view("message") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.trim().is_empty() { return s }
+            }
+        }
+        if err.get_view("data") is .Some(d) {
+            if d.get_view("message") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    if !s.trim().is_empty() { return s }
+                }
+            }
+        }
+        if err.get_view("error") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.trim().is_empty() { return s }
+            }
+        }
+        return "tool failed"
+    }
+    "tool failed"
+}
+
+priv fn emit_tool(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    schema: str,
+    ts_ms: i64,
+    message_id: str,
+    part_key: str,
+    name: str,
+    raw_state: view std.json.Value,
+    tool_use_id: Option<str>,
+) {
+    let raw_name = name.trim()
+    if raw_name.is_empty() {
+        return
+    }
+    let name_l = std.text.ascii_lower_str(raw_name)
+    let state = parse_maybe_json(raw_state)
+    let status = json_str_or(state, "status", "")
+    let input = parse_maybe_json(json_field_or_null(state, "input"))
+    let error_key_present = false
+    if state.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            if ev.is_str() {
+                let s = ev.as_str() ?? ""
+                if !s.trim().is_empty() {
+                    error_key_present = true
+                }
+            } else {
+                error_key_present = true
+            }
+        }
+    }
+    let is_error = status == "error" || error_key_present
+
+    let extra = Vec.new<PayloadField>()
+    extra.push(PayloadField { key: "tool", value: std.json.Value.Str { value: recap.own_text(raw_name) } })
+    if tool_use_id is .Some(id) {
+        let tid = id.trim()
+        if !tid.is_empty() {
+            extra.push(PayloadField { key: "tool_use_id", value: std.json.Value.Str { value: tid.clone() } })
+        }
+    }
+
+    if is_error {
+        let error_text = "tool failed"
+        if state.get_view("error") is .Some(ev) {
+            let msg = error_message(ev)
+            if !msg.trim().is_empty() {
+                error_text = msg
+            }
+        }
+        let title = recap.clean_title("${raw_name} failed: ${error_text}", PATH_OR_COMMAND_MAX)
+        extra.push(PayloadField {
+            key: "error"
+            value: std.json.Value.Str { value: recap.truncate_chars(recap.redact_secrets(error_text), PAYLOAD_TEXT_MAX) }
+        })
+        push_event(mut acc, ctx, schema, "tool_error", ts_ms, title, message_id, part_key, move extra)
+        return
+    }
+
+    let path = input_str(input, ["filePath", "path"])
+    let command = input_str(input, ["command"])
+    let kind = if name_l == "read" {
+        "file_read"
+    } else if name_l == "write" || name_l == "edit" || name_l == "apply_patch" {
+        "file_write"
+    } else if name_l == "bash" || name_l == "shell" {
+        "command"
+    } else {
+        "tool_call"
+    }
+    if kind == "file_read" || kind == "file_write" {
+        if path is .Some(p) {
+            extra.push(PayloadField { key: "file_path", value: std.json.Value.Str { value: recap.redact_secrets(p) } })
+        }
+    }
+    if kind == "command" {
+        if command is .Some(c) {
+            extra.push(PayloadField {
+                key: "command"
+                value: std.json.Value.Str { value: recap.truncate_chars(recap.redact_secrets(c), PAYLOAD_TEXT_MAX) }
+            })
+        }
+    }
+    let title = if kind == "file_read" || kind == "file_write" {
+        if path is .Some(p) {
+            recap.clean_title(p, PATH_OR_COMMAND_MAX)
+        } else {
+            recap.clean_title(raw_name, PATH_OR_COMMAND_MAX)
+        }
+    } else if kind == "command" {
+        if command is .Some(c) {
+            recap.clean_title(c, PATH_OR_COMMAND_MAX)
+        } else {
+            recap.clean_title(raw_name, PATH_OR_COMMAND_MAX)
+        }
+    } else {
+        recap.clean_title(raw_name, PATH_OR_COMMAND_MAX)
+    }
+    push_event(mut acc, ctx, schema, kind, ts_ms, title, message_id, part_key, move extra)
+}
+
+priv fn parse_data(raw: Option<str>) -> std.json.Value {
+    let .Some(s) = raw else { return std.json.Value.Null }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(s)
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row records
+// ---------------------------------------------------------------------------
+
+priv struct SessionRow {
+    session_id: str
+    directory: str
+    worktree: str
+    title: str
+    parent_id: str
+}
+
+priv struct MessageRow {
+    id: str
+    typ: str
+    ts: i64
+    raw_data: Option<str>
+}
+
+priv struct PartRow {
+    id: str
+    part_type: str
+    call_id: Option<str>
+    time_created: Option<i64>
+    data: std.json.Value
+}
+
+priv struct LegacyPromptRow {
+    part_id: str
+    message_id: str
+    ts: i64
+    raw_data: Option<str>
+}
+
+priv struct LegacyPartRow {
+    part_id: str
+    message_id: str
+    ts: i64
+    raw_data: Option<str>
+    role: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// v2 schema
+// ---------------------------------------------------------------------------
+
+priv fn collect_in_db(
+    mut db: bsqlite.Database,
+    path: str,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    let tables = table_names(mut db)?
+    let has_v2 = tables.contains("session_v2") && tables.contains("session_message")
+    let has_legacy = tables.contains("session") && tables.contains("message") && tables.contains("part")
+    if !has_v2 && !has_legacy {
+        fail CollectorError { message: "unrecognized opencode database schema at $path" }
+    }
+    let start_ms = req.start.ns / 1_000_000i64
+    let end_ms = req.end.ns / 1_000_000i64
+    let acc = Accumulator.new(start_ms, end_ms)
+    if has_v2 {
+        collect_v2(mut db, tables, mut acc)?
+    }
+    if has_legacy {
+        collect_legacy(mut db, tables, mut acc)?
+    }
+    let outcome = finish_accumulator(move acc)
+    tr.line("opencode", "${outcome.events.len()} event(s) in window")
+    outcome
+}
+
+priv fn collect_v2(
+    mut db: bsqlite.Database,
+    tables: Vec<str>,
+    mut acc: Accumulator,
+) -> () needs { std.sys.Fs } fails { CollectorError } {
+    let has_project = tables.contains("project")
+    let has_part = tables.contains("session_part")
+    let session_cols = table_columns(mut db, "session_v2")?
+    let title_expr = if session_cols.contains("title") { "COALESCE(s.title, '')" } else { "''" }
+    let parent_expr = if session_cols.contains("parent_id") { "COALESCE(s.parent_id, '')" } else { "''" }
+    let dir_expr = if has_project { "COALESCE(s.directory, '')" } else { "COALESCE(s.directory, '')" }
+    let worktree_expr = if has_project { "COALESCE(pr.worktree, '')" } else { "''" }
+    let join_clause = if has_project { "LEFT JOIN project pr ON pr.id = s.project_id" } else { "" }
+    let session_sql = "SELECT s.id, $dir_expr, $worktree_expr, $title_expr, $parent_expr FROM session_v2 s $join_clause WHERE s.time_updated >= ?1 AND s.time_created < ?2 ORDER BY s.time_created ASC, s.id ASC"
+    let rs = db_query_params(mut db, session_sql, [bsqlite.OwnedVal.Int(acc.start_ms), bsqlite.OwnedVal.Int(acc.end_ms)])?
+    let sessions = Vec.new<SessionRow>()
+    for i in 0..rs.len() {
+        sessions.push(SessionRow {
+            session_id: cell_text_req(rs, i, 0)?
+            directory: cell_text_req(rs, i, 1)?
+            worktree: cell_text_req(rs, i, 2)?
+            title: cell_text_req(rs, i, 3)?
+            parent_id: cell_text_req(rs, i, 4)?
+        })
+    }
+    for s in sessions {
+        acc.v2_sessions.push(s.session_id.clone())
+        let ctx = session_ctx_new(s.session_id, s.directory, s.worktree).with_meta(s.title, s.parent_id)
+        collect_v2_session(mut db, has_part, ctx, mut acc)?
+    }
+    ()
+}
+
+priv fn collect_v2_session(
+    mut db: bsqlite.Database,
+    has_part: bool,
+    ctx: SessionCtx,
+    mut acc: Accumulator,
+) -> () needs { std.sys.Fs } fails { CollectorError } {
+    let message_sql = if has_part {
+        "SELECT m.id, m.type, m.time_created, m.data FROM session_message m WHERE m.session_id = ?1 AND m.type IN ('user', 'assistant') AND ((m.time_created >= ?2 AND m.time_created < ?3) OR EXISTS (SELECT 1 FROM session_part sp WHERE sp.message_id = m.id AND sp.time_created >= ?2 AND sp.time_created < ?3)) ORDER BY COALESCE(m.seq, 0) ASC, m.time_created ASC, m.id ASC"
+    } else {
+        "SELECT m.id, m.type, m.time_created, m.data FROM session_message m WHERE m.session_id = ?1 AND m.type IN ('user', 'assistant') AND m.time_created >= ?2 AND m.time_created < ?3 ORDER BY COALESCE(m.seq, 0) ASC, m.time_created ASC, m.id ASC"
+    }
+    let rs = db_query_params(mut db, message_sql, [
+        bsqlite.OwnedVal.text(ctx.session_id),
+        bsqlite.OwnedVal.Int(acc.start_ms),
+        bsqlite.OwnedVal.Int(acc.end_ms),
+    ])?
+    let messages = Vec.new<MessageRow>()
+    for i in 0..rs.len() {
+        messages.push(MessageRow {
+            id: cell_text_req(rs, i, 0)?
+            typ: cell_text_req(rs, i, 1)?
+            ts: cell_i64_req(rs, i, 2)?
+            raw_data: cell_text_opt(rs, i, 3)?
+        })
+    }
+    for m in messages {
+        let malformed = m.raw_data is .Some(_)
+        let data = parse_data(m.raw_data)
+        if data.is_null() && malformed {
+            acc.warn("opencode: skipped malformed message data in ${m.id}")
+            continue
+        }
+        if m.typ == "user" {
+            let .Some(ts) = acc.resolve_ts(m.ts, .None) else { continue }
+            if data.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(text) {
+                    emit_prompt(mut acc, ctx, "v2", ts, m.id, "user", text)
+                }
+            }
+        } else if m.typ == "assistant" {
+            let parts = if has_part {
+                load_v2_parts(mut db, m.id)?
+            } else {
+                Vec.new<PartRow>()
+            }
+            emit_v2_assistant(mut acc, ctx, m.id, m.ts, parts, data)
+        }
+    }
+    ()
+}
+
+priv fn load_v2_parts(
+    mut db: bsqlite.Database,
+    message_id: str,
+) -> Vec<PartRow> needs { std.sys.Fs } fails { CollectorError } {
+    // The real `session_part` table has no `id` column (PK is message_id + ordinal).
+    let sql = "SELECT ordinal, type, call_id, time_created, data FROM session_part WHERE message_id = ?1 ORDER BY COALESCE(ordinal, 0) ASC, time_created ASC"
+    let rs = db_query_params(mut db, sql, [bsqlite.OwnedVal.text(message_id)])?
+    let parts = Vec.new<PartRow>()
+    for i in 0..rs.len() {
+        let ordinal = cell_i64_opt(rs, i, 0)?
+        let part_type_raw = cell_text_opt(rs, i, 1)?
+        let call_id = cell_text_opt(rs, i, 2)?
+        let time_created = cell_i64_opt(rs, i, 3)?
+        let raw_data = cell_text_opt(rs, i, 4)?
+        let data = parse_data(raw_data)
+        let part_id = ""
+        if json_str_opt(data, "id") is .Some(s) {
+            if !s.is_empty() {
+                part_id = s
+            }
+        }
+        if part_id.is_empty() {
+            if call_id is .Some(c) {
+                if !c.is_empty() {
+                    part_id = c.clone()
+                }
+            }
+        }
+        if part_id.is_empty() {
+            part_id = "ord${ordinal ?? 0i64}"
+        }
+        let ptype = ""
+        if part_type_raw is .Some(t) {
+            ptype = t
+        }
+        if ptype.is_empty() {
+            ptype = json_str_or(data, "type", "")
+        }
+        parts.push(PartRow {
+            id: part_id
+            part_type: ptype
+            call_id: call_id
+            time_created: time_created
+            data: data
+        })
+    }
+    parts
+}
+
+priv fn emit_v2_tool_part(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    message_id: str,
+    part: PartRow,
+    ts: i64,
+) {
+    let name = match json_str_opt(part.data, "name") {
+        .Some(s) => s,
+        .None => json_str_or(part.data, "tool", ""),
+    }
+    let state = json_field_or_null(part.data, "state")
+    let tool_use_id = tool_use_id_from(part.data, part.call_id)
+    emit_tool(mut acc, ctx, "v2", ts, message_id, part.id, name, state, tool_use_id)
+}
+
+priv fn part_text_non_empty(p: PartRow) -> bool {
+    if p.data.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            return !s.trim().is_empty()
+        }
+    }
+    false
+}
+
+priv fn emit_v2_assistant(
+    mut acc: Accumulator,
+    ctx: SessionCtx,
+    message_id: str,
+    msg_ts: i64,
+    parts: Vec<PartRow>,
+    data: view std.json.Value,
+) {
+    let tool_count: u64 = 0
+    let text_count: u64 = 0
+    for p in parts {
+        if p.part_type == "tool" {
+            tool_count += 1
+        }
+        if p.part_type == "text" && part_text_non_empty(p) {
+            text_count += 1
+        }
+    }
+
+    if tool_count > 0 {
+        for p in parts {
+            if p.part_type == "tool" {
+                let .Some(ts) = acc.resolve_ts(msg_ts, p.time_created) else { continue }
+                emit_v2_tool_part(mut acc, ctx, message_id, p, ts)
+            }
+        }
+    } else if data.get_view("content") is .Some(blocks) {
+        if blocks.is_array() {
+            for idx in 0..blocks.len() {
+                let .Some(block) = blocks.at_view(idx) else { continue }
+                let btype = json_str_or(block, "type", "")
+                if btype != "tool" {
+                    continue
+                }
+                let .Some(ts) = acc.resolve_ts(msg_ts, .None) else { continue }
+                let key = "content-$idx"
+                let name = match json_str_opt(block, "name") {
+                    .Some(s) => s,
+                    .None => json_str_or(block, "tool", ""),
+                }
+                let state = json_field_or_null(block, "state")
+                let tool_use_id = tool_use_id_from(block, .None)
+                emit_tool(mut acc, ctx, "v2", ts, message_id, key, name, state, tool_use_id)
+            }
+        }
+    }
+
+    if text_count > 0 {
+        for p in parts {
+            if p.part_type == "text" && part_text_non_empty(p) {
+                let .Some(ts) = acc.resolve_ts(msg_ts, p.time_created) else { continue }
+                let text = json_str_or(p.data, "text", "")
+                emit_assistant_text(mut acc, ctx, "v2", ts, message_id, p.id, text)
+            }
+        }
+    } else if data.get_view("content") is .Some(blocks) {
+        if blocks.is_array() {
+            for idx in 0..blocks.len() {
+                let .Some(block) = blocks.at_view(idx) else { continue }
+                let btype = json_str_or(block, "type", "")
+                if btype != "text" {
+                    continue
+                }
+                let .Some(ts) = acc.resolve_ts(msg_ts, .None) else { continue }
+                let text = json_str_or(block, "text", "")
+                if text.trim().is_empty() {
+                    continue
+                }
+                let key = "content-$idx"
+                emit_assistant_text(mut acc, ctx, "v2", ts, message_id, key, text)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy schema
+// ---------------------------------------------------------------------------
+
+priv fn collect_legacy(
+    mut db: bsqlite.Database,
+    tables: Vec<str>,
+    mut acc: Accumulator,
+) -> () needs { std.sys.Fs } fails { CollectorError } {
+    let session_cols = table_columns(mut db, "session")?
+    let part_cols = table_columns(mut db, "part")?
+    let join_project = tables.contains("project") && session_cols.contains("project_id")
+    let dir_expr = if session_cols.contains("directory") {
+        "COALESCE(s.directory, '')"
+    } else if join_project {
+        "COALESCE(pr.worktree, '')"
+    } else {
+        "''"
+    }
+    let wt_expr = if join_project { "COALESCE(pr.worktree, '')" } else { "''" }
+    let title_expr = if session_cols.contains("title") { "COALESCE(s.title, '')" } else { "''" }
+    let parent_expr = if session_cols.contains("parent_id") { "COALESCE(s.parent_id, '')" } else { "''" }
+    let join_clause = if join_project { "LEFT JOIN project pr ON pr.id = s.project_id" } else { "" }
+    let session_sql = "SELECT s.id, $dir_expr, $wt_expr, $title_expr, $parent_expr FROM session s $join_clause WHERE s.time_updated >= ?1 AND s.time_created < ?2 ORDER BY s.time_created ASC, s.id ASC"
+    let rs = db_query_params(mut db, session_sql, [bsqlite.OwnedVal.Int(acc.start_ms), bsqlite.OwnedVal.Int(acc.end_ms)])?
+    let sessions = Vec.new<SessionRow>()
+    for i in 0..rs.len() {
+        sessions.push(SessionRow {
+            session_id: cell_text_req(rs, i, 0)?
+            directory: cell_text_req(rs, i, 1)?
+            worktree: cell_text_req(rs, i, 2)?
+            title: cell_text_req(rs, i, 3)?
+            parent_id: cell_text_req(rs, i, 4)?
+        })
+    }
+    let session_filter = if part_cols.contains("session_id") { "p.session_id = ?1" } else { "m.session_id = ?1" }
+    for s in sessions {
+        if acc.v2_sessions.contains(s.session_id) {
+            continue
+        }
+        let ctx = session_ctx_new(s.session_id, s.directory, s.worktree).with_meta(s.title, s.parent_id)
+        collect_legacy_session(mut db, session_filter, ctx, mut acc)?
+    }
+    ()
+}
+
+priv fn collect_legacy_session(
+    mut db: bsqlite.Database,
+    session_filter: str,
+    ctx: SessionCtx,
+    mut acc: Accumulator,
+) -> () needs { std.sys.Fs } fails { CollectorError } {
+    // User prompts come from text parts on messages whose role is `user`.
+    let prompt_sql = "SELECT p.id, p.message_id, p.time_created, p.data FROM part p JOIN message m ON m.id = p.message_id WHERE $session_filter AND json_valid(m.data) AND json_extract(m.data, '$.role') = 'user' AND p.time_created >= ?2 AND p.time_created < ?3 ORDER BY p.time_created ASC, p.id ASC"
+    let rs = db_query_params(mut db, prompt_sql, [
+        bsqlite.OwnedVal.text(ctx.session_id),
+        bsqlite.OwnedVal.Int(acc.start_ms),
+        bsqlite.OwnedVal.Int(acc.end_ms),
+    ])?
+    let prompts = Vec.new<LegacyPromptRow>()
+    for i in 0..rs.len() {
+        prompts.push(LegacyPromptRow {
+            part_id: cell_text_req(rs, i, 0)?
+            message_id: cell_text_req(rs, i, 1)?
+            ts: cell_i64_req(rs, i, 2)?
+            raw_data: cell_text_opt(rs, i, 3)?
+        })
+    }
+    for p in prompts {
+        if !acc.in_window(p.ts) {
+            continue
+        }
+        let data = parse_data(p.raw_data)
+        let dtype = json_str_or(data, "type", "")
+        if dtype != "text" {
+            continue
+        }
+        if data.get_view("text") is .Some(tv) {
+            if tv.as_str() is .Some(text) {
+                emit_prompt(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
+            }
+        }
+    }
+
+    // Tool parts (any role) and assistant text parts.
+    let part_sql = "SELECT p.id, p.message_id, p.time_created, p.data, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END FROM part p JOIN message m ON m.id = p.message_id WHERE $session_filter AND p.time_created >= ?2 AND p.time_created < ?3 ORDER BY p.time_created ASC, p.id ASC"
+    let rs2 = db_query_params(mut db, part_sql, [
+        bsqlite.OwnedVal.text(ctx.session_id),
+        bsqlite.OwnedVal.Int(acc.start_ms),
+        bsqlite.OwnedVal.Int(acc.end_ms),
+    ])?
+    let parts = Vec.new<LegacyPartRow>()
+    for i in 0..rs2.len() {
+        parts.push(LegacyPartRow {
+            part_id: cell_text_req(rs2, i, 0)?
+            message_id: cell_text_req(rs2, i, 1)?
+            ts: cell_i64_req(rs2, i, 2)?
+            raw_data: cell_text_opt(rs2, i, 3)?
+            role: cell_text_opt(rs2, i, 4)?
+        })
+    }
+    for p in parts {
+        if !acc.in_window(p.ts) {
+            continue
+        }
+        let data = parse_data(p.raw_data)
+        let dtype = json_str_or(data, "type", "")
+        if dtype == "tool" {
+            let name = match json_str_opt(data, "tool") {
+                .Some(s) => s,
+                .None => json_str_or(data, "name", ""),
+            }
+            let state = json_field_or_null(data, "state")
+            let tool_use_id = tool_use_id_from(data, .None)
+            emit_tool(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, name, state, tool_use_id)
+        } else if dtype == "text" {
+            if p.role is .Some(role) && role == "assistant" {
+                if json_str_opt(data, "text") is .Some(text) {
+                    emit_assistant_text(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
+                }
+            }
+        }
+    }
+    ()
+}
