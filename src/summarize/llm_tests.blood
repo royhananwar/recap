@@ -1,0 +1,779 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Loopback mock HTTP server helpers (same pattern as spikes/spike_http.blood)
+// ---------------------------------------------------------------------------
+
+pub const MOCK_KEY: str = "test-key"
+
+pub const GO_USAGE_JSON: str = r#"{"choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1876,"completion_tokens":412,"total_tokens":2288,"prompt_tokens_details":{"cached_tokens":256},"completion_tokens_details":{"reasoning_tokens":0},"cost":0,"opencode":{"billing_source":"go","list_cost":0.00052,"allowance":0.00052}}}"#
+
+pub fn http_response_json(status: u16, body: str) -> str {
+    let reason = if status == 200 { "OK" } else { "Error" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn find_head_end(s: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), "\r\n\r\n")
+}
+
+priv fn header_value(request: str, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    let lower = std.text.ascii_lower_str(request)
+    for line in lower.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("${want}:") {
+            let rest = line[want.len() + 1..].trim()
+            if !rest.is_empty() { return .Some(rest.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(request: str) -> u64 {
+    let head = match find_head_end(request) {
+        .Some(i) => request[0..i]
+        .None => request
+    }
+    for line in head.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let rest = line[15..].trim()
+            return std.num.parse_u64(rest) ?? 0
+        }
+    }
+    0
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let .Some(head_end) = find_head_end(text) else {
+            if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+            continue
+        }
+        let need = head_end + 4 + parse_content_length(text)
+        if text.len() >= need { return text }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+    }
+}
+
+priv fn parse_body(body: str) -> Option<std.json.Value> {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    .Some(root)
+}
+
+priv fn body_has(root: view std.json.Value, key: str) -> bool {
+    root.get_view(key) is .Some(_)
+}
+
+priv fn body_str(root: view std.json.Value, key: str) -> str {
+    if root.get_view(key) is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn body_u64(root: view std.json.Value, key: str) -> Option<u64> {
+    if root.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn auth_ok(request: str) -> bool {
+    header_value(request, "authorization") == .Some("bearer ${MOCK_KEY}")
+}
+
+priv fn ua_ok(request: str) -> bool {
+    header_value(request, "user-agent") == .Some("recap/0.1.0")
+}
+
+priv fn session_ok(request: str) -> bool {
+    match header_value(request, "x-opencode-session") {
+        .Some(v) => v.starts_with("ses_recap_") && v.len() > "ses_recap_".len()
+        .None => false
+    }
+}
+
+pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
+    let .Some(head_end) = find_head_end(request) else {
+        return http_response_json(400, r#"{"error":{"message":"incomplete request"}}"#)
+    }
+    let head = request[0..head_end]
+    let body = request[head_end + 4..]
+    let lines = head.lines()
+    if lines.is_empty() { return http_response_json(400, r#"{"error":{"message":"empty request"}}"#) }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return http_response_json(400, r#"{"error":{"message":"bad request line"}}"#) }
+    let method = parts[0]
+    let path = parts[1]
+    if !ua_ok(request) {
+        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.1.0"}}"#)
+    }
+    if mode == "models_404" {
+        return http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+    }
+    if mode == "models_401" || mode == "connect_401" {
+        if !auth_ok(request) {
+            return http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)
+        }
+        if method == "GET" && path.ends_with("/models") {
+            return http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)
+        }
+        return http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+    }
+    if !auth_ok(request) {
+        return http_response_json(401, r#"{"error":{"message":"missing or wrong authorization"}}"#)
+    }
+    if method == "GET" && path.ends_with("/models") {
+        if mode == "models_single" || mode == "connect_single" || mode == "connect_validate_fail" {
+            return http_response_json(200, r#"{"object":"list","data":[{"id":"solo-model","name":"Solo","type":"chat"}]}"#)
+        }
+        if mode == "models_multi" {
+            return http_response_json(200, r#"{"object":"list","data":[{"id":"alpha","name":"Alpha","type":"chat"},{"id":"beta","type":"chat"},{"name":"no-id-skipped"}]}"#)
+        }
+        if mode == "models_names" {
+            return http_response_json(200, r#"{"models":[{"name":"named-model"},{"id":"id-model"}]}"#)
+        }
+        if mode == "connect_multi" {
+            return http_response_json(200, r#"{"object":"list","data":[{"id":"alpha","type":"chat"},{"id":"beta","type":"chat"}]}"#)
+        }
+        if mode == "connect_404" {
+            return http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+        }
+        if mode == "connect_go" || mode == "chat_go" {
+            return http_response_json(200, r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek","type":"chat"},{"id":"other","type":"chat"}]}"#)
+        }
+        return http_response_json(200, r#"{"object":"list","data":[{"id":"solo-model"}]}"#)
+    }
+    if method == "POST" && path.ends_with("/chat/completions") {
+        let parsed = parse_body(body)
+        let .Some(root) = parsed else {
+            return http_response_json(400, r#"{"error":{"message":"invalid json body"}}"#)
+        }
+        if mode == "chat_generic_string" {
+            if body_constraint_generic(root, "gpt-x", 32) {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":" pong "},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":0},"cost":0.5}}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"generic body shape mismatch"}}"#)
+        }
+        if mode == "chat_parts" {
+            if body_constraint_generic(root, "gpt-x", 16) && !body_has(root, "reasoning_effort") {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"po"},{"type":"text","text":"ng"}]},"finish_reason":"stop"}]}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"parts request shape mismatch"}}"#)
+        }
+        if mode == "chat_retry" {
+            if index == 0 {
+                if body_u64(root, "max_tokens") == .Some(32) && !body_has(root, "max_completion_tokens") {
+                    return http_response_json(400, r#"{"error":{"message":"Unsupported parameter: max_tokens is not supported with this model. Use max_completion_tokens instead."}}"#)
+                }
+                return http_response_json(400, r#"{"error":{"message":"first attempt shape mismatch"}}"#)
+            }
+            if body_u64(root, "max_completion_tokens") == .Some(32) && !body_has(root, "max_tokens") && body_str(root, "model") == "gpt-x" {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"retry shape mismatch"}}"#)
+        }
+        if mode == "chat_missing_content" {
+            return http_response_json(200, r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":""}}]}"#)
+        }
+        if mode == "chat_go" || mode == "connect_go" {
+            let effort = body_str(root, "reasoning_effort")
+            let model = body_str(root, "model")
+            if effort == "none" && model == "deepseek-v4.1-flash" && body_u64(root, "max_tokens") is .Some(_) && session_ok(request) && !path.contains("/openai/v1/chat/completions") == false {
+                return http_response_json(200, GO_USAGE_JSON)
+            }
+            if effort == "none" && model == "deepseek-v4.1-flash" && body_u64(root, "max_tokens") is .Some(_) && session_ok(request) {
+                return http_response_json(200, GO_USAGE_JSON)
+            }
+            return http_response_json(400, r#"{"error":{"message":"go body shape mismatch"}}"#)
+        }
+        if mode == "connect_multi" {
+            if body_str(root, "model") == "beta" && body_u64(root, "max_tokens") is .Some(16) {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"connect multi model mismatch"}}"#)
+        }
+        if mode == "connect_single" {
+            if body_str(root, "model") == "solo-model" {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"connect single model mismatch"}}"#)
+        }
+        if mode == "connect_404" {
+            if body_str(root, "model") == "custom-model" {
+                return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return http_response_json(400, r#"{"error":{"message":"connect custom model mismatch"}}"#)
+        }
+        if mode == "connect_validate_fail" {
+            return http_response_json(400, r#"{"error":{"message":"model does not exist"}}"#)
+        }
+        return http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+    }
+    http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+}
+
+priv fn body_constraint_generic(root: view std.json.Value, model: str, max_tokens: u64) -> bool {
+    if body_str(root, "model") != model { return false }
+    if body_u64(root, "max_tokens") != .Some(max_tokens) { return false }
+    if body_has(root, "reasoning_effort") { return false }
+    if body_has(root, "max_completion_tokens") { return false }
+    match root.get_view("messages") {
+        .Some(v) => v.is_array() && v.len() > 0
+        .None => false
+    }
+}
+
+priv fn handle_conn(move client: std.os.Fd, mode: str, index: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let request = read_http_request(client)?
+    let response = mock_response_for(mode, index, request)
+    std.sys.Net.send(client, std.bytes.of_str(response))?
+}
+
+priv fn serve_mock(listener: std.os.Fd, mode: str, expected: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..expected {
+        let client = std.sys.Net.accept(listener)?
+        handle_conn(move client, mode, i)?
+    }
+}
+
+priv fn run_fetch_models(
+    mode: str,
+    expected: u64,
+    path_suffix: str,
+    provider_name: str,
+    model: str,
+    is_go: bool,
+    api_key: Option<str>,
+) -> Result<Vec<ModelInfo>, ApiError> needs { std.sys.Net, std.tasks.Tasks, http.Client, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let endpoint = "http://127.0.0.1:${port}${path_suffix}"
+    let provider = ProviderConfig { provider: provider_name.clone(), endpoint, model: model.clone(), is_go }
+    scope {
+        let task = fork { try serve_mock(listener, mode, expected) }
+        let res = recap.fetch_models(provider, api_key)
+        let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+        match joined {
+            .Ok(.Ok(())) => {}
+            .Ok(.Err(e)) => fail e
+            .Err(_) => {}
+        }
+        res
+    }
+}
+
+priv fn run_chat(
+    mode: str,
+    expected: u64,
+    path_suffix: str,
+    provider_name: str,
+    model: str,
+    is_go: bool,
+    api_key: Option<str>,
+    prompt: str,
+    max_tokens: u64,
+) -> Result<ChatResult, ApiError> needs { std.sys.Net, std.tasks.Tasks, http.Client, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let endpoint = "http://127.0.0.1:${port}${path_suffix}"
+    let provider = ProviderConfig { provider: provider_name.clone(), endpoint, model: model.clone(), is_go }
+    let msgs = Vec.new<ChatMessageIn>()
+    msgs.push(ChatMessageIn { role: "user", content: prompt.clone() })
+    scope {
+        let task = fork { try serve_mock(listener, mode, expected) }
+        let res = recap.chat(provider, api_key, msgs, max_tokens)
+        let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+        match joined {
+            .Ok(.Ok(())) => {}
+            .Ok(.Err(e)) => fail e
+            .Err(_) => {}
+        }
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure endpoint / provider tests
+// ---------------------------------------------------------------------------
+
+test "endpoint normalization accepts base and full chat url" {
+    assert recap.normalize_endpoint(" https://api.example.com/v1/ ") == "https://api.example.com/v1/chat/completions"
+    assert recap.normalize_endpoint("https://api.example.com/v1/chat/completions") == "https://api.example.com/v1/chat/completions"
+    assert recap.normalize_endpoint("https://api.example.com/v1/chat/completions/") == "https://api.example.com/v1/chat/completions"
+    assert recap.endpoint_base("https://api.example.com/v1/chat/completions") == "https://api.example.com/v1"
+    assert recap.endpoint_base("http://127.0.0.1:9999/openai/v1") == "http://127.0.0.1:9999/openai/v1"
+    assert recap.models_url("https://api.example.com/v1") == "https://api.example.com/v1/models"
+    assert recap.models_url("https://api.example.com/v1/chat/completions") == "https://api.example.com/v1/models"
+    assert recap.chat_url("https://api.example.com/v1/") == "https://api.example.com/v1/chat/completions"
+    assert recap.go_root("https://opencode.ai/inference/go/openai/v1") == "https://opencode.ai/inference/go"
+    assert recap.usage_url("https://opencode.ai/inference/go") == "https://opencode.ai/inference/go/v1/usage"
+    assert recap.endpoint_host("https://user:pass@Example.COM:8443/v1") == "example.com"
+    assert recap.endpoint_slug("https://api.example.com/v1").starts_with("api-example-com-")
+    assert recap.endpoint_slug("https://api.example.com/v1").len() == "api-example-com-".len() + 8
+}
+
+test "opencode go base honors env override" {
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().set("RECAP_OPENCODE_GO_BASE", "  http://127.0.0.1:9999/openai/v1/  ")?
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            assert recap.opencode_go_base() == "http://127.0.0.1:9999/openai/v1"
+        }
+        let patch2 = std.sys.EnvPatch.new().set("RECAP_OPENCODE_GO_BASE", "   ")?
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch2), std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            assert recap.opencode_go_base() == recap.OPENCODE_GO_DEFAULT_ENDPOINT
+        }
+    }
+}
+
+test "provider resolution for legacy and generic configs" {
+    provide { std.sys.Host } {
+        let go = recap.parse_toml("[summarizer]\nprovider = \"OpenCode-Go\"\nendpoint = \"https://ignored.example/v1\"\n")?
+        let p = recap.provider_from_config(go)
+        assert p.provider == "opencode-go"
+        assert p.is_go
+        assert p.endpoint == recap.OPENCODE_GO_DEFAULT_ENDPOINT
+        assert p.model == recap.OPENCODE_GO_DEFAULT_MODEL
+
+        let local = recap.parse_toml("[summarizer]\nprovider = \" Local \"\nendpoint = \"http://127.0.0.1:11434/v1/chat/completions/\"\nmodel = \" qwen \"\n")?
+        let lp = recap.provider_from_config(local)
+        assert lp.provider == "local"
+        assert !lp.is_go
+        assert lp.endpoint == "http://127.0.0.1:11434/v1"
+        assert lp.model == "qwen"
+        assert lp.model.len() > 0
+
+        let minimal = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://x.test/v1\"\n")?
+        let mp = recap.provider_from_config(minimal)
+        assert mp.model == recap.OPENCODE_GO_DEFAULT_MODEL
+
+        let none = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"\"\n")?
+        assert recap.provider_from_config(none).endpoint == ""
+    }
+}
+
+test "daily session id has expected shape" {
+    provide { std.sys.Host } {
+        let sid = recap.daily_session_id()
+        assert sid.starts_with("ses_recap_")
+        assert sid.len() == "ses_recap_".len() + 16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key store (temp HOME + RECAP_CONFIG_DIR, keychain disabled)
+// ---------------------------------------------------------------------------
+
+test "key store round trip with 0600 file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-keys")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "recap-cfg")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            let provider = ProviderConfig { provider: "local", endpoint: "https://api.example.com/v1", model: "m", is_go: false }
+            let source = recap.store_api_key(provider, "  sk-test-secret-123  ")?
+            let path = recap.key_file_path(provider)
+            assert path.starts_with(std.path.join(cfg_dir, "llm-keys/"))
+            assert path.ends_with(".key")
+            let label = recap.KeySource.label(source)
+            assert label.starts_with("key file ")
+            let mode = std.sys.Fs.lstat(path.clone())?.mode.to_u64() & 0o777
+            assert mode == 0o600
+            assert std.sys.Fs.read_text(path.clone())? == "sk-test-secret-123"
+
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\n")?
+            let info = recap.resolve_api_key(cfg)
+            match info {
+                .Some(i) => {
+                    assert i.key == "sk-test-secret-123"
+                    assert i.source is .KeyFile { .. }
+                }
+                .None => {}
+            }
+
+            // RECAP_LLM_API_KEY always wins.
+            let patch2 = std.sys.EnvPatch.new().set("RECAP_LLM_API_KEY", "sk-env-first")?
+            provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch2), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+                let env_info = recap.resolve_api_key(cfg)
+                match env_info {
+                    .Some(i) => {
+                        assert i.key == "sk-env-first"
+                        assert recap.KeySource.label(i.source) == "env RECAP_LLM_API_KEY"
+                    }
+                    .None => assert false
+                }
+            }
+
+            let removed = recap.delete_api_key(provider)?
+            assert removed
+            assert !std.sys.Fs.exists(path)?
+            assert recap.resolve_api_key(cfg) is .None
+            assert !recap.delete_api_key(provider)?
+        }
+    }
+}
+
+test "legacy opencode go key pickup with zero config changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-legacy")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, ".config/recap")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .unset("RECAP_CONFIG_DIR")
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            std.sys.Fs.make_dir_all(cfg_dir.clone())?
+            let legacy = std.path.join(cfg_dir.clone(), "opencode-go.key")
+            std.sys.write_text(legacy.clone(), "  oc_sk_legacy_file  ")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\n")?
+            let info = recap.resolve_api_key(cfg)
+            match info {
+                .Some(i) => {
+                    assert i.key == "oc_sk_legacy_file"
+                    assert recap.KeySource.label(i.source).starts_with("key file ")
+                }
+                .None => assert false
+            }
+
+            // Legacy env OPENCODE_API_KEY wins over the file.
+            let patch2 = std.sys.EnvPatch.new().set("OPENCODE_API_KEY", "oc_sk_env")?
+            provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch2), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+                let env_info = recap.resolve_api_key(cfg)
+                match env_info {
+                    .Some(i) => {
+                        assert i.key == "oc_sk_env"
+                        assert recap.KeySource.label(i.source) == "env OPENCODE_API_KEY"
+                    }
+                    .None => assert false
+                }
+            }
+            // api_key_env overrides the default legacy env var.
+            let cfg2 = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\napi_key_env = \"MY_KEY\"\n")?
+            let patch3 = std.sys.EnvPatch.new().set("MY_KEY", "oc_sk_custom_env")?
+            provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch3), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+                let env_info = recap.resolve_api_key(cfg2)
+                match env_info {
+                    .Some(i) => {
+                        assert i.key == "oc_sk_custom_env"
+                        assert recap.KeySource.label(i.source) == "env MY_KEY"
+                    }
+                    .None => assert false
+                }
+            }
+        }
+    }
+}
+
+test "legacy opencode go store uses legacy file name with keychain disabled" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-legacy-store")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let patch = std.sys.EnvPatch.new()
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            let go = ProviderConfig { provider: "opencode-go", endpoint: recap.OPENCODE_GO_DEFAULT_ENDPOINT, model: recap.OPENCODE_GO_DEFAULT_MODEL, is_go: true }
+            recap.store_api_key(go, "oc_sk_go")?
+            let path = recap.key_file_path(go)
+            assert path == std.path.join(cfg_dir.clone(), "opencode-go.key")
+            assert std.sys.Fs.exists(path.clone())?
+            assert recap.delete_api_key(go)?
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP + parsing tests
+// ---------------------------------------------------------------------------
+
+test "models single and multi parse skipping missing ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let single = run_fetch_models("models_single", 1, "/v1", "local", "m", false, .Some(MOCK_KEY))?
+        match single {
+            .Ok(ms) => {
+                assert ms.len() == 1
+                assert ms[0].id == "solo-model"
+                assert ms[0].name == "Solo"
+                assert ms[0].kind == "chat"
+            }
+            .Err(_) => assert false
+        }
+        let multi = run_fetch_models("models_multi", 1, "/v1", "local", "m", false, .Some(MOCK_KEY))?
+        match multi {
+            .Ok(ms) => {
+                assert ms.len() == 2
+                assert ms[0].id == "alpha"
+                assert ms[1].id == "beta"
+                assert ms[1].name == "beta"
+            }
+            .Err(_) => assert false
+        }
+        let names = run_fetch_models("models_names", 1, "/v1", "local", "m", false, .Some(MOCK_KEY))?
+        match names {
+            .Ok(ms) => {
+                assert ms.len() == 2
+                assert ms[0].id == "named-model"
+                assert ms[1].id == "id-model"
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "models 404 and 401 produce clear errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let r404 = run_fetch_models("models_404", 1, "/v1", "local", "m", false, .Some(MOCK_KEY))?
+        match r404 {
+            .Err(e) => {
+                assert recap.api_error_is_not_found(e)
+                let msg = recap.api_error_message(e, "http://127.0.0.1:9/v1")
+                assert msg.contains("wrong endpoint path")
+                assert msg.contains("127.0.0.1")
+            }
+            .Ok(_) => assert false
+        }
+        let r401 = run_fetch_models("models_401", 1, "/v1", "local", "m", false, .Some(MOCK_KEY))?
+        match r401 {
+            .Err(e) => {
+                assert recap.api_error_is_auth(e)
+                let msg = recap.api_error_message(e, "http://127.0.0.1:9/v1")
+                assert msg.contains("invalid API key for 127.0.0.1")
+                assert !msg.contains(MOCK_KEY)
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "models parser rejects non-list and bad json" {
+    let missing_ok = match recap.parse_models(r#"{"object":"list"}"#) {
+        .Ok(_) => false
+        .Err(e) => e is .MissingModelsList
+    }
+    assert missing_ok
+    let wrong_ok = match recap.parse_models(r#"{"data":{"id":"x"}}"#) {
+        .Ok(_) => false
+        .Err(e) => e is .MissingModelsList
+    }
+    assert wrong_ok
+    let bad_ok = match recap.parse_models("nope") {
+        .Ok(_) => false
+        .Err(e) => e is .Decode { .. }
+    }
+    assert bad_ok
+}
+
+test "chat parses content string and usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_generic_string", 1, "/v1", "local", "gpt-x", false, .Some(MOCK_KEY), "hi", 32)?
+        match res {
+            .Ok(r) => {
+                assert r.content == "pong"
+                assert r.finish_reason is .Some(f) && f == "stop"
+                match r.usage {
+                    .Some(u) => {
+                        assert u.prompt_tokens == 10
+                        assert u.completion_tokens == 5
+                        assert u.cached_tokens is .Some(2)
+                        assert u.reasoning_tokens is .Some(0)
+                        assert u.cost_usd is .Some(v) && v == 0.5
+                    }
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "chat parses content parts array and absent usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_parts", 1, "/v1", "local", "gpt-x", false, .Some(MOCK_KEY), "hi", 16)?
+        match res {
+            .Ok(r) => {
+                assert r.content == "pong"
+                assert r.usage is .None
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "chat retries once with max_completion_tokens when max_tokens is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_retry", 2, "/v1", "local", "gpt-x", false, .Some(MOCK_KEY), "hi", 32)?
+        match res {
+            .Ok(r) => assert r.content == "ok"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "chat missing content includes finish reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_missing_content", 1, "/v1", "local", "gpt-x", false, .Some(MOCK_KEY), "hi", 16)?
+        match res {
+            .Err(e) => {
+                assert e is .MissingContent { finish_reason: fr } && fr == "length"
+                let msg = recap.api_error_message(e, "http://127.0.0.1:9/v1")
+                assert msg == "response missing choices[0].message.content (finish_reason=length)"
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "go provider sends preset headers body and parses go usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_go", 1, "/openai/v1", "opencode-go", recap.OPENCODE_GO_DEFAULT_MODEL, true, .Some(MOCK_KEY), "hi", 16)?
+        match res {
+            .Ok(r) => {
+                assert r.content == "pong"
+                match r.usage {
+                    .Some(u) => {
+                        assert recap.format_token_usage(u) == "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go"
+                    }
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "transport error is prefixed and redacted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let provider = ProviderConfig { provider: "local", endpoint: "http://127.0.0.1:1/v1", model: "m", is_go: false }
+        let res = recap.fetch_models(provider, .Some("secret-key-value"))
+        match res {
+            .Err(e) => {
+                assert e is .Transport { .. }
+                let msg = recap.api_error_message(e, "http://127.0.0.1:1/v1")
+                assert msg.starts_with("request failed: ")
+                assert !msg.contains("secret-key-value")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "usage parsing and formatting matches rust contract" {
+    let u = try { recap.parse_chat_usage(GO_USAGE_JSON)? } catch { _ => return }
+    match u {
+        .Some(parsed) => {
+            assert parsed.prompt_tokens == 1876
+            assert parsed.completion_tokens == 412
+            assert parsed.total_tokens is .Some(2288)
+            assert parsed.cached_tokens is .Some(256)
+            assert parsed.reasoning_tokens is .Some(0)
+            assert parsed.cost_usd is .Some(vc) && vc == 0.0
+            assert parsed.list_cost_usd is .Some(vl) && vl == 0.00052
+            assert parsed.allowance_usd is .Some(va) && va == 0.00052
+            assert parsed.billing_source is .Some(vb) && vb == "go"
+            assert recap.format_token_usage(parsed) == "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go"
+            let differing = ChatUsage {
+                prompt_tokens: parsed.prompt_tokens
+                completion_tokens: parsed.completion_tokens
+                total_tokens: parsed.total_tokens
+                cached_tokens: parsed.cached_tokens
+                reasoning_tokens: parsed.reasoning_tokens
+                cost_usd: parsed.cost_usd
+                list_cost_usd: .Some(0.0009)
+                allowance_usd: .Some(0.00052)
+                billing_source: parsed.billing_source
+            }
+            assert recap.format_token_usage(differing) == "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · list $0.000900 · billing go"
+        }
+        .None => assert false
+    }
+
+    let minimal = ChatUsage {
+        prompt_tokens: 900
+        completion_tokens: 300
+        total_tokens: .None
+        cached_tokens: .None
+        reasoning_tokens: .None
+        cost_usd: .None
+        list_cost_usd: .None
+        allowance_usd: .None
+        billing_source: .None
+    }
+    assert recap.format_token_usage(minimal) == "900 in · 300 out"
+    let equal = ChatUsage {
+        prompt_tokens: 1000
+        completion_tokens: 500
+        total_tokens: .None
+        cached_tokens: .None
+        reasoning_tokens: .None
+        cost_usd: .None
+        list_cost_usd: .Some(0.00052)
+        allowance_usd: .Some(0.00052)
+        billing_source: .None
+    }
+    assert recap.format_token_usage(equal) == "1,000 in · 500 out · Go allowance $0.000520"
+    let cost_only = ChatUsage {
+        prompt_tokens: 1000
+        completion_tokens: 500
+        total_tokens: .None
+        cached_tokens: .None
+        reasoning_tokens: .None
+        cost_usd: .Some(0.00125)
+        list_cost_usd: .None
+        allowance_usd: .None
+        billing_source: .None
+    }
+    assert recap.format_token_usage(cost_only) == "1,000 in · 500 out · cost $0.001250"
+
+    let plain = try { recap.parse_chat_usage(r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#)? } catch { _ => return }
+    match plain {
+        .Some(p) => {
+            assert p.prompt_tokens == 10
+            assert p.cached_tokens is .None
+            assert p.cost_usd is .None
+        }
+        .None => assert false
+    }
+    let floats = try { recap.parse_chat_usage(r#"{"usage":{"prompt_tokens":10.6,"completion_tokens":4.4,"total_tokens":15.4,"cost":0.5}}"#)? } catch { _ => return }
+    match floats {
+        .Some(p) => {
+            assert p.prompt_tokens == 11
+            assert p.completion_tokens == 4
+            assert p.total_tokens is .Some(15)
+        }
+        .None => assert false
+    }
+    let none1 = try { recap.parse_chat_usage(r#"{"choices":[]}"#)? } catch { _ => return }
+    assert none1 is .None
+    let empty = try { recap.parse_chat_usage(r#"{"usage":{}}"#)? } catch { _ => return }
+    assert empty is .None
+    let non_numeric = try { recap.parse_chat_usage(r#"{"usage":{"prompt_tokens":"1876","completion_tokens":"412"}}"#)? } catch { _ => return }
+    assert non_numeric is .None
+    assert recap.fmt_thousands(0) == "0"
+    assert recap.fmt_thousands(999) == "999"
+    assert recap.fmt_thousands(1000) == "1,000"
+    assert recap.fmt_thousands(1234567) == "1,234,567"
+}
