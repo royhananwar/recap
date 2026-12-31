@@ -75,6 +75,12 @@ fn test_init_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sy
     std.sys.Fs.make_dir_all(dir)?
     let args: Vec<str> = ["init", "-b", "main"]
     test_git_plain(dir, args)?
+    // Local identity so the collector's "only my commits" filter matches the
+    // test commits (which are created with -c user.name/user.email).
+    let name_args: Vec<str> = ["config", "user.name", "Recap Test"]
+    test_git_plain(dir, name_args)?
+    let email_args: Vec<str> = ["config", "user.email", "recap-test@example.com"]
+    test_git_plain(dir, email_args)?
     ()
 }
 
@@ -846,6 +852,55 @@ test "touched_repo_roots_extracts_canonical_roots_from_event_payloads" {
             let roots = touched_repo_roots(events)
             let expected: Vec<str> = [normalize_path(repo)]
             assert roots == expected
+        })?
+    }
+}
+
+test "only_commits_authored_by_the_current_git_user_are_collected" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.with_temp_dir("recap-git-mine-", |dir| {
+            let repo = std.path.join(dir, "repo")
+            test_init_repo(repo)?
+            // My commit (Recap Test <recap-test@example.com>, the repo's configured identity).
+            let mine: Vec<(str, str)> = [("mine.txt", "mine")]
+            test_commit_files(repo, mine, "Add my feature", "2026-12-25T09:00:00Z")?
+            // A colleague's commit in the same window (different author email).
+            test_write_file(std.path.join(repo, "theirs.txt"), "theirs")?
+            let add: Vec<str> = ["add", "-A"]
+            test_git_plain(repo, add)?
+            let other_env: Vec<str> = [
+                "GIT_AUTHOR_DATE=2026-12-25T10:00:00Z",
+                "GIT_COMMITTER_DATE=2026-12-25T10:00:00Z",
+                "GIT_AUTHOR_NAME=Other Dev",
+                "GIT_AUTHOR_EMAIL=other@example.com",
+            ]
+            let commit: Vec<str> = ["commit", "-m", "Upstream commit by someone else"]
+            test_git_ok(repo, commit, other_env)?
+            // A commit with my email but a different display name still counts as mine.
+            test_write_file(std.path.join(repo, "mine2.txt"), "mine2")?
+            test_git_plain(repo, add)?
+            let mine_env: Vec<str> = [
+                "GIT_AUTHOR_DATE=2026-12-25T11:00:00Z",
+                "GIT_COMMITTER_DATE=2026-12-25T11:00:00Z",
+                "GIT_AUTHOR_NAME=Recap Test (work laptop)",
+                "GIT_AUTHOR_EMAIL=recap-test@example.com",
+            ]
+            let commit2: Vec<str> = ["commit", "-m", "Second commit by me"]
+            test_git_ok(repo, commit2, mine_env)?
+
+            let roots: Vec<str> = [dir]
+            let cfg = test_cfg(roots)
+            let touched: Vec<str> = []
+            let request = test_req("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")
+            let outcome = collect_git(cfg, request, touched, Trace.off())?
+
+            assert outcome.events.len() == 2
+            for ev in outcome.events {
+                assert ev.kind == "git_commit"
+                let title = ev.title ?? ""
+                assert title != "Upstream commit by someone else"
+                assert title == "Add my feature" || title == "Second commit by me"
+            }
         })?
     }
 }

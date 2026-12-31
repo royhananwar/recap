@@ -58,6 +58,7 @@ struct ParsedCommit {
     author_date: str
     decorations: str
     author: str
+    author_email: str
     subject: str
     body: str
     files: Vec<str>
@@ -387,8 +388,8 @@ priv fn parse_commit_record(record_in: str) -> Option<ParsedCommit> {
     if record.trim().is_empty() {
         return .None
     }
-    let fields = splitn_fields(record, "\x1f", 9)
-    if fields.len() < 9 {
+    let fields = splitn_fields(record, "\x1f", 10)
+    if fields.len() < 10 {
         return .None
     }
     let hash = fields[0].trim()
@@ -401,7 +402,8 @@ priv fn parse_commit_record(record_in: str) -> Option<ParsedCommit> {
     let author = fields[5].trim()
     let subject = fields[6].clone()
     let body = fields[7].clone()
-    let files_part = fields[8]
+    let author_email = fields[8].trim()
+    let files_part = fields[9]
     let files: Vec<str> = []
     for line in files_part.lines() {
         let t = line.trim()
@@ -415,6 +417,7 @@ priv fn parse_commit_record(record_in: str) -> Option<ParsedCommit> {
         author_date: author_date.clone()
         decorations: decorations
         author: author.clone()
+        author_email: author_email.clone()
         subject: subject
         body: body
         files: files
@@ -567,7 +570,7 @@ fails { CollectorError } {
     let until_s = format_rfc3339(until_ts)
     let since_arg = "--since=$since_s"
     let until_arg = "--until=$until_s"
-    let format_arg = "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f"
+    let format_arg = "--format=%x1e%H%x1f%h%x1f%aI%x1f%cI%x1f%D%x1f%an%x1f%s%x1f%b%x1f%ae%x1f"
 
     let scan = RootScan {
         req: CollectRequest { start: req.start, end: req.end }
@@ -639,6 +642,18 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let root_key = root.clone()
     let window_commits: u64 = 0
 
+    // Only commits authored by the current git user are work activity. A repo
+    // can contain upstream/colleague commits in the same window (open-source
+    // clones, pulled branches, shared repos); those are not "my" work.
+    let my_email = match git_run(root, ["config", "user.email"]) {
+        .Ok(v) => v.trim().clone()
+        .Err(_) => ""
+    }
+    let my_name = match git_run(root, ["config", "user.name"]) {
+        .Ok(v) => v.trim().clone()
+        .Err(_) => ""
+    }
+
     let log_args: Vec<str> = [
         "log",
         scan.since_arg.clone(),
@@ -655,6 +670,14 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
                 if author_dt < scan.req.start || author_dt >= scan.req.end {
                     continue
                 }
+                let mine = if my_email.len() > 0 {
+                    std.text.eq_ignore_ascii_case(commit.author_email, my_email)
+                } else if my_name.len() > 0 {
+                    std.text.eq_ignore_ascii_case(commit.author, my_name)
+                } else {
+                    false
+                }
+                if !mine { continue }
                 window_commits += 1
                 let hash_key = commit.hash.clone()
                 let title = clean_title(commit.subject, 120)
