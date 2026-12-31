@@ -1,0 +1,3 @@
+{"type":"user","timestamp":"2026-12-30T11:00:00Z","sessionId":"transcript-demo-1","uuid":"line-1","cwd":"/Users/demo/demo-app","content":"Explain the token refresh flow"}
+{"type":"assistant","timestamp":"2026-12-30T11:00:05Z","sessionId":"transcript-demo-1","uuid":"line-2","cwd":"/Users/demo/demo-app","content":[{"type":"text","text":"The refresh flow rotates tokens and stores expiry."}]}
+{"type":"user","timestamp":"2026-12-29T11:00:00Z","sessionId":"transcript-demo-1","uuid":"line-3","cwd":"/Users/demo/demo-app","content":"Old transcript prompt outside window"}

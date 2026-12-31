@@ -1,0 +1,256 @@
+namespace recap
+
+priv fn cur_t_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cur_t_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-12-30T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-12-31T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cur_t_old_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-01T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-02T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cur_t_fixture_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    let rel = "tests/fixtures/agents/cursor/root"
+    let ok = try std.sys.Fs.exists(rel)
+    match ok {
+        .Ok(true) => return rel.clone()
+        _ => {}
+    }
+    if std.sys.Env.var("PWD") is .Some(p) {
+        if p.len() > 0 { return std.path.join(p, rel) }
+    }
+    rel
+}
+
+priv fn cur_t_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cur_t_pstr(ev: Event, key: str) -> str {
+    let p = cur_t_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn cur_t_pu64(ev: Event, key: str) -> u64 {
+    let p = cur_t_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        return v.as_u64() ?? 0u64
+    }
+    0u64
+}
+
+priv fn cur_t_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn cur_t_find_title(events: Vec<Event>, title: str) -> Option<Event> {
+    for e in events {
+        if e.title is .Some(t) && t == title { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn cur_t_find_session(events: Vec<Event>, sid: str) -> Option<Event> {
+    for e in events {
+        if cur_t_pstr(e, "session_id") == sid { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn cur_t_find_file(events: Vec<Event>, needle: str) -> Option<Event> {
+    for e in events {
+        if e.kind == "file_write" {
+            let fp = cur_t_pstr(e, "file_path")
+            if fp.contains(needle) { return .Some(e.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cur_t_has_text(events: Vec<Event>, needle: str) -> bool {
+    for e in events {
+        if e.payload_json.contains(needle) { return true }
+        if e.title is .Some(t) && t.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn cur_t_size(path: str) -> i64 needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.len.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+test "cursor fixture parses composers, ai edits, and transcripts" {
+    provide { std.sys.Host } {
+        let root = cur_t_fixture_root()
+        let db_before = cur_t_size(std.path.join(root, "User/globalStorage/state.vscdb"))
+        let ai_before = cur_t_size(std.path.join(root, "ai-tracking/ai-code-tracking.db"))
+        let out = recap.collect_cursor(cur_t_cfg(root), cur_t_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 9
+        assert out.cursor is .Some("2026-12-30T11:00:05Z")
+
+        let prompts = cur_t_kind(out.events, "prompt")
+        let replies = cur_t_kind(out.events, "assistant_text")
+        let writes = cur_t_kind(out.events, "file_write")
+        assert prompts.len() == 3
+        assert replies.len() == 3
+        assert writes.len() == 3
+
+        for e in out.events {
+            assert e.source == "cursor"
+            assert e.id.starts_with("evt_")
+            assert e.id.len() == 20
+            assert e.ended_at is .None
+            assert e.project_id is .None
+            assert e.confidence == 0.0
+            assert e.created_at.len() > 0
+            assert e.title is .Some
+            assert e.started_at >= "2026-12-30T00:00:00Z"
+            assert e.started_at < "2026-12-31T00:00:00Z"
+        }
+
+        let .Some(first_prompt) = cur_t_find_title(out.events, "Refactor the auth middleware to use signed tokens") else { assert false; return }
+        assert first_prompt.kind == "prompt"
+        assert first_prompt.started_at == "2026-12-30T10:00:00Z"
+        assert cur_t_pstr(first_prompt, "session_id") == "c1-demo-0001"
+        assert cur_t_pstr(first_prompt, "cwd") == "/Users/demo/demo-app"
+        assert cur_t_pstr(first_prompt, "text") == "Refactor the auth middleware to use signed tokens"
+        assert cur_t_pstr(first_prompt, "native_kind") == "composer"
+
+        let .Some(reply) = cur_t_find_title(out.events, "I'll update the auth middleware and add tests.") else { assert false; return }
+        assert reply.kind == "assistant_text"
+        assert reply.started_at == "2026-12-30T10:00:05Z"
+        assert cur_t_pstr(reply, "session_id") == "c1-demo-0001"
+
+        let .Some(done) = cur_t_find_title(out.events, "Done: added expired token test.") else { assert false; return }
+        assert done.started_at == "2026-12-30T10:01:00Z"
+        assert cur_t_pstr(done, "session_id") == "c1-demo-0001"
+        assert cur_t_pstr(done, "conversation_title") == "Fix auth middleware"
+
+        // Secret in the second prompt is redacted in title and payload.
+        assert !cur_t_has_text(out.events, "sk-abcdefghijklmnopqrstuvwxyz123456")
+        let .Some(redacted_prompt) = cur_t_find_title(out.events, "Add a regression test for expired tokens, key is [REDACTED]") else { assert false; return }
+        assert cur_t_pstr(redacted_prompt, "text").contains("[REDACTED]")
+
+        // ai-tracking edits aggregate duplicate hashes and preserve the native conversation id.
+        let .Some(auth_edit) = cur_t_find_file(out.events, "auth.go") else { assert false; return }
+        assert auth_edit.kind == "file_write"
+        assert auth_edit.started_at == "2026-12-30T10:00:30Z"
+        assert cur_t_pstr(auth_edit, "session_id") == "c1-demo-0001"
+        assert cur_t_pstr(auth_edit, "file_path") == "/Users/demo/demo-app/auth.go"
+        assert cur_t_pstr(auth_edit, "model") == "composer-2.5"
+        assert cur_t_pstr(auth_edit, "tool") == "cursor_ai_tracking"
+        assert cur_t_pu64(auth_edit, "hash_count") == 2u64
+        assert auth_edit.title is .Some("/Users/demo/demo-app/auth.go")
+        let .Some(test_edit) = cur_t_find_file(out.events, "auth_test.go") else { assert false; return }
+        assert cur_t_pu64(test_edit, "hash_count") == 1u64
+        let .Some(readme_edit) = cur_t_find_file(out.events, "README.md") else { assert false; return }
+        assert cur_t_pstr(readme_edit, "session_id") == "c3-demo-0003"
+        assert cur_t_find_file(out.events, "OLD.md") is .None
+
+        // projects JSONL transcript
+        let .Some(tprompt) = cur_t_find_title(out.events, "Explain the token refresh flow") else { assert false; return }
+        assert tprompt.kind == "prompt"
+        assert tprompt.started_at == "2026-12-30T11:00:00Z"
+        assert cur_t_pstr(tprompt, "session_id") == "transcript-demo-1"
+        assert cur_t_pstr(tprompt, "cwd") == "/Users/demo/demo-app"
+        let .Some(treply) = cur_t_find_title(out.events, "The refresh flow rotates tokens and stores expiry.") else { assert false; return }
+        assert treply.kind == "assistant_text"
+        assert cur_t_pstr(treply, "session_id") == "transcript-demo-1"
+        assert cur_t_find_title(out.events, "Old transcript prompt outside window") is .None
+
+        // Deterministic rerun.
+        let again = recap.collect_cursor(cur_t_cfg(root), cur_t_window(), recap.Trace.off())?
+        assert again.events.len() == out.events.len()
+        for i in 0..out.events.len() {
+            assert out.events[i].id == again.events[i].id
+            assert out.events[i].payload_json == again.events[i].payload_json
+            assert out.events[i].started_at == again.events[i].started_at
+            assert out.events[i].title == again.events[i].title
+        }
+
+        // Source SQLite stores were only read.
+        assert cur_t_size(std.path.join(root, "User/globalStorage/state.vscdb")) == db_before
+        assert cur_t_size(std.path.join(root, "ai-tracking/ai-code-tracking.db")) == ai_before
+    }
+}
+
+test "cursor window filtering excludes old conversations and edits" {
+    provide { std.sys.Host } {
+        let root = cur_t_fixture_root()
+        let out = recap.collect_cursor(cur_t_cfg(root), cur_t_old_window(), recap.Trace.off())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert !cur_t_has_text(out.events, "Old chat")
+        assert !cur_t_has_text(out.events, "Old prompt outside window")
+        assert !cur_t_has_text(out.events, "Old transcript prompt outside window")
+    }
+}
+
+test "cursor missing store is a quiet skip with trace line" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("recap-cursor-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let missing = std.path.join(root, "missing-cursor")
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_cursor(cur_t_cfg(missing), cur_t_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "cursor: store not found ($missing)\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_cursor(cur_t_cfg(missing), cur_t_window(), recap.Trace.off())?
+        assert out2.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "cursor existing empty root reports no sessions found" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("recap-cursor-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_cursor(cur_t_cfg(root), cur_t_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "cursor: no sessions found ($root)\n"
+    }
+}
+
+test "cursor trace line reports db, transcript, and event counts" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = cur_t_fixture_root()
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_cursor(cur_t_cfg(root), cur_t_window(), recap.Trace.on())?
+        assert out.events.len() == 9
+        let expected = "cursor: ${root}: 3 db(s), 1 transcript file(s), 9 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_cursor(cur_t_cfg(root), cur_t_window(), recap.Trace.off())?
+        assert out2.events.len() == 9
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
