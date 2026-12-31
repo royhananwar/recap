@@ -19,6 +19,17 @@ priv fn run_main() -> u8 needs {
     http.Client,
 } {
     let args = std.os.args()
+    if args.len() > 0 {
+        let first = args[0]
+        if first == "--version" || first == "-V" {
+            recap.out("recap ${recap.VERSION}\n") catch { _ => return 1 }
+            return 0
+        }
+        if first == "--help" || first == "-h" {
+            recap.out(recap.HELP) catch { _ => return 1 }
+            return 0
+        }
+    }
     let parsed = recap.parse(args) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.message}")

@@ -1303,7 +1303,7 @@ priv fn cp_elapsed_secs(timer: std.time.Timer) -> f64 needs { std.sys.Clock } {
 }
 
 priv fn cp_fmt_secs(secs: f64) -> str {
-    std.text.fmt_f64_fixed(secs, 2)
+    "${std.text.fmt_f64_fixed(secs, 2)}s"
 }
 
 priv fn cp_chat_with_budget(
