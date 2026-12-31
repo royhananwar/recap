@@ -51,12 +51,12 @@ priv fn redact_secrets_safe(text: str) -> str {
     std.text.from_utf8_lossy(outb.view_of())
 }
 
-priv fn payload_value(e: Event) -> std.json.Value {
+priv fn det_payload_value(e: Event) -> std.json.Value {
     std.json.Value.parse(e.payload_json) ?? std.json.Value.Null
 }
 
 priv fn event_payload_str(e: Event, key: str) -> Option<str> {
-    let v = payload_value(e)
+    let v = det_payload_value(e)
     if v.get_view(key) is .Some(field) {
         return field.as_str()
     }
@@ -64,7 +64,7 @@ priv fn event_payload_str(e: Event, key: str) -> Option<str> {
 }
 
 priv fn event_payload_bool(e: Event, key: str) -> bool {
-    let v = payload_value(e)
+    let v = det_payload_value(e)
     if v.get_view(key) is .Some(field) {
         return field.as_bool() ?? false
     }
@@ -72,7 +72,7 @@ priv fn event_payload_bool(e: Event, key: str) -> bool {
 }
 
 priv fn event_payload_array_len(e: Event, key: str) -> Option<u64> {
-    let v = payload_value(e)
+    let v = det_payload_value(e)
     let .Some(field) = v.get_view(key) else { return .None }
     if field.is_array() { .Some(field.len()) } else { .None }
 }

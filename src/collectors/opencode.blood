@@ -346,7 +346,7 @@ priv fn format_event_time(ts_ms: i64) -> str {
     recap.format_rfc3339(ts)
 }
 
-priv fn push_event(
+priv fn oc_push_event(
     mut acc: Accumulator,
     ctx: SessionCtx,
     schema: str,
@@ -393,7 +393,7 @@ priv fn push_event(
     })
 }
 
-priv fn emit_prompt(
+priv fn oc_emit_prompt(
     mut acc: Accumulator,
     ctx: SessionCtx,
     schema: str,
@@ -409,10 +409,10 @@ priv fn emit_prompt(
     let body = recap.truncate_chars(recap.redact_secrets(text), PAYLOAD_TEXT_MAX)
     let extra = Vec.new<PayloadField>()
     extra.push(PayloadField { key: "text", value: std.json.Value.Str { value: body } })
-    push_event(mut acc, ctx, schema, "prompt", ts_ms, title, message_id, part_key, move extra)
+    oc_push_event(mut acc, ctx, schema, "prompt", ts_ms, title, message_id, part_key, move extra)
 }
 
-priv fn emit_assistant_text(
+priv fn oc_emit_assistant_text(
     mut acc: Accumulator,
     ctx: SessionCtx,
     schema: str,
@@ -428,7 +428,7 @@ priv fn emit_assistant_text(
     let body = recap.truncate_chars(recap.redact_secrets(text), PAYLOAD_TEXT_MAX)
     let extra = Vec.new<PayloadField>()
     extra.push(PayloadField { key: "text", value: std.json.Value.Str { value: body } })
-    push_event(mut acc, ctx, schema, "assistant_text", ts_ms, title, message_id, part_key, move extra)
+    oc_push_event(mut acc, ctx, schema, "assistant_text", ts_ms, title, message_id, part_key, move extra)
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +468,7 @@ priv fn parse_maybe_json(v: view std.json.Value) -> std.json.Value {
     v.to_owned()
 }
 
-priv fn input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+priv fn oc_input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
     if !input.is_object() {
         return .None
     }
@@ -583,12 +583,12 @@ priv fn emit_tool(
             key: "error"
             value: std.json.Value.Str { value: recap.truncate_chars(recap.redact_secrets(error_text), PAYLOAD_TEXT_MAX) }
         })
-        push_event(mut acc, ctx, schema, "tool_error", ts_ms, title, message_id, part_key, move extra)
+        oc_push_event(mut acc, ctx, schema, "tool_error", ts_ms, title, message_id, part_key, move extra)
         return
     }
 
-    let path = input_str(input, ["filePath", "path"])
-    let command = input_str(input, ["command"])
+    let path = oc_input_str(input, ["filePath", "path"])
+    let command = oc_input_str(input, ["command"])
     let kind = if name_l == "read" {
         "file_read"
     } else if name_l == "write" || name_l == "edit" || name_l == "apply_patch" {
@@ -626,7 +626,7 @@ priv fn emit_tool(
     } else {
         recap.clean_title(raw_name, PATH_OR_COMMAND_MAX)
     }
-    push_event(mut acc, ctx, schema, kind, ts_ms, title, message_id, part_key, move extra)
+    oc_push_event(mut acc, ctx, schema, kind, ts_ms, title, message_id, part_key, move extra)
 }
 
 priv fn parse_data(raw: Option<str>) -> std.json.Value {
@@ -642,7 +642,7 @@ priv fn parse_data(raw: Option<str>) -> std.json.Value {
 // Row records
 // ---------------------------------------------------------------------------
 
-priv struct SessionRow {
+priv struct OcSessionRow {
     session_id: str
     directory: str
     worktree: str
@@ -725,9 +725,9 @@ priv fn collect_v2(
     let join_clause = if has_project { "LEFT JOIN project pr ON pr.id = s.project_id" } else { "" }
     let session_sql = "SELECT s.id, $dir_expr, $worktree_expr, $title_expr, $parent_expr FROM session_v2 s $join_clause WHERE s.time_updated >= ?1 AND s.time_created < ?2 ORDER BY s.time_created ASC, s.id ASC"
     let rs = db_query_params(mut db, session_sql, [bsqlite.OwnedVal.Int(acc.start_ms), bsqlite.OwnedVal.Int(acc.end_ms)])?
-    let sessions = Vec.new<SessionRow>()
+    let sessions = Vec.new<OcSessionRow>()
     for i in 0..rs.len() {
-        sessions.push(SessionRow {
+        sessions.push(OcSessionRow {
             session_id: cell_text_req(rs, i, 0)?
             directory: cell_text_req(rs, i, 1)?
             worktree: cell_text_req(rs, i, 2)?
@@ -779,7 +779,7 @@ priv fn collect_v2_session(
             let .Some(ts) = acc.resolve_ts(m.ts, .None) else { continue }
             if data.get_view("text") is .Some(tv) {
                 if tv.as_str() is .Some(text) {
-                    emit_prompt(mut acc, ctx, "v2", ts, m.id, "user", text)
+                    oc_emit_prompt(mut acc, ctx, "v2", ts, m.id, "user", text)
                 }
             }
         } else if m.typ == "assistant" {
@@ -920,7 +920,7 @@ priv fn emit_v2_assistant(
             if p.part_type == "text" && part_text_non_empty(p) {
                 let .Some(ts) = acc.resolve_ts(msg_ts, p.time_created) else { continue }
                 let text = json_str_or(p.data, "text", "")
-                emit_assistant_text(mut acc, ctx, "v2", ts, message_id, p.id, text)
+                oc_emit_assistant_text(mut acc, ctx, "v2", ts, message_id, p.id, text)
             }
         }
     } else if data.get_view("content") is .Some(blocks) {
@@ -937,7 +937,7 @@ priv fn emit_v2_assistant(
                     continue
                 }
                 let key = "content-$idx"
-                emit_assistant_text(mut acc, ctx, "v2", ts, message_id, key, text)
+                oc_emit_assistant_text(mut acc, ctx, "v2", ts, message_id, key, text)
             }
         }
     }
@@ -968,9 +968,9 @@ priv fn collect_legacy(
     let join_clause = if join_project { "LEFT JOIN project pr ON pr.id = s.project_id" } else { "" }
     let session_sql = "SELECT s.id, $dir_expr, $wt_expr, $title_expr, $parent_expr FROM session s $join_clause WHERE s.time_updated >= ?1 AND s.time_created < ?2 ORDER BY s.time_created ASC, s.id ASC"
     let rs = db_query_params(mut db, session_sql, [bsqlite.OwnedVal.Int(acc.start_ms), bsqlite.OwnedVal.Int(acc.end_ms)])?
-    let sessions = Vec.new<SessionRow>()
+    let sessions = Vec.new<OcSessionRow>()
     for i in 0..rs.len() {
-        sessions.push(SessionRow {
+        sessions.push(OcSessionRow {
             session_id: cell_text_req(rs, i, 0)?
             directory: cell_text_req(rs, i, 1)?
             worktree: cell_text_req(rs, i, 2)?
@@ -1022,7 +1022,7 @@ priv fn collect_legacy_session(
         }
         if data.get_view("text") is .Some(tv) {
             if tv.as_str() is .Some(text) {
-                emit_prompt(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
+                oc_emit_prompt(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
             }
         }
     }
@@ -1061,7 +1061,7 @@ priv fn collect_legacy_session(
         } else if dtype == "text" {
             if p.role is .Some(role) && role == "assistant" {
                 if json_str_opt(data, "text") is .Some(text) {
-                    emit_assistant_text(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
+                    oc_emit_assistant_text(mut acc, ctx, "legacy", p.ts, p.message_id, p.part_id, text)
                 }
             }
         }
