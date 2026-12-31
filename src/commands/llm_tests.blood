@@ -1,7 +1,7 @@
 namespace recap
 
 // ---------------------------------------------------------------------------
-// Loopback mock server (same pattern as spikes/spike_http.blood)
+// Loopback mock server (in-process HTTP server)
 // ---------------------------------------------------------------------------
 
 pub const CMD_MOCK_KEY: str = "test-key"
