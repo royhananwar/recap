@@ -50,8 +50,7 @@ pub const CP_COMPOSE_MAX_STANDUP_BLOCKERS: u64 = 6
 pub const CP_DIGEST_MAX_PROMPTS: u64 = 4
 pub const CP_DIGEST_PROMPT_MAX_CHARS: u64 = 160
 pub const CP_DIGEST_LAST_REPLY_MAX_CHARS: u64 = 400
-pub const CP_GO_COMPOSE_MAX_TOKENS: u64 = 8000
-pub const CP_LOCAL_COMPOSE_MAX_TOKENS: u64 = 3000
+pub const CP_COMPOSE_MAX_TOKENS: u64 = 8000
 
 // ---------------------------------------------------------------------------
 // Digest JSON wire structs (mirror Rust build_digest / digest_projects_for)
@@ -1265,33 +1264,24 @@ priv fn cp_has_str_ci(xs: Vec<str>, s: str) -> bool {
 
 priv fn cp_provider_is_llm(provider: ProviderConfig) -> bool {
     let p = std.text.ascii_lower_str(provider.provider.trim())
-    p == "opencode-go" || p == "local" || p == "openai-compatible"
-}
-
-priv fn cp_compose_max_tokens(provider: ProviderConfig) -> u64 {
-    if provider.provider == "opencode-go" {
-        CP_GO_COMPOSE_MAX_TOKENS
-    } else {
-        CP_LOCAL_COMPOSE_MAX_TOKENS
-    }
+    if p == "deterministic" || p == "disabled" || p.len() == 0 { return false }
+    provider.endpoint.trim().len() > 0 && provider.model.trim().len() > 0
 }
 
 priv fn cp_missing_config_reason(provider: ProviderConfig, api_key: Option<str>) -> Option<str> {
-    if provider.provider == "opencode-go" {
-        if api_key.is_none() {
-            return .Some("no API key configured (run `recap llm connect`)")
-        }
-        .None
-    } else if provider.endpoint.trim().len() == 0 {
-        .Some("no endpoint configured for the local summarizer")
+    if provider.endpoint.trim().len() == 0 {
+        .Some("no endpoint configured for the LLM summarizer")
+    } else if provider.model.trim().len() == 0 {
+        .Some("no model configured for the LLM summarizer")
+    } else if api_key.is_none() {
+        .Some("no API key configured (run `recap llm connect`)")
     } else {
         .None
     }
 }
 
 priv fn cp_vintro(provider: ProviderConfig, tr: Trace) needs { std.sys.Stdio } {
-    let reasoning = if provider.provider == "opencode-go" { " · reasoning off" } else { "" }
-    tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${recap.display_endpoint(provider.endpoint)}$reasoning")
+    tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${recap.display_endpoint(provider.endpoint)}")
 }
 
 priv fn lc_warn(msg: str) needs { std.sys.Stdio } {
@@ -1384,7 +1374,7 @@ pub fn compose_daily(
     }
 
     let timer = std.time.Timer.start()
-    let budget = cp_compose_max_tokens(provider)
+    let budget = CP_COMPOSE_MAX_TOKENS
     let messages = cp_compose_messages(CP_COMPOSE_SYSTEM_PROMPT, digest_json)
     let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)
     let reply = match reply_res {
@@ -1486,7 +1476,7 @@ pub fn compose_week(
     }
 
     let timer = std.time.Timer.start()
-    let budget = cp_compose_max_tokens(provider)
+    let budget = CP_COMPOSE_MAX_TOKENS
     let messages = cp_compose_messages(CP_WEEK_SYSTEM_PROMPT, digest_json)
     let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)
     let reply = match reply_res {
@@ -1590,7 +1580,7 @@ pub fn compose_standup(
     }
 
     let timer = std.time.Timer.start()
-    let budget = cp_compose_max_tokens(provider)
+    let budget = CP_COMPOSE_MAX_TOKENS
     let digest_json = digest.value_json.clone()
     let messages = cp_compose_messages(CP_STANDUP_SYSTEM_PROMPT, digest_json)
     let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)

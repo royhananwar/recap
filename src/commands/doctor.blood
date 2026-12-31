@@ -249,11 +249,22 @@ pub fn doctor_run(
     } else {
         out.push("  provider: $provider\n")
     }
-    let model = recap.OPENCODE_GO_DEFAULT_MODEL.clone()
+    let model = "(none)".clone()
     if cfg.summarizer.model is .Some(m) {
-        if m.trim().len() > 0 { model = m.trim().clone() }
+        let mt = m.trim()
+        if mt.len() > 0 { model = mt.clone() }
     }
     out.push("  model: $model\n")
+    let endpoint_text = "(none)".clone()
+    if cfg.summarizer.endpoint is .Some(e) {
+        let et = e.trim()
+        if et.len() > 0 {
+            let host = recap.endpoint_host(et)
+            let shown = recap.display_endpoint(et)
+            endpoint_text = if host.len() > 0 && shown != host { "${host} (${shown})" } else { shown }
+        }
+    }
+    out.push("  endpoint: $endpoint_text\n")
     let key_label = match recap.resolve_api_key(cfg.clone()) {
         .Some(info) => recap.KeySource.label(info.source)
         .None => "not found (deterministic fallback)".clone()

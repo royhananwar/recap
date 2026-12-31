@@ -1,7 +1,5 @@
 namespace recap
 
-pub const DEFAULT_OPENCODE_ENDPOINT: str = "https://opencode.ai/inference/go/openai/v1"
-pub const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
 pub const DEFAULT_CONFIG_TOML: str = """
 # Recap configuration
 # Location: ~/.config/recap/config.toml
@@ -86,13 +84,12 @@ enabled = true
 enabled = true
 
 [summarizer]
-# deterministic | disabled | opencode-go | local (any OpenAI-compatible endpoint)
+# deterministic | disabled | openai-compatible
 provider = "deterministic"
-# OpenCode Go is the default preset; `recap llm connect` sets endpoint/model for you.
-endpoint = "https://opencode.ai/inference/go/openai/v1"
-model = "deepseek-v4.1-flash"
+# endpoint = "https://api.openai.com/v1"   # any OpenAI-compatible base or full /chat/completions URL
+# model = "gpt-4o-mini"
 fallback = "deterministic"
-# api_key_env = "OPENCODE_API_KEY"
+# api_key_env = "MY_LLM_API_KEY"
 """
 
 pub struct ConfigError {
@@ -103,11 +100,6 @@ pub fn own_text(s: str) -> str {
     let out = ""
     out.push(s)
     out
-}
-
-priv fn opt_override(v: Option<str>, base: Option<str>) -> Option<str> {
-    let .Some(x) = v else { return base.clone() }
-    .Some(x.clone())
 }
 
 @derive(Show, Eq)
@@ -281,8 +273,8 @@ pub fn CollectorsConfig.new() -> CollectorsConfig {
 pub fn SummarizerConfig.new() -> SummarizerConfig {
     SummarizerConfig {
         provider: "deterministic",
-        endpoint: .Some(DEFAULT_OPENCODE_ENDPOINT),
-        model: .Some(DEFAULT_MODEL),
+        endpoint: .None,
+        model: .None,
         fallback: "deterministic",
         api_key_env: .None,
     }
@@ -414,22 +406,11 @@ pub fn parse_toml(text: str) -> Config fails { ConfigError } {
 
     let s = tbl(root, "summarizer")
     let provider_val = str_opt(s, "provider") ?? defaults.summarizer.provider
-    // Generic providers (local/openai-compatible) must configure an endpoint
-    // explicitly; only the OpenCode Go preset / deterministic default inherits
-    // the built-in Go endpoint.
-    let provider_lower = std.text.ascii_lower_str(provider_val.trim())
-    let ep_explicit = str_opt(s, "endpoint")
-    let endpoint_val: Option<str> = if ep_explicit is .Some(e) {
-        .Some(e)
-    } else if provider_lower == "local" || provider_lower == "openai-compatible" {
-        Option.None
-    } else {
-        defaults.summarizer.endpoint
-    }
+    // Endpoint and model are explicit per provider; omitted values stay None.
     let summarizer = SummarizerConfig {
         provider: provider_val,
-        endpoint: endpoint_val,
-        model: opt_override(str_opt(s, "model"), defaults.summarizer.model),
+        endpoint: str_opt(s, "endpoint"),
+        model: str_opt(s, "model"),
         fallback: str_opt(s, "fallback") ?? defaults.summarizer.fallback,
         api_key_env: str_opt(s, "api_key_env"),
     }

@@ -1,5 +1,5 @@
-/// `recap llm connect|status|disconnect`: generic OpenAI-compatible endpoints,
-/// OpenCode Go preset default, per-endpoint key storage, model discovery.
+/// `recap llm connect|status|disconnect`: manually configured OpenAI-compatible
+/// endpoints (endpoint -> API key -> model) with per-endpoint key storage.
 namespace recap
 
 /// First non-empty, trimmed line from piped stdin.
@@ -45,8 +45,9 @@ priv fn read_piped_text() -> str needs { std.sys.Stdio } {
     s.clone()
 }
 
-/// Consume the next non-empty line from pending piped text, else prompt on a TTY.
-/// Returns (answer, remaining_pending). Non-TTY with no pending input yields "".
+/// Consume the next non-empty line from pending piped text, else prompt on a TTY,
+/// else fall back to piped stdin. Returns (answer, remaining_pending).
+/// Non-TTY with no input yields "".
 priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } {
     let p = pending.clone()
     while p.trim().len() > 0 {
@@ -70,18 +71,27 @@ priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys
             return (s.trim().clone(), "")
         }
     }
-    ("", "")
+    let text = read_piped_text()
+    (first_line_secret(text), rest_after_first_secret(text))
 }
 
-/// Read API key: unechoed terminal prompt, or first non-empty piped line.
-/// Returns (key, leftover_pending_lines). Never echoes or logs the key.
-priv fn read_key_secret(prompt: str, force_pipe: bool) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } {
+/// Read API key: unechoed terminal prompt, or next non-empty line from pending
+/// piped text (or stdin). Returns (key, leftover_pending_lines).
+/// Never echoes or logs the key.
+priv fn read_key_secret(
+    prompt: str,
+    force_pipe: bool,
+    pending_in: str,
+) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } {
     if !force_pipe {
         let res = try std.sys.Tty.prompt_no_echo(prompt, 4096)
         if res is .Ok(bytes) {
             let s = bytes.to_str() catch { _ => "" }
-            return (s.trim().clone(), "")
+            return (s.trim().clone(), pending_in.clone())
         }
+    }
+    if pending_in.trim().len() > 0 {
+        return (first_line_secret(pending_in), rest_after_first_secret(pending_in))
     }
     let text = read_piped_text()
     (first_line_secret(text), rest_after_first_secret(text))
@@ -118,77 +128,9 @@ pub fn patch_config_file(path: str, updates: Vec<(str, str)>) -> () needs { std.
     }
 }
 
-priv fn choose_model_from_list(
-    requested: Option<str>,
-    models: Vec<ModelInfo>,
-    is_go: bool,
-    pending_in: str,
-) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } fails { AppError } {
-    let req: Option<str> = if requested is .Some(m) && m.trim().len() > 0 { .Some(m.trim().clone()) } else { .None }
-    if req is .Some(r) {
-        if is_go && models.len() > 0 {
-            let found = false
-            let chat_ids: Vec<str> = []
-            for m in models {
-                if m.id == r { found = true }
-                if std.text.eq_ignore_ascii_case(m.kind.trim(), "chat") { chat_ids.push(m.id.clone()) }
-            }
-            if !found {
-                let avail = if chat_ids.len() > 0 { chat_ids } else {
-                    let ids: Vec<str> = []
-                    for m in models { ids.push(m.id.clone()) }
-                    ids
-                }
-                let list = recap.join_with(avail, ", ")
-                fail AppError { message: "model '$r' is not offered by your OpenCode Go account; available chat models: $list. Re-run with `recap llm connect --model <id>` or edit [summarizer] model in config.toml." }
-            }
-        }
-        return (r, pending_in.clone())
-    }
-    if is_go {
-        for m in models {
-            if m.id == OPENCODE_GO_DEFAULT_MODEL { return (m.id.clone(), pending_in.clone()) }
-        }
-    }
-    if models.len() == 1 {
-        return (models[0].id.clone(), pending_in.clone())
-    }
-    // Multiple models: numbered picker on stdin.
-    let list = "Available models:\n"
-    for i in 0..models.len() {
-        list.push("  ${i + 1}. ${models[i].id}\n")
-    }
-    recap.err_line(list)
-    let (answer, rest) = next_input_line(pending_in, "Choose a model [1-${models.len()}]: ")
-    let trimmed = answer.trim()
-    if trimmed.len() > 0 {
-        let num = std.num.parse_u64(trimmed) catch { _ => 0 }
-        if num >= 1 && num <= models.len() {
-            return (models[num - 1].id.clone(), rest)
-        }
-        for m in models {
-            if m.id == trimmed { return (m.id.clone(), rest) }
-        }
-    }
-    fail AppError { message: "invalid model selection '$trimmed' (choose 1-${models.len()})" }
-}
-
-priv fn choose_unsupported_model(
-    requested: Option<str>,
-    endpoint: str,
-    pending_in: str,
-) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } fails { AppError } {
-    if requested is .Some(m) && m.trim().len() > 0 {
-        return (m.trim().clone(), pending_in.clone())
-    }
-    let (answer, rest) = next_input_line(pending_in, "Enter model id: ")
-    let trimmed = answer.trim()
-    if trimmed.len() > 0 { return (trimmed.clone(), rest) }
-    let host = recap.endpoint_host(endpoint)
-    fail AppError { message: "could not list models from $host; re-run with `recap llm connect --model <id>`" }
-}
-
 /// `recap llm connect [--model ID] [--endpoint URL] [--key-stdin]`.
+/// Manual flow: endpoint URL -> API key -> model id, validated with one tiny
+/// chat call before storing the key or writing config.
 pub fn llm_connect(
     cfg: Config,
     cfg_path: str,
@@ -204,77 +146,70 @@ pub fn llm_connect(
     std.sys.Stdio,
     std.sys.Tty,
 } fails { AppError } {
-    let default_go = recap.opencode_go_base()
-    // Endpoint prompt defaults to OpenCode Go; skipped for piped/non-interactive input.
-    let endpoint_raw: str = if endpoint is .Some(e) && e.trim().len() > 0 {
-        e.trim().clone()
-    } else if endpoint is .Some(_) {
-        default_go.clone()
+    let endpoint_flag: Option<str> = if endpoint is .Some(e) && e.trim().len() > 0 {
+        .Some(e.trim().clone())
     } else {
-        let (ans, _) = next_input_line("", "Endpoint URL [${default_go}]: ")
-        if ans.len() > 0 { ans } else { default_go.clone() }
+        .None
+    }
+    let model_flag: Option<str> = if model is .Some(m) && m.trim().len() > 0 {
+        .Some(m.trim().clone())
+    } else {
+        .None
+    }
+    let pending = ""
+    let raw_key = ""
+    let endpoint_raw = ""
+    let chosen = ""
+
+    // With --key-stdin the key is the first piped line, so remaining lines are
+    // endpoint/model as applicable.
+    if key_stdin {
+        let (k, rest) = read_key_secret("Paste the API key: ", true, "")
+        raw_key = k
+        pending = rest
+    }
+
+    // 1. Endpoint URL (no default).
+    if endpoint_flag is .Some(e) {
+        endpoint_raw = e
+    } else {
+        let (ans, rest) = next_input_line(pending.clone(), "Endpoint URL (e.g. https://api.openai.com/v1): ")
+        pending = rest
+        endpoint_raw = ans.trim().clone()
+    }
+    if endpoint_raw.trim().len() == 0 {
+        fail AppError { message: "no endpoint URL provided (pass --endpoint or enter one at the prompt)" }
     }
     if recap.endpoint_has_userinfo(endpoint_raw) {
         fail AppError { message: "endpoint URL must not contain credentials (user:password@host); paste the API key separately when prompted" }
     }
     let base = recap.endpoint_base(endpoint_raw)
-    let go_default_base = recap.endpoint_base(default_go)
-    let go_literal_base = recap.endpoint_base(recap.OPENCODE_GO_DEFAULT_ENDPOINT)
-    let is_go = base == go_default_base || base == go_literal_base
-    let provider_name = if is_go { "opencode-go" } else { "local" }
-    let requested_model: Option<str> = if model is .Some(m) && m.trim().len() > 0 { .Some(m.trim().clone()) } else { .None }
-    let probe_model: str = if requested_model is .Some(m) { m.clone() } else { recap.OPENCODE_GO_DEFAULT_MODEL.clone() }
-    let probe = ProviderConfig {
-        provider: provider_name.clone(),
-        endpoint: base.clone(),
-        model: probe_model,
-        is_go,
+    let host = recap.endpoint_host(base)
+
+    // 2. API key (hidden prompt, or piped line; already read with --key-stdin).
+    if !key_stdin {
+        let key_prompt = "Paste the API key for ${host}: "
+        let (k, rest) = read_key_secret(key_prompt, false, pending.clone())
+        raw_key = k
+        pending = rest
     }
-    let key_prompt = if is_go {
-        "Paste your OpenCode Go API key: "
-    } else {
-        "Paste the API key for ${recap.endpoint_host(base)}: "
-    }
-    let (raw_key, mut_pending) = read_key_secret(key_prompt, key_stdin)
     let key = validate_api_key(raw_key.trim()) catch { e => fail AppError { message: e.message } }
-    let pending = mut_pending
 
-    let unsupported_choice: Option<str> = .None
-    let models = match recap.fetch_models(probe, .Some(key.clone())) {
-        .Ok(ms) => ms
-        .Err(err) => {
-            if recap.api_error_is_auth(err) {
-                fail AppError { message: recap.api_error_message(err, base) }
-            } else if recap.api_error_is_not_found(err) || err is .MissingModelsList {
-                let r = choose_unsupported_model(requested_model, base, pending) catch { e => fail AppError { message: e.message } }
-                pending = r.1
-                unsupported_choice = .Some(r.0)
-                Vec.new<ModelInfo>()
-            } else {
-                fail AppError { message: recap.api_error_message(err, base) }
-            }
-        }
-    }
-
-    let chosen: str = if unsupported_choice is .Some(c) {
-        c
-    } else if models.len() > 0 {
-        let r = choose_model_from_list(requested_model, models.clone(), is_go, pending) catch { e => fail AppError { message: e.message } }
-        pending = r.1
-        r.0
-    } else if requested_model is .Some(m) {
-        m
+    // 3. Model id (manual, required).
+    if model_flag is .Some(m) {
+        chosen = m
     } else {
-        let r = choose_unsupported_model(requested_model, base, pending) catch { e => fail AppError { message: e.message } }
-        pending = r.1
-        r.0
+        let (ans, _rest) = next_input_line(pending.clone(), "Model id (e.g. gpt-4o-mini): ")
+        chosen = ans.trim().clone()
+    }
+    if chosen.trim().len() == 0 {
+        fail AppError { message: "no model id provided (pass --model or enter one at the prompt)" }
     }
 
     let provider = ProviderConfig {
-        provider: provider_name.clone(),
+        provider: "openai-compatible".clone(),
         endpoint: base.clone(),
         model: chosen.clone(),
-        is_go,
     }
 
     // Validate with a tiny chat call before storing the key or writing config.
@@ -289,17 +224,15 @@ pub fn llm_connect(
         e => fail AppError { message: e.message }
     }
     let updates: Vec<(str, str)> = [
-        ("provider", provider_name.clone()),
+        ("provider", "openai-compatible".clone()),
         ("endpoint", base.clone()),
         ("model", chosen.clone()),
         ("fallback", "deterministic".clone()),
     ]
     patch_config_file(cfg_path, updates) catch { e => fail AppError { message: e.message } }
 
-    let display = if is_go { "OpenCode Go" } else { "OpenAI-compatible endpoint" }
-    let host = recap.endpoint_host(base)
     let source_label = recap.KeySource.label(source)
-    recap.out("Connected to ${display}\n")?
+    recap.out("Connected to OpenAI-compatible endpoint\n")?
     recap.out("  host:     $host\n")?
     recap.out("  model:    $chosen\n")?
     recap.out("  endpoint: ${recap.display_endpoint(base)}\n")?
@@ -308,25 +241,20 @@ pub fn llm_connect(
 
 /// `recap llm status`: provider, model, endpoint, key source (never the key).
 pub fn llm_status(cfg: Config) -> () needs {
-    http.Client,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
-    std.sys.Clock,
 } fails { AppError } {
     let provider = cfg.summarizer.provider.trim()
-    let provider_display = if provider.len() == 0 { "deterministic" } else { provider.clone() }
+    let provider_display = if provider.len() == 0 { "deterministic".clone() } else { provider.clone() }
     let model = if cfg.summarizer.model is .Some(m) && m.trim().len() > 0 {
         m.trim().clone()
     } else {
-        recap.OPENCODE_GO_DEFAULT_MODEL.clone()
+        "(none)".clone()
     }
-    let is_go = std.text.eq_ignore_ascii_case(provider_display, "opencode-go")
-    let endpoint = if is_go {
-        recap.opencode_go_base()
-    } else if cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0 {
-        e.trim().clone()
+    let endpoint = if cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0 {
+        recap.display_endpoint(e.trim())
     } else {
         "(none)".clone()
     }
@@ -335,27 +263,10 @@ pub fn llm_status(cfg: Config) -> () needs {
     let out = "LLM phrasing\n"
     out.push("  provider: $provider_display\n")
     out.push("  model:    $model\n")
-    out.push("  endpoint: ${recap.display_endpoint(endpoint)}\n")
+    out.push("  endpoint: $endpoint\n")
     let key_label = if key is .Some(info) { recap.KeySource.label(info.source) } else { "not found".clone() }
     out.push("  api key:  $key_label\n")
-
-    if is_go {
-        if key is .Some(info) {
-            let usage = recap.fetch_usage(recap.opencode_go_base(), info.key.clone())
-            match usage {
-                .Ok(u) => {
-                    out.push("  usage:    rolling ${u.rolling.percent}% (${u.rolling.status}, resets ${u.rolling.resets_at}) · weekly ${u.weekly.percent}% (${u.weekly.resets_at}) · monthly ${u.monthly.percent}% (${u.monthly.resets_at})\n")
-                }
-                .Err(err) => {
-                    out.push("  usage:    unavailable (${recap.api_error_message(err, endpoint)})\n")
-                }
-            }
-        } else {
-            out.push("  usage:    unavailable (no API key — run `recap llm connect`)\n")
-        }
-    } else {
-        out.push("  hint:     run `recap llm connect` to paste an API key and enable phrased summaries.\n")
-    }
+    out.push("  hint:     run `recap llm connect` to paste an API key and enable phrased summaries.\n")
     recap.out(out)?
 }
 

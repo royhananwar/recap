@@ -28,7 +28,7 @@ priv fn detect_any_exists(paths: Vec<str>) -> bool needs { std.sys.Fs } {
 
 priv fn detect_info(key: str, title: str, paths: Vec<str>) -> AgentStoreInfo needs { std.sys.Fs } {
     let found = detect_any_exists(paths.clone())
-    AgentStoreInfo { key, title, found, paths }
+    AgentStoreInfo { key: key.clone(), title: title.clone(), found, paths: paths.clone() }
 }
 
 /// Detect which local agent/IDE stores exist on this machine.
@@ -41,7 +41,7 @@ pub fn detect_agent_stores(cfg: Config) -> Vec<AgentStoreInfo> needs { std.sys.E
     out.push(detect_info("claude_code", "Claude Code", claude))
 
     let opencode = Vec.new<str>()
-    let oc_r = try { cfg.opencode_db_path()? } catch { _ => .Ok(.None) }
+    let oc_r = try { cfg.opencode_db_path()? }
     match oc_r {
         .Ok(.Some(p)) => opencode.push(p)
         _ => {}

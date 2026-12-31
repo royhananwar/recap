@@ -45,7 +45,7 @@ Optional extras:
 ```bash
 gh auth login                    # then enable [collectors.github] in config
 glab auth login                  # then enable [collectors.gitlab] in config
-recap llm connect                # endpoint + API key; model is picked for you
+recap llm connect                # endpoint URL -> API key -> model id (any OpenAI-compatible API)
 ```
 
 `recap doctor` shows each collector's path and what's missing. Agent and IDE collectors are on by default and quietly skip anything that isn't installed.
@@ -80,7 +80,7 @@ Each bullet comes from stored sessions and carries the session and event IDs beh
 
 Recap works fine without an LLM. If you connect one, it sends the day's structured facts — goals, outcomes, commit subjects, changed files, commands, GitHub/GitLab activity, blockers, and short prompt/reply excerpts (no full transcripts or file contents) — and asks for the human-language recap in one call. Citations are checked, and anything that fails falls back to the deterministic report.
 
-Any OpenAI-compatible Chat Completions API works; OpenCode Go is the default. `recap llm connect` asks for the endpoint and API key, fetches the model list, lets you pick one, and saves it to your config. The key goes to your environment, macOS Keychain, or a `0600` file — never into `config.toml`. `--no-llm` skips the LLM for a single run.
+Any OpenAI-compatible Chat Completions API works (OpenAI, OpenRouter, Groq, Together, Ollama, LM Studio, vLLM, …). `recap llm connect` asks for the endpoint URL, API key, and model id manually, validates with one tiny chat call, and saves them to your config. The key is stored per endpoint via your environment, macOS Keychain, or a `0600` file — never into `config.toml`. `--no-llm` skips the LLM for a single run.
 
 ## Configuration
 
@@ -97,9 +97,11 @@ enabled = true                 # opt-in network calls via gh
 enabled = true                 # opt-in network calls via glab
 
 [summarizer]
-provider = "opencode-go"       # or "local" / "openai-compatible", "deterministic", "disabled"
-endpoint = "https://opencode.ai/inference/go/openai/v1"
-model = "deepseek-v4.1-flash"
+provider = "deterministic"     # "disabled" gives a timeline; "openai-compatible" uses an LLM
+# endpoint = "https://api.openai.com/v1"   # any OpenAI-compatible base or full /chat/completions URL
+# model = "gpt-4o-mini"
+fallback = "deterministic"
+# api_key_env = "MY_LLM_API_KEY"
 ```
 
 `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR`, `CLAUDE_CONFIG_DIR`, `OPENCODE_DB` and `XDG_DATA_HOME` override the default paths.
@@ -118,7 +120,7 @@ model = "deepseek-v4.1-flash"
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$(xcrun --find clang)     # Clang 17+
 make check     # blood check
-make test      # 436 tests
+make test      # 437 tests
 make lint      # advice/warnings
 make build     # target/recap
 make parity    # compare against the Rust reference (tag rust-final)

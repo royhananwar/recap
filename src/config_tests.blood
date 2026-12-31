@@ -23,8 +23,10 @@ test "partial config uses defaults" {
     assert cfg.collectors.copilot.enabled
     assert cfg.collectors.zed.enabled
     assert cfg.collectors.continue_ai.enabled
-    assert cfg.summarizer.endpoint is .Some(v) && v == recap.DEFAULT_OPENCODE_ENDPOINT
-    assert cfg.summarizer.model is .Some(m) && m == recap.DEFAULT_MODEL
+    assert cfg.summarizer.endpoint is .None
+    assert cfg.summarizer.model is .None
+    assert cfg.summarizer.fallback == "deterministic"
+    assert cfg.summarizer.api_key_env is .None
 }
 
 test "zero session gap is rejected" {
@@ -56,9 +58,9 @@ test "all new agent collectors parse overrides" {
     assert cfg.collectors.copilot_chat.enabled
 }
 
-test "summarizer endpoint and model override the preset" {
-    let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
-    assert cfg.summarizer.provider == "local"
+test "summarizer endpoint and model parse explicitly" {
+    let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+    assert cfg.summarizer.provider == "openai-compatible"
     assert cfg.summarizer.endpoint is .Some("https://api.example.com/v1")
     assert cfg.summarizer.model is .Some("gpt-x")
     assert cfg.summarizer.fallback == "deterministic"
@@ -93,14 +95,14 @@ test "effective toml round-trips" {
 }
 
 test "effective toml includes configured overrides" {
-    let cfg = recap.parse_toml("[general]\ntimezone = \"Asia/Jakarta\"\n[collectors.github]\nenabled = true\nhost = \"github.com\"\n[collectors.cursor]\nenabled = false\npath = \"~/cursor\"\n[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\napi_key_env = \"MY_KEY\"\n")?
+    let cfg = recap.parse_toml("[general]\ntimezone = \"Asia/Jakarta\"\n[collectors.github]\nenabled = true\nhost = \"github.com\"\n[collectors.cursor]\nenabled = false\npath = \"~/cursor\"\n[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\napi_key_env = \"MY_KEY\"\n")?
     let text = cfg.to_toml()
     assert text.contains("timezone = \"Asia/Jakarta\"")
     assert text.contains("[collectors.github]")
     assert text.contains("enabled = true")
     assert text.contains("host = \"github.com\"")
     assert text.contains("path = \"~/cursor\"")
-    assert text.contains("provider = \"local\"")
+    assert text.contains("provider = \"openai-compatible\"")
     assert text.contains("api_key_env = \"MY_KEY\"")
     let back = recap.parse_toml(text)?
     assert back == cfg
@@ -122,13 +124,17 @@ test "system timezone follows /etc/localtime when available" {
     }
 }
 
-test "generic provider requires an explicit endpoint" {
+test "summarizer omits endpoint and model unless configured" {
     let local = recap.parse_toml("[summarizer]\nprovider = \"local\"\n")?
     assert local.summarizer.endpoint is .None
+    assert local.summarizer.model is .None
     let compat = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\n")?
     assert compat.summarizer.endpoint is .None
-    let with_ep = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\n")?
+    assert compat.summarizer.model is .None
+    let with_ep = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"https://api.example.com/v1\"\n")?
     assert with_ep.summarizer.endpoint is .Some(e) && e == "https://api.example.com/v1"
-    let go = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\n")?
-    assert go.summarizer.endpoint is .Some(e) && e == recap.DEFAULT_OPENCODE_ENDPOINT
+    assert with_ep.summarizer.model is .None
+    let custom = recap.parse_toml("[summarizer]\nprovider = \"custom-provider\"\n")?
+    assert custom.summarizer.endpoint is .None
+    assert custom.summarizer.model is .None
 }

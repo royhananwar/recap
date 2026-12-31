@@ -34,13 +34,6 @@ priv struct CptCompletionDetails {
 }
 
 @derive(std.Json)
-priv struct CptGoUsage {
-    billing_source: str
-    list_cost: f64
-    allowance: f64
-}
-
-@derive(std.Json)
 priv struct CptUsage {
     prompt_tokens: u64
     completion_tokens: u64
@@ -48,7 +41,6 @@ priv struct CptUsage {
     prompt_tokens_details: CptPromptDetails
     completion_tokens_details: CptCompletionDetails
     cost: f64
-    opencode: CptGoUsage
 }
 
 @derive(std.Json)
@@ -81,11 +73,6 @@ priv fn cpt_chat_ok_usage(content: str) -> str {
             prompt_tokens_details: CptPromptDetails { cached_tokens: 256 }
             completion_tokens_details: CptCompletionDetails { reasoning_tokens: 0 }
             cost: 0.0
-            opencode: CptGoUsage {
-                billing_source: "go".clone()
-                list_cost: 0.00052
-                allowance: 0.00052
-            }
         }
     })
 }
@@ -306,16 +293,10 @@ priv fn cpt_digest_section_session_str(digest: view std.json.Value, sec_key: str
     ""
 }
 
-priv fn cpt_base_request_ok(root: view std.json.Value, request: str, go: bool, max_tokens: u64) -> str {
-    let expected_model = if go { "deepseek-v4.1-flash" } else { "test-model" }
-    if cpt_body_str(root, "model") != expected_model { return "model mismatch" }
+priv fn cpt_base_request_ok(root: view std.json.Value, request: str, max_tokens: u64) -> str {
+    if cpt_body_str(root, "model") != "test-model" { return "model mismatch" }
     let actual_max = cpt_body_u64(root, "max_tokens") ?? 0
     if actual_max != max_tokens { return "max_tokens mismatch ${actual_max}" }
-    if go {
-        if cpt_body_str(root, "reasoning_effort") != "none" { return "reasoning_effort mismatch" }
-        let session = cpt_header_value(request, "x-opencode-session") ?? ""
-        if !session.starts_with("ses_recap_") { return "session header mismatch" }
-    }
     if cpt_header_value(request, "user-agent") != .Some("recap/0.1.0") { return "user-agent mismatch" }
     if cpt_header_value(request, "authorization") != .Some("bearer test-key") { return "authorization mismatch" }
     "ok"
@@ -420,9 +401,8 @@ priv fn cpt_mock_response(mode: str, index: u64, request: str) -> str {
         .Ok(v) => v
         .Err(_) => return cpt_bad("invalid json body")
     }
-    let go = mode == "week_ok_go"
-    let max_tokens: u64 = if go { 8000 } else { 3000 }
-    let base_check = cpt_base_request_ok(root, request, go, max_tokens)
+    let max_tokens: u64 = 8000
+    let base_check = cpt_base_request_ok(root, request, max_tokens)
     if base_check != "ok" { return cpt_bad(base_check) }
 
     if mode == "daily_ok" || mode == "daily_tokens" {
@@ -477,7 +457,7 @@ priv fn cpt_mock_response(mode: str, index: u64, request: str) -> str {
         return cpt_http_json(200, cpt_chat_ok("still not json"))
     }
 
-    if mode == "week_ok_go" {
+    if mode == "week_ok" {
         if cpt_msg_len(root) != 2 { return cpt_bad("week message count") }
         if cpt_msg_content(root, 0) != recap.CP_WEEK_SYSTEM_PROMPT { return cpt_bad("week system prompt") }
         let user = cpt_msg_content(root, 1)
@@ -835,8 +815,6 @@ test "daily compose rewrites bullets and keeps valid evidence ids" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -862,7 +840,7 @@ test "daily compose rewrites bullets and keeps valid evidence ids" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
@@ -913,8 +891,6 @@ test "daily invalid citations trigger repair retry then success" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -940,7 +916,7 @@ test "daily invalid citations trigger repair retry then success" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
@@ -982,8 +958,6 @@ test "daily second failure falls back unchanged with reason" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1009,7 +983,7 @@ test "daily second failure falls back unchanged with reason" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
@@ -1046,8 +1020,6 @@ test "daily http 500 falls back with one warning and no retry" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1073,7 +1045,7 @@ test "daily http 500 falls back with one warning and no retry" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
@@ -1098,7 +1070,7 @@ test "daily http 500 falls back with one warning and no retry" {
     }
 }
 
-test "weekly go compose uses 8000 token budget and applies shape" {
+test "weekly compose uses 8000 token budget and applies shape" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cp-week")?
         defer tmp.close_quiet()
@@ -1111,9 +1083,7 @@ test "weekly go compose uses 8000 token budget and applies shape" {
             .set("HOME", root.clone())?
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
-            .set("OPENCODE_API_KEY", "test-key")?
-            .set("RECAP_OPENCODE_GO_BASE", endpoint.clone())?
-            .unset("RECAP_LLM_API_KEY")
+            .set("RECAP_LLM_API_KEY", "test-key")?
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1135,13 +1105,14 @@ test "weekly go compose uses 8000 token budget and applies shape" {
             tls.awslc.Live,
             http.ClientFetch(recap.local_mock_fetch_config()),
         } {
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
-            assert provider.is_go
+            assert provider.provider == "openai-compatible"
+            assert provider.model == "test-model"
             let (report, inputs) = cpt_week_fixture()
             let before = report.clone()
             scope {
-                let task = fork { try cpt_serve(listener, "week_ok_go", 1) }
+                let task = fork { try cpt_serve(listener, "week_ok", 1) }
                 let after = recap.compose_week(cfg, provider, report, inputs, Trace.off())
                 let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
                 match joined {
@@ -1189,8 +1160,6 @@ test "standup compose applies yesterday today and blockers shapes" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1216,7 +1185,7 @@ test "standup compose applies yesterday today and blockers shapes" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let (report, y_inputs, t_inputs) = cpt_standup_fixture()
             scope {
@@ -1271,8 +1240,6 @@ test "standup empty blockers array clears blockers" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1298,7 +1265,7 @@ test "standup empty blockers array clears blockers" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let (report, y_inputs, t_inputs) = cpt_standup_fixture()
             scope {
@@ -1328,8 +1295,6 @@ test "verbose token and compose trace lines match contract" {
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
             .set("RECAP_LLM_API_KEY", "test-key")?
-            .unset("OPENCODE_API_KEY")
-            .unset("RECAP_OPENCODE_GO_BASE")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1355,7 +1320,7 @@ test "verbose token and compose trace lines match contract" {
             defer std.sys.Net.close_quiet(move listener)
             let port = std.sys.Net.local_port(listener)?
             let endpoint = "http://127.0.0.1:${port}/v1"
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
@@ -1369,9 +1334,9 @@ test "verbose token and compose trace lines match contract" {
                     .Err(_) => {}
                 }
                 let stderr = std.sys.Stdio.Capture.stderr_text()?
-                assert stderr.contains("llm: provider local · model test-model · endpoint http://127.0.0.1:${port}/v1")
+                assert stderr.contains("llm: provider openai-compatible · model test-model · endpoint http://127.0.0.1:${port}/v1")
                 assert stderr.contains("llm: compose: 2 project(s), 2 session(s) of facts for the daily recap")
-                assert stderr.contains("llm: tokens: 1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go")
+                assert stderr.contains("llm: tokens: 1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000")
                 assert stderr.contains("llm: compose ok in ")
                 assert stderr.contains("(2 project(s), 3 bullet(s), human-language recap)")
                 assert !stderr.contains("warning: llm:")
@@ -1390,9 +1355,7 @@ test "no key falls back without network call" {
             .set("HOME", root.clone())?
             .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
             .set("RECAP_KEYCHAIN_DISABLE", "1")?
-            .set("RECAP_OPENCODE_GO_BASE", "http://127.0.0.1:1/v1")?
             .unset("RECAP_LLM_API_KEY")
-            .unset("OPENCODE_API_KEY")
         provide {
             std.sys.SystemFs,
             std.sys.Env.Snapshot,
@@ -1414,7 +1377,7 @@ test "no key falls back without network call" {
             tls.awslc.Live,
             http.ClientFetch(recap.local_mock_fetch_config()),
         } {
-            let cfg = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"http://127.0.0.1:1/v1\"\nmodel = \"test-model\"\n")?
             let provider = recap.provider_from_config(cfg)
             let inputs = cpt_compose_inputs()
             let report = recap.build_daily_report("2026-12-25", "UTC", inputs)

@@ -3,15 +3,28 @@ namespace recap
 test "provider kind maps config names and --no-llm" {
     let cfg = recap.Config.new()
     assert recap.provider_kind(cfg, false) is .Deterministic
-    let go = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\n")?
-    assert recap.provider_kind(go, false) is .OpenCodeGo
-    let local = recap.parse_toml("[summarizer]\nprovider = \"Local\"\n")?
-    assert recap.provider_kind(local, false) is .Local
-    let compat = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\n")?
-    assert recap.provider_kind(compat, false) is .Local
-    let disabled = recap.parse_toml("[summarizer]\nprovider = \"disabled\"\n")?
+
+    let generic = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+    assert recap.provider_kind(generic.clone(), false) is .Generic
+    assert recap.provider_kind(generic, true) is .Deterministic
+
+    let any_name = recap.parse_toml("[summarizer]\nprovider = \"  Local  \"\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"qwen\"\n")?
+    assert recap.provider_kind(any_name, false) is .Generic
+
+    let endpoint_only = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nendpoint = \"https://api.example.com/v1\"\n")?
+    assert recap.provider_kind(endpoint_only, false) is .Deterministic
+
+    let model_only = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\nmodel = \"gpt-x\"\n")?
+    assert recap.provider_kind(model_only, false) is .Deterministic
+
+    let deterministic_configured = recap.parse_toml("[summarizer]\nprovider = \"deterministic\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+    assert recap.provider_kind(deterministic_configured, false) is .Deterministic
+
+    let disabled = recap.parse_toml("[summarizer]\nprovider = \"disabled\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
     assert recap.provider_kind(disabled, false) is .Deterministic
-    assert recap.provider_kind(go, true) is .Deterministic
+
+    let empty_provider = recap.parse_toml("[summarizer]\nprovider = \"\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+    assert recap.provider_kind(empty_provider, false) is .Deterministic
 }
 
 test "disabled session summary is timeline only" {

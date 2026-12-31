@@ -646,8 +646,7 @@ fails { AppError } {
 pub fn provider_uses_llm(cfg: Config, no_llm: bool) -> bool {
     match recap.provider_kind(cfg, no_llm) {
         .Deterministic => false
-        .OpenCodeGo => true
-        .Local => true
+        .Generic => true
     }
 }
 
@@ -685,9 +684,7 @@ fails { AppError } {
     let is_disabled = lowered == "disabled"
     let model_label = if is_disabled {
         "disabled".clone()
-    } else if lowered == "opencode-go" {
-        "opencode-go".clone()
-    } else if lowered == "local" || lowered == "openai-compatible" {
+    } else if recap.provider_kind(cfg.clone(), false) is .Generic {
         "local".clone()
     } else {
         "deterministic".clone()

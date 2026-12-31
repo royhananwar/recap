@@ -1,17 +1,11 @@
-/// Generic OpenAI-compatible LLM client: provider model (OpenCode Go preset +
-/// local/openai-compatible generic endpoint), per-endpoint key store, model
-/// discovery, chat completions, and usage/cost formatting.
+/// Generic OpenAI-compatible Chat Completions client: provider model
+/// (manually configured endpoint + model), per-endpoint key store, chat
+/// completions, and usage/cost formatting.
 namespace recap
 
-pub const OPENCODE_GO_DEFAULT_ENDPOINT: str = "https://opencode.ai/inference/go/openai/v1"
-pub const OPENCODE_GO_DEFAULT_MODEL: str = "deepseek-v4.1-flash"
-pub const OPENCODE_GO_KEYCHAIN_SERVICE: str = "recap-opencode-go"
-pub const OPENCODE_GO_DEFAULT_ENV: str = "OPENCODE_API_KEY"
 pub const RECAP_LLM_API_KEY_ENV: str = "RECAP_LLM_API_KEY"
 pub const USER_AGENT: str = "recap/0.1.0"
 pub const KEYCHAIN_DISABLE_ENV: str = "RECAP_KEYCHAIN_DISABLE"
-pub const OPENCODE_GO_BASE_ENV: str = "RECAP_OPENCODE_GO_BASE"
-pub const LEGACY_KEY_FILE_NAME: str = "opencode-go.key"
 pub const LLM_KEYS_DIR_NAME: str = "llm-keys"
 
 @derive(Eq, Show)
@@ -20,7 +14,6 @@ pub enum ApiError {
     Http { status: u16, detail: str }
     Decode { detail: str }
     MissingContent { finish_reason: str }
-    MissingModelsList
 }
 
 pub struct LlmError {
@@ -53,33 +46,12 @@ pub struct ProviderConfig {
     pub provider: str
     pub endpoint: str
     pub model: str
-    pub is_go: bool
-}
-
-@derive(Eq, Show)
-pub struct ModelInfo {
-    pub id: str
-    pub name: str
-    pub kind: str
-    pub zdr: Option<bool>
-    pub training: Option<bool>
 }
 
 @derive(std.Json, Eq, Show)
 pub struct ChatMessageIn {
     pub role: str
     pub content: str
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ChatRequest {
-    pub model: str
-    pub messages: Vec<ChatMessageIn>
-    pub temperature: f64
-    pub max_tokens: u64
-    pub stream: bool
-    @std.Json(omit_empty)
-    pub reasoning_effort: Option<str>
 }
 
 @derive(std.Json, Eq, Show)
@@ -104,9 +76,6 @@ pub struct ChatUsage {
     pub cached_tokens: Option<u64>
     pub reasoning_tokens: Option<u64>
     pub cost_usd: Option<f64>
-    pub list_cost_usd: Option<f64>
-    pub allowance_usd: Option<f64>
-    pub billing_source: Option<str>
 }
 
 @derive(Eq, Show)
@@ -145,29 +114,6 @@ pub fn endpoint_base(raw: str) -> str {
 
 pub fn chat_url(raw: str) -> str {
     normalize_endpoint(raw)
-}
-
-pub fn models_url(raw: str) -> str {
-    "${endpoint_base(raw)}/models"
-}
-
-/// Go root: base with a trailing `/openai/v1` stripped and no trailing slash.
-pub fn go_root(raw: str) -> str {
-    let t = endpoint_base(raw)
-    if t.ends_with("/openai/v1") { t[0..t.len() - "/openai/v1".len()].clone() } else { t }
-}
-
-pub fn usage_url(raw: str) -> str {
-    "${go_root(raw)}/v1/usage"
-}
-
-/// Base URL for OpenCode Go calls: `RECAP_OPENCODE_GO_BASE` override or default.
-pub fn opencode_go_base() -> str needs { std.sys.Env } {
-    let .Some(v) = std.sys.Env.var(OPENCODE_GO_BASE_ENV) else {
-        return OPENCODE_GO_DEFAULT_ENDPOINT.clone()
-    }
-    let t = v.trim()
-    if t.len() == 0 { OPENCODE_GO_DEFAULT_ENDPOINT.clone() } else { endpoint_base(t) }
 }
 
 /// Parse a hostname from an endpoint URL (lowercase, no scheme/userinfo/port/path).
@@ -229,14 +175,11 @@ pub fn endpoint_slug(raw: str) -> str {
 // Provider resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the provider from `[summarizer]` (preserving Rust legacy behavior).
-pub fn provider_from_config(cfg: Config) -> ProviderConfig needs { std.sys.Env } {
-    let raw_provider = cfg.summarizer.provider.trim()
-    let provider = std.text.ascii_lower_str(raw_provider)
-    let is_go = provider == "opencode-go"
-    let endpoint = if is_go {
-        opencode_go_base()
-    } else if cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0 {
+/// Resolve the provider from `[summarizer]`: lowercased provider name, normalized
+/// endpoint base (empty when unset), and trimmed model (empty when unset).
+pub fn provider_from_config(cfg: Config) -> ProviderConfig {
+    let provider = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
+    let endpoint = if cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0 {
         endpoint_base(e)
     } else {
         ""
@@ -244,27 +187,9 @@ pub fn provider_from_config(cfg: Config) -> ProviderConfig needs { std.sys.Env }
     let model = if cfg.summarizer.model is .Some(m) && m.trim().len() > 0 {
         m.trim().clone()
     } else {
-        OPENCODE_GO_DEFAULT_MODEL.clone()
+        ""
     }
-    ProviderConfig { provider, endpoint, model, is_go }
-}
-
-pub fn provider_is_go(provider: ProviderConfig) -> bool {
-    provider.is_go
-}
-
-/// Whether the key store uses legacy OpenCode Go slots (env OPENCODE_API_KEY,
-/// Keychain `recap-opencode-go`, file `opencode-go.key`).
-pub fn key_is_legacy(provider: ProviderConfig) -> bool needs { std.sys.Env } {
-    if provider.is_go { return true }
-    let base = endpoint_base(provider.endpoint)
-    if base == endpoint_base(OPENCODE_GO_DEFAULT_ENDPOINT) { return true }
-    let override_base = endpoint_base(opencode_go_base())
-    base == override_base
-}
-
-pub fn provider_models_url(provider: ProviderConfig) -> str {
-    models_url(provider.endpoint)
+    ProviderConfig { provider, endpoint, model }
 }
 
 pub fn provider_chat_url(provider: ProviderConfig) -> str {
@@ -296,16 +221,8 @@ pub fn keychain_available() -> bool needs { std.sys.Env } {
     std.os.macos() && !keychain_disabled()
 }
 
-pub fn keychain_service(provider: ProviderConfig) -> str needs { std.sys.Env } {
-    if key_is_legacy(provider) {
-        OPENCODE_GO_KEYCHAIN_SERVICE.clone()
-    } else {
-        "recap-llm-${endpoint_host(provider.endpoint)}-${endpoint_hash8(provider.endpoint)}"
-    }
-}
-
-pub fn legacy_key_file_path() -> str needs { std.sys.Env } {
-    std.path.join(recap.config_dir(), LEGACY_KEY_FILE_NAME)
+pub fn keychain_service(provider: ProviderConfig) -> str {
+    "recap-llm-${endpoint_host(provider.endpoint)}-${endpoint_hash8(provider.endpoint)}"
 }
 
 pub fn endpoint_key_file_path(endpoint: str) -> str needs { std.sys.Env } {
@@ -313,11 +230,7 @@ pub fn endpoint_key_file_path(endpoint: str) -> str needs { std.sys.Env } {
 }
 
 pub fn key_file_path(provider: ProviderConfig) -> str needs { std.sys.Env } {
-    if key_is_legacy(provider) {
-        legacy_key_file_path()
-    } else {
-        endpoint_key_file_path(provider.endpoint)
-    }
+    endpoint_key_file_path(provider.endpoint)
 }
 
 pub fn run_captured(
@@ -403,8 +316,8 @@ priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
     if t.len() == 0 { .None } else { .Some(t.clone()) }
 }
 
-/// Resolve API key for the configured provider: `RECAP_LLM_API_KEY`, then
-/// `api_key_env` / legacy `OPENCODE_API_KEY`, then Keychain, then 0600 file.
+/// Resolve API key for the configured endpoint: `RECAP_LLM_API_KEY`, then
+/// configured `api_key_env`, then macOS Keychain, then 0600 key file.
 pub fn resolve_api_key(cfg: Config) -> Option<KeyInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let provider = provider_from_config(cfg)
     if env_nonempty(RECAP_LLM_API_KEY_ENV) is .Some(k) {
@@ -416,11 +329,6 @@ pub fn resolve_api_key(cfg: Config) -> Option<KeyInfo> needs { std.sys.Env, std.
             if env_nonempty(n) is .Some(k) {
                 return .Some(KeyInfo { key: k, source: KeySource.Env { name: n.clone() } })
             }
-        }
-    }
-    if key_is_legacy(provider) {
-        if env_nonempty(OPENCODE_GO_DEFAULT_ENV) is .Some(k) {
-            return .Some(KeyInfo { key: k, source: KeySource.Env { name: OPENCODE_GO_DEFAULT_ENV.clone() } })
         }
     }
     if keychain_available() {
@@ -513,37 +421,9 @@ pub fn local_mock_fetch_config() -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 }
 
-pub fn daily_session_id() -> str needs { std.sys.Clock } {
-    let day = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
-    let digest = recap.sha256_hex("recap|$day")
-    "ses_recap_${digest[0..16]}"
-}
-
-pub fn build_models_request(
-    provider: ProviderConfig,
-    api_key: Option<str>,
-    session_id: str,
-) -> http.ClientRequest fails { http.InvalidHeader } {
-    let url = if provider.is_go { "${go_root(provider.endpoint)}/v1/models" } else { models_url(provider.endpoint) }
-    let r = http.ClientRequest.get(url)
-        .with_timeout(api_timeout())
-        .with_max_response_bytes(2 * 1024 * 1024)
-        .with_header("User-Agent", USER_AGENT)?
-    let r2 = if provider.is_go && session_id.len() > 0 {
-        r.with_header("x-opencode-session", session_id)?
-    } else {
-        r
-    }
-    match api_key {
-        .Some(key) => r2.with_bearer(key)?
-        .None => r2
-    }
-}
-
 pub fn build_chat_request(
     provider: ProviderConfig,
     api_key: Option<str>,
-    session_id: str,
     body: str,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
     let r = http.ClientRequest.post(chat_url(provider.endpoint))
@@ -552,14 +432,9 @@ pub fn build_chat_request(
         .with_header("User-Agent", USER_AGENT)?
         .with_header("Content-Type", "application/json")?
         .with_json_body(body)
-    let r2 = if provider.is_go && session_id.len() > 0 {
-        r.with_header("x-opencode-session", session_id)?
-    } else {
-        r
-    }
     match api_key {
-        .Some(key) => r2.with_bearer(key)?
-        .None => r2
+        .Some(key) => r.with_bearer(key)?
+        .None => r
     }
 }
 
@@ -719,7 +594,6 @@ pub fn api_error_message(err: ApiError, endpoint: str) -> str {
                 "response missing choices[0].message.content"
             }
         }
-        .MissingModelsList => "models response missing data list"
     }
 }
 
@@ -728,114 +602,6 @@ pub fn api_error_is_auth(err: ApiError) -> bool {
         .Http { status, .. } => status == 401 || status == 403
         _ => false
     }
-}
-
-pub fn api_error_is_not_found(err: ApiError) -> bool {
-    match err {
-        .Http { status, .. } => status == 404
-        _ => false
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Model discovery
-// ---------------------------------------------------------------------------
-
-priv fn parse_model_array(arr: view std.json.Value, require_id: bool) -> Vec<ModelInfo> {
-    let out = Vec.new<ModelInfo>()
-    for i in 0..arr.len() {
-        let .Some(item) = arr.at_view(i) else { continue }
-        let id_opt: Option<str> = if item.get_view("id") is .Some(v) && v.as_str() is .Some(s) {
-            let t = s.trim()
-            if t.len() > 0 { .Some(t.clone()) } else { .None }
-        } else {
-            .None
-        }
-        let id = if id_opt is .Some(x) {
-            x
-        } else if !require_id && item.get_view("name") is .Some(v) && v.as_str() is .Some(s) {
-            let t = s.trim()
-            if t.len() > 0 { t.clone() } else { continue }
-        } else {
-            continue
-        }
-        let name = if item.get_view("name") is .Some(v) && v.as_str() is .Some(s) && s.trim().len() > 0 {
-            s.trim().clone()
-        } else {
-            id.clone()
-        }
-        let kind = if item.get_view("type") is .Some(v) && v.as_str() is .Some(s) {
-            s.clone()
-        } else {
-            ""
-        }
-        let zdr: Option<bool> = .None
-        let training: Option<bool> = .None
-        if item.get_view("go") is .Some(go) && go.is_object() {
-            if go.get_view("zdr") is .Some(v) && v.as_bool() is .Some(b) { zdr = .Some(b) }
-            if go.get_view("training") is .Some(v) && v.as_bool() is .Some(b) { training = .Some(b) }
-        }
-        out.push(ModelInfo { id, name, kind, zdr, training })
-    }
-    out
-}
-
-pub fn parse_models(text: str) -> Result<Vec<ModelInfo>, ApiError> {
-    let root = match try std.json.Value.parse(text) {
-        .Ok(v) => v
-        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
-    }
-    if root.get_view("data") is .Some(data) {
-        if !data.is_array() { return .Err(ApiError.MissingModelsList) }
-        return .Ok(parse_model_array(data, true))
-    }
-    if root.get_view("models") is .Some(models) {
-        if !models.is_array() { return .Err(ApiError.MissingModelsList) }
-        return .Ok(parse_model_array(models, false))
-    }
-    .Err(ApiError.MissingModelsList)
-}
-
-pub fn fetch_models(
-    provider: ProviderConfig,
-    api_key: Option<str>,
-) -> Result<Vec<ModelInfo>, ApiError> needs { http.Client, std.sys.Clock } {
-    let session_id = if provider.is_go { daily_session_id() } else { "" }
-    let req = match try build_models_request(provider, api_key, session_id) {
-        .Ok(r) => r
-        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
-    }
-    let text = match execute_text(req) {
-        .Ok(t) => t
-        .Err(e) => {
-            let e2 = scrub_err(move e, api_key)
-            if provider.is_go && api_error_is_not_found(e2.clone()) {
-                // Some OpenCode Go deployments serve /v1/models instead of {base}/models.
-                let alt_url = models_url(provider.endpoint)
-                let r2 = match try http.ClientRequest.get(alt_url)
-                    .with_timeout(api_timeout())
-                    .with_max_response_bytes(2 * 1024 * 1024)
-                    .with_header("User-Agent", USER_AGENT) {
-                    .Ok(r) => r
-                    .Err(_) => return .Err(e2)
-                }
-                let r3 = if session_id.len() > 0 {
-                    match try r2.with_header("x-opencode-session", session_id) { .Ok(r) => r, .Err(_) => return .Err(e2) }
-                } else { r2 }
-                let r4 = match api_key {
-                    .Some(key) => match try r3.with_bearer(key) { .Ok(r) => r, .Err(_) => return .Err(e2) }
-                    .None => r3
-                }
-                match execute_text(r4) {
-                    .Ok(t2) => t2
-                    .Err(e3) => return .Err(scrub_err(move e3, api_key))
-                }
-            } else {
-                return .Err(e2)
-            }
-        }
-    }
-    parse_models(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -871,16 +637,6 @@ priv fn nested_u64(usage: view std.json.Value, outer: str, inner: str) -> Option
     value_u64(obj.get_view(inner))
 }
 
-priv fn nested_f64(usage: view std.json.Value, outer: str, inner: str) -> Option<f64> {
-    let .Some(obj) = usage.get_view(outer) else { return .None }
-    value_f64(obj.get_view(inner))
-}
-
-priv fn nested_str(usage: view std.json.Value, outer: str, inner: str) -> Option<str> {
-    let .Some(obj) = usage.get_view(outer) else { return .None }
-    value_str(obj.get_view(inner))
-}
-
 priv fn parse_usage_from_root(root: view std.json.Value) -> Option<ChatUsage> {
     let .Some(usage) = root.get_view("usage") else { return .None }
     if !usage.is_object() { return .None }
@@ -894,14 +650,11 @@ priv fn parse_usage_from_root(root: view std.json.Value) -> Option<ChatUsage> {
         cached_tokens: nested_u64(usage, "prompt_tokens_details", "cached_tokens")
         reasoning_tokens: nested_u64(usage, "completion_tokens_details", "reasoning_tokens")
         cost_usd: value_f64(usage.get_view("cost"))
-        list_cost_usd: nested_f64(usage, "opencode", "list_cost")
-        allowance_usd: nested_f64(usage, "opencode", "allowance")
-        billing_source: nested_str(usage, "opencode", "billing_source")
     })
 }
 
 /// Parse usage from a Chat Completions response body (integer or float tokens,
-/// cached/reasoning details, cost + Go `opencode.{list_cost,allowance,billing_source}`).
+/// cached/reasoning details, optional numeric `usage.cost`).
 pub fn parse_chat_usage(text: str) -> Result<Option<ChatUsage>, ApiError> {
     let root = match try std.json.Value.parse(text) {
         .Ok(v) => v
@@ -967,7 +720,8 @@ pub fn fmt_thousands(n: u64) -> str {
     out
 }
 
-/// One-line human summary of call usage matching Rust `format_token_usage`.
+/// One-line human summary of call usage: tokens, cached/reasoning when present,
+/// and cost only when the API returned numeric `usage.cost`.
 pub fn format_token_usage(u: ChatUsage) -> str {
     let out = "${fmt_thousands(u.prompt_tokens)} in · ${fmt_thousands(u.completion_tokens)} out"
     let cached = u.cached_tokens ?? 0
@@ -979,27 +733,6 @@ pub fn format_token_usage(u: ChatUsage) -> str {
         out.push(" · cost $")
         out.push(std.text.fmt_f64_fixed(cost, 6))
     }
-    if u.allowance_usd is .Some(allowance) {
-        out.push(" · Go allowance $")
-        out.push(std.text.fmt_f64_fixed(allowance, 6))
-    }
-    if u.list_cost_usd is .Some(list) {
-        let dup = match u.allowance_usd {
-            .Some(a) => {
-                let d = a - list
-                let ad = if d < 0.0 { -d } else { d }
-                ad <= 1e-9
-            }
-            .None => false
-        }
-        if !dup {
-            out.push(" · list $")
-            out.push(std.text.fmt_f64_fixed(list, 6))
-        }
-    }
-    if u.billing_source is .Some(src) {
-        out.push(" · billing $src")
-    }
     out
 }
 
@@ -1007,26 +740,13 @@ pub fn build_chat_body(
     provider: ProviderConfig,
     messages: Vec<ChatMessageIn>,
     max_tokens: u64,
-    reasoning_effort: Option<str>,
 ) -> str {
-    if provider.is_go {
-        let req = ChatRequest {
-            model: provider.model.clone()
-            messages: messages.clone()
-            temperature: 0.2
-            max_tokens
-            stream: false
-            reasoning_effort: reasoning_effort.clone()
-        }
-        std.json.encode(req)
-    } else {
-        let req = PortableChatRequest {
-            model: provider.model.clone()
-            messages: messages.clone()
-            max_tokens
-        }
-        std.json.encode(req)
+    let req = PortableChatRequest {
+        model: provider.model.clone()
+        messages: messages.clone()
+        max_tokens
     }
+    std.json.encode(req)
 }
 
 pub fn build_max_completion_body(
@@ -1048,10 +768,8 @@ pub fn chat(
     messages: Vec<ChatMessageIn>,
     max_tokens: u64,
 ) -> Result<ChatResult, ApiError> needs { http.Client, std.sys.Clock } {
-    let session_id = if provider.is_go { daily_session_id() } else { "" }
-    let effort: Option<str> = if provider.is_go { .Some("none") } else { .None }
-    let body = build_chat_body(provider, messages.clone(), max_tokens, effort)
-    let req = match try build_chat_request(provider, api_key, session_id.clone(), body) {
+    let body = build_chat_body(provider, messages.clone(), max_tokens)
+    let req = match try build_chat_request(provider, api_key, body) {
         .Ok(r) => r
         .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
     }
@@ -1062,20 +780,9 @@ pub fn chat(
             let e = scrub_err(move e0, api_key)
             let status = match e { .Http { status, .. } => status, _ => 0 }
             let detail = match e { .Http { detail, .. } => detail.clone(), _ => "" }
-            let lower = std.text.ascii_lower_str(detail)
             if (status == 400 || status == 422) && wants_max_completion_retry(detail) {
                 let body2 = build_max_completion_body(provider, messages.clone(), max_tokens)
-                let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
-                    .Ok(r) => r
-                    .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
-                }
-                match execute_text(req2) {
-                    .Ok(t) => t
-                    .Err(e2) => return .Err(scrub_err(move e2, api_key))
-                }
-            } else if status == 400 && provider.is_go && lower.contains("reasoning") {
-                let body2 = build_chat_body(provider, messages.clone(), max_tokens, .None)
-                let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
+                let req2 = match try build_chat_request(provider, api_key, body2) {
                     .Ok(r) => r
                     .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
                 }
@@ -1102,74 +809,4 @@ pub fn chat_once(
     chat(provider, api_key, msgs, max_tokens)
 }
 
-// ---------------------------------------------------------------------------
-// Usage endpoint (OpenCode Go status)
-// ---------------------------------------------------------------------------
 
-@derive(Eq, Show)
-pub struct UsageMeter {
-    pub status: str
-    pub percent: u64
-    pub resets_at: str
-}
-
-@derive(Eq, Show)
-pub struct UsageInfo {
-    pub rolling: UsageMeter
-    pub weekly: UsageMeter
-    pub monthly: UsageMeter
-}
-
-priv fn parse_meter(v: view std.json.Value) -> Option<UsageMeter> {
-    if !v.is_object() { return .None }
-    let status = if v.get_view("status") is .Some(sv) && sv.as_str() is .Some(s) { s.clone() } else { "" }
-    let percent: u64 = if v.get_view("percent") is .Some(pv) && pv.as_f64() is .Some(f) && std.f64.is_finite(f) && f >= 0.0 {
-        std.f64.round(f).to_u64()
-    } else { 0 }
-    let resets_at = if v.get_view("resetsAt") is .Some(rv) && rv.as_str() is .Some(s) { s.clone() } else { "" }
-    .Some(UsageMeter { status, percent, resets_at })
-}
-
-pub fn fetch_usage(base: str, api_key: str) -> Result<UsageInfo, ApiError> needs { http.Client } {
-    let base_req = match try http.ClientRequest.get(usage_url(base))
-        .with_timeout(api_timeout())
-        .with_max_response_bytes(2 * 1024 * 1024)
-        .with_header("User-Agent", USER_AGENT) {
-        .Ok(r) => r
-        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
-    }
-    let r = match try base_req.with_bearer(api_key) {
-        .Ok(r) => r
-        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
-    }
-    let text = match execute_text(r) {
-        .Ok(t) => t
-        .Err(e) => return .Err(scrub_err(move e, .Some(api_key.clone())))
-    }
-    let root = match try std.json.Value.parse(text) {
-        .Ok(v) => v
-        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
-    }
-    let .Some(usage) = root.get_view("usage") else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(rolling_v) = usage.get_view("rolling") else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(weekly_v) = usage.get_view("weekly") else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(monthly_v) = usage.get_view("monthly") else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(rolling) = parse_meter(rolling_v) else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(weekly) = parse_meter(weekly_v) else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    let .Some(monthly) = parse_meter(monthly_v) else {
-        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
-    }
-    .Ok(UsageInfo { rolling, weekly, monthly })
-}

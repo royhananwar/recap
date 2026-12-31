@@ -19,25 +19,28 @@ pub struct ReportInput {
 }
 
 /// Which summarization provider a command uses. `Deterministic` is the offline
-/// default and the `--no-llm` / fallback path; `OpenCodeGo` and `Local` need an
-/// HTTP client and fall back to deterministic on failure.
+/// default and the `--no-llm` / fallback path (`deterministic`, `disabled`, or
+/// empty provider, or an incomplete generic config); `Generic` is an
+/// OpenAI-compatible endpoint configured with both endpoint and model.
 @derive(Eq, Show)
 pub enum ProviderKind {
     Deterministic
-    OpenCodeGo
-    Local
+    Generic
 }
 
-/// Resolve the summarizer provider: `--no-llm` forces deterministic; unknown
-/// or empty provider names keep offline behavior (mirrors Rust
-/// `build_summarizer_with`).
+/// Resolve the summarizer provider: `--no-llm` forces deterministic;
+/// `deterministic`/`disabled`/empty names are offline; any other provider with
+/// non-empty endpoint and model uses the generic OpenAI-compatible client.
 pub fn provider_kind(cfg: Config, no_llm: bool) -> ProviderKind {
     if no_llm { return .Deterministic }
-    let p = cfg.summarizer.provider.trim()
-    if std.text.eq_ignore_ascii_case(p, "opencode-go") {
-        .OpenCodeGo
-    } else if std.text.eq_ignore_ascii_case(p, "local") || std.text.eq_ignore_ascii_case(p, "openai-compatible") {
-        .Local
+    let p = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
+    if p == "deterministic" || p == "disabled" || p.len() == 0 {
+        return .Deterministic
+    }
+    let endpoint_ok = cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0
+    let model_ok = cfg.summarizer.model is .Some(m) && m.trim().len() > 0
+    if endpoint_ok && model_ok {
+        .Generic
     } else {
         .Deterministic
     }
