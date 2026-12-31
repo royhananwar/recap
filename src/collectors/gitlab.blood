@@ -1,0 +1,523 @@
+namespace recap
+
+// GitLab activity collector via the `glab` CLI.
+//
+// Calls `glab api events?...` for the events feed, resolves distinct project
+// ids once each via `glab api projects/<id>` on at most 4 workers, and
+// normalizes GitLab events into `gitlab_*` events.
+
+const GL_PER_PAGE: u64 = 100
+const GL_MAX_PAGES: u64 = 5
+const GL_TITLE_MAX: u64 = 160
+const GL_STDERR_MAX: u64 = 300
+const GL_MAX_PROJECT_WORKERS: u64 = 4
+const GL_TIMEOUT_MS: u64 = 30_000
+
+priv struct GlProjectInfo {
+    path: str
+    web_url: str
+}
+
+priv struct GlRawEvent {
+    event_id: str
+    created_at: std.time.Timestamp
+    value: std.json.Value
+}
+
+/// Collect GitLab activity in `[req.start, req.end)`.
+pub fn collect_gitlab(
+    cfg: GitlabConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { CollectorError } {
+    let items = gl_fetch_events(cfg, req, tr)?
+    let fetched_total = items.len()
+
+    // Keep only events inside the exact half-open window `[start, end)`.
+    let raw_events = Vec.new<GlRawEvent>()
+    for item in move items {
+        let id_opt: Option<str> = match item.get_view("id") {
+            .Some(v) => gl_id_value(v)
+            .None => Option.None
+        }
+        let .Some(event_id) = id_opt else { continue }
+        let .Some(created_raw) = gl_str_value(item.get_view("created_at")) else { continue }
+        let .Some(created_at) = parse_rfc3339(created_raw) else { continue }
+        if created_at < req.start || created_at >= req.end { continue }
+        raw_events.push(GlRawEvent {
+            event_id: event_id
+            created_at: created_at
+            value: item
+        })
+    }
+
+    tr.line("glab", "events: ${fetched_total} item(s) fetched, ${raw_events.len()} in window")
+
+    // Distinct project ids in sorted (BTreeSet-like) order.
+    let project_ids = Vec.new<i64>()
+    for raw in raw_events {
+        if gl_project_id_of(raw.value) is .Some(pid) {
+            project_ids.push(pid)
+        }
+    }
+    project_ids.sort()
+    let ids = Vec.new<i64>()
+    let prev: i64 = 0i64
+    let has_prev = false
+    for pid in project_ids {
+        if !has_prev || pid != prev {
+            ids.push(pid)
+            prev = pid
+            has_prev = true
+        }
+    }
+    let resolved = gl_resolve_projects(cfg, ids, tr)
+    let warnings = Vec.new<str>()
+    let resolved_count: u64 = 0
+    for i in 0..ids.len() {
+        let id = ids.get_cloned(i) ?? 0i64
+        let opt = resolved.get_cloned(i) ?? Option.None
+        match opt {
+            .Some(_) => { resolved_count += 1 }
+            .None => { warnings.push("gitlab: could not resolve project ${id}") }
+        }
+    }
+    let distinct = ids.len()
+    let fallbacks = distinct - resolved_count
+    tr.line("glab", "projects: ${distinct} distinct id(s), ${resolved_count} resolved, ${fallbacks} fallback")
+
+    let created_now = now_rfc3339()
+    let events = Vec.new<Event>()
+    for raw in raw_events {
+        let pid_opt = gl_project_id_of(raw.value)
+        let project: Option<GlProjectInfo> = match pid_opt {
+            .Some(pid) => match gl_find_id(ids, pid) {
+                .Some(idx) => resolved.get_cloned(idx) ?? Option.None
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+        events.push(gl_normalize(raw, project, created_now))
+    }
+
+    events.sort_by { a, b =>
+        if a.started_at < b.started_at { std.Ordering.Less }
+        else if a.started_at > b.started_at { std.Ordering.Greater }
+        else if a.id < b.id { std.Ordering.Less }
+        else if a.id > b.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let cursor: Option<str> = if events.len() > 0 {
+        let last_idx = events.len() - 1
+        match events.get_cloned(last_idx) {
+            Option.Some(last) => Option.Some(last.started_at)
+            Option.None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    tr.line("glab", "collect: ${events.len()} event(s)")
+
+    CollectOutcome {
+        events: events
+        cursor: cursor
+        warnings: warnings
+    }
+}
+
+priv fn gl_find_id(ids: Vec<i64>, pid: i64) -> Option<u64> {
+    for i in 0..ids.len() {
+        let id = ids.get_cloned(i) ?? 0i64
+        if id == pid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gl_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+priv fn gl_trimmed_host(cfg: GitlabConfig) -> Option<str> {
+    match cfg.host {
+        .Some(h) => {
+            let t = h.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn gl_date_offset(ts: std.time.Timestamp, days: i64) -> str {
+    let dt = std.time.utc(ts)
+    let d = std.time.add_days(dt.date, days)
+    std.time.format_date(d)
+}
+
+priv fn gl_run(cfg: GitlabConfig, endpoint: str, tr: Trace) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CollectorError } {
+    let binary = cfg.binary
+    let host = gl_trimmed_host(cfg)
+    let host_prefix = match host {
+        .Some(h) => "--hostname ${h} "
+        .None => ""
+    }
+    tr.line("glab", "glab api ${host_prefix}${endpoint}")
+    let timer = std.time.Timer.start()
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "api")
+    if host is .Some(h) {
+        std.sys.arg(mut cmd, "--hostname")
+        std.sys.arg(mut cmd, h)
+    }
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, GL_TIMEOUT_MS * 1_000_000)
+
+    let out_res = try std.sys.Process.run_status(cmd)
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(e) => {
+            let elapsed = elapsed_secs(0, timer.elapsed_ns())
+            let msg = "failed to run '${binary}': ${e}"
+            tr.timed("glab", "${endpoint} failed: ${msg}", elapsed)
+            fail CollectorError { message: "gitlab: ${msg}" }
+        }
+    }
+    if out.timed_out {
+        let elapsed = elapsed_secs(0, timer.elapsed_ns())
+        tr.timed("glab", "${endpoint} failed: timed out", elapsed)
+        fail CollectorError { message: "gitlab: '${binary} api' failed: timed out" }
+    }
+    if !gl_exit_ok(out.status) {
+        let elapsed = elapsed_secs(0, timer.elapsed_ns())
+        let cleaned = clean_title(out.stderr, GL_STDERR_MAX)
+        let detail = if cleaned.len() > 0 {
+            cleaned
+        } else {
+            match out.status {
+                .Code { code } => "exit status ${code}"
+                .Signal { number } => "signal ${number}"
+                .Unknown => "unknown exit status"
+            }
+        }
+        tr.timed("glab", "${endpoint} failed: ${detail}", elapsed)
+        fail CollectorError { message: "gitlab: '${binary} api' failed: ${detail}" }
+    }
+    let parsed_res = try std.json.Value.parse(out.stdout.trim())
+    let parsed = match parsed_res {
+        .Ok(v) => v
+        .Err(b) => {
+            let elapsed = elapsed_secs(0, timer.elapsed_ns())
+            let msg = "failed to parse JSON from '${endpoint}': ${std.json.Bad.format(b)}"
+            tr.timed("glab", "${endpoint} failed: ${msg}", elapsed)
+            fail CollectorError { message: "gitlab: ${msg}" }
+        }
+    }
+    let elapsed = elapsed_secs(0, timer.elapsed_ns())
+    tr.timed("glab", "${endpoint} → ${out.stdout.len()} byte(s)", elapsed)
+    parsed
+}
+
+priv fn gl_fetch_events(
+    cfg: GitlabConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> Vec<std.json.Value>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CollectorError } {
+    let after = gl_date_offset(req.start, -1i64)
+    let before = gl_date_offset(req.end, 1i64)
+    let items = Vec.new<std.json.Value>()
+    for page in 1..=GL_MAX_PAGES {
+        let endpoint = "events?after=${after}&before=${before}&per_page=${GL_PER_PAGE}&page=${page}"
+        let value = gl_run(cfg, endpoint, tr)?
+        if !value.is_array() {
+            fail CollectorError { message: "gitlab: events response for page ${page} is not a JSON array" }
+        }
+        let count = value.len()
+        for idx in 0..count {
+            if value.at_view(idx) is .Some(iv) {
+                items.push(iv.to_owned())
+            }
+        }
+        if count < GL_PER_PAGE { break }
+    }
+    items
+}
+
+priv fn gl_resolve_projects(
+    cfg: GitlabConfig,
+    ids: Vec<i64>,
+    tr: Trace,
+) -> Vec<Option<GlProjectInfo>>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if ids.len() == 0 {
+        return Vec.new<Option<GlProjectInfo>>()
+    }
+    let workers = if ids.len() < GL_MAX_PROJECT_WORKERS { ids.len() } else { GL_MAX_PROJECT_WORKERS }
+    std.tasks.for_n_bounded(ids.len(), workers) { i =>
+        let id = ids.get_cloned(i) ?? 0i64
+        gl_lookup_project(cfg, id, tr)
+    }
+}
+
+priv fn gl_lookup_project(
+    cfg: GitlabConfig,
+    id: i64,
+    tr: Trace,
+) -> Option<GlProjectInfo>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let endpoint = "projects/${id}"
+    let res = try gl_run(cfg, endpoint, tr)
+    let value = match res {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if !value.is_object() { return .None }
+    let .Some(path) = gl_p_trimmed(value, "path_with_namespace") else { return .None }
+    let .Some(web_raw) = gl_p_trimmed(value, "web_url") else { return .None }
+    .Some(GlProjectInfo { path: path, web_url: web_raw })
+}
+
+priv fn gl_str_value(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    x.as_str()
+}
+
+priv fn gl_id_value(v: view std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) {
+        let t = s.trim()
+        if t.len() > 0 { return .Some(t.clone()) }
+        return .None
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some("${n}")
+    }
+    .None
+}
+
+priv fn gl_value_i64(x: view std.json.Value) -> Option<i64> {
+    if x.as_i64() is .Some(i) { return .Some(i) }
+    if x.as_u64() is .Some(u) { return .Some(u.to_i64()) }
+    if x.as_str() is .Some(s) {
+        let r: Option<i64> = try std.num.parse_i64(s.trim())
+        if r is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gl_p_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(child) = v.get_view(key) else { return .None }
+    gl_value_i64(child)
+}
+
+priv fn gl_project_id_of(value: std.json.Value) -> Option<i64> {
+    gl_p_i64(value, "project_id")
+}
+
+priv fn gl_p_raw_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(child) = v.get_view(key) else { return .None }
+    child.as_str()
+}
+
+priv fn gl_p_trimmed(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(child) = v.get_view(key) else { return .None }
+    let .Some(s) = child.as_str() else { return .None }
+    let t = s.trim()
+    if t.len() == 0 { .None } else { .Some(t.clone()) }
+}
+
+priv fn gl_action_slug(action_name: str) -> str {
+    let out = ""
+    let pending = false
+    for c in action_name.chars() {
+        let ws = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if ws {
+            if out.len() > 0 { pending = true }
+        } else {
+            if pending {
+                out.push("_")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn gl_strip_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() { own_text(s) } else { s[..end].clone() }
+}
+
+priv fn gl_iid_of(value: std.json.Value) -> i64 {
+    if gl_p_i64(value, "target_iid") is .Some(n) { return n }
+    if gl_p_i64(value, "target_id") is .Some(n) { return n }
+    0i64
+}
+
+priv fn gl_write_project_keys(
+    mut w: std.json.Writer,
+    project_id: Option<i64>,
+    project_path: str,
+    project_name: str,
+) {
+    match project_id {
+        .Some(pid) => w.field_i64("project_id", pid)
+        .None => w.field_null("project_id")
+    }
+    w.field_str("project_path", project_path)
+    w.field_str("project_name", project_name)
+}
+
+priv fn gl_normalize(
+    raw: GlRawEvent,
+    project: Option<GlProjectInfo>,
+    created_now: str,
+) -> Event {
+    let value = raw.value
+    let action_name_raw = gl_p_raw_str(value, "action_name") ?? ""
+    let action_name = action_name_raw.trim().clone()
+    let target_type_raw = gl_p_raw_str(value, "target_type") ?? ""
+    let target_type = target_type_raw.trim().clone()
+    let target_title_raw = gl_p_raw_str(value, "target_title") ?? ""
+    let target_title = redact_secrets(target_title_raw)
+    let project_id = gl_project_id_of(value)
+
+    let project_path = ""
+    let project_web: Option<str> = Option.None
+    match project {
+        .Some(info) => {
+            project_path = redact_secrets(info.path.trim())
+            let web_red = redact_secrets(info.web_url.trim())
+            let web_clean = gl_strip_trailing_slash(web_red)
+            if web_clean.len() > 0 {
+                project_web = .Some(web_clean)
+            }
+        }
+        .None => {
+            project_path = redact_secrets(target_title_raw.trim())
+        }
+    }
+    let project_name = target_title.clone()
+    let action = gl_action_slug(action_name)
+
+    let kind = ""
+    let raw_title = ""
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    if (action_name == "pushed to" || action_name == "pushed new") && target_type == "Project" {
+        kind = "gitlab_push"
+        let push = value.get("push_data") ?? std.json.Value.Null
+        let ref_raw = gl_p_trimmed(push, "ref") ?? "HEAD"
+        let ref_name = redact_secrets(ref_raw)
+        let commit_count: i64 = gl_p_i64(push, "commit_count") ?? 0i64
+        let commit_title_raw = gl_p_raw_str(push, "commit_title") ?? ""
+        let commit_title = redact_secrets(commit_title_raw.trim())
+        let commit_to_raw = gl_p_raw_str(push, "commit_to") ?? ""
+        let commit_to = redact_secrets(commit_to_raw.trim())
+        let push_action = if action_name == "pushed new" { "pushed_new" } else { "pushed_to" }
+        let url: Option<str> = match project_web {
+            .Some(web) => {
+                if commit_to.len() == 0 {
+                    .Some(web.clone())
+                } else {
+                    .Some("${web}/-/commit/${commit_to}")
+                }
+            }
+            .None => .None
+        }
+        w.field_str("action", push_action)
+        gl_write_project_keys(mut w, project_id, project_path, project_name)
+        w.field_str("ref", ref_name)
+        w.field_i64("commit_count", commit_count)
+        w.field_str("commit_title", commit_title)
+        w.field_str("commit_to", commit_to)
+        if url is .Some(u) {
+            w.field_str("url", u)
+        }
+        if commit_title.trim().len() == 0 {
+            raw_title = "pushed to ${project_path}:${ref_name}"
+        } else {
+            raw_title = "pushed to ${project_path}:${ref_name} — ${one_line(commit_title)}"
+        }
+    } else if target_type == "MergeRequest" {
+        kind = "gitlab_mr"
+        let iid = gl_iid_of(value)
+        if target_title_raw.trim().len() == 0 {
+            raw_title = "${action_name} MR !${iid}"
+        } else {
+            raw_title = "${action_name} MR !${iid}: ${target_title_raw}"
+        }
+        w.field_str("action", action)
+        w.field_i64("iid", iid)
+        gl_write_project_keys(mut w, project_id, project_path, project_name)
+        if project_web is .Some(web) {
+            w.field_str("url", "${web}/-/merge_requests/${iid}")
+        }
+    } else if target_type == "Issue" {
+        kind = "gitlab_issue"
+        let iid = gl_iid_of(value)
+        if target_title_raw.trim().len() == 0 {
+            raw_title = "${action_name} issue #${iid}"
+        } else {
+            raw_title = "${action_name} issue #${iid}: ${target_title_raw}"
+        }
+        w.field_str("action", action)
+        w.field_i64("iid", iid)
+        gl_write_project_keys(mut w, project_id, project_path, project_name)
+        if project_web is .Some(web) {
+            w.field_str("url", "${web}/-/issues/${iid}")
+        }
+    } else if target_type.contains("Note") || action_name.starts_with("commented") {
+        kind = "gitlab_comment"
+        if target_title_raw.trim().len() == 0 {
+            raw_title = "commented on ${target_type}"
+        } else {
+            raw_title = "commented on ${target_type}: ${target_title_raw}"
+        }
+        w.field_str("action", action)
+        w.field_str("noteable_type", target_type)
+        gl_write_project_keys(mut w, project_id, project_path, project_name)
+        if project_web is .Some(web) {
+            w.field_str("url", web)
+        }
+    } else {
+        kind = "gitlab_other"
+        raw_title = "${action_name} ${target_type}: ${target_title_raw}"
+        w.field_str("action", action)
+        w.field_str("target_type", target_type)
+        let target_id = value.get("target_id") ?? std.json.Value.Null
+        w.field("target_id", target_id)
+        w.field_str("target_title", target_title)
+        gl_write_project_keys(mut w, project_id, project_path, project_name)
+    }
+
+    w.end_object()
+    let payload_json = w.finish()
+    let id_hash = sha256_hex("gitlab|${raw.event_id}")
+    let short = id_hash[..16].clone()
+    let id = "evt_${short}"
+
+    Event {
+        id: id
+        source: "gitlab"
+        kind: kind
+        started_at: format_rfc3339(raw.created_at)
+        ended_at: .None
+        project_id: .None
+        title: .Some(clean_title(raw_title, GL_TITLE_MAX))
+        payload_json: payload_json
+        confidence: 0.0
+        created_at: created_now.clone()
+    }
+}
