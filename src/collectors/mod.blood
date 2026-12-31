@@ -6,6 +6,11 @@ pub struct CollectRequest {
     pub end: std.time.Timestamp
 }
 
+/// Whole-collector failure (per-item problems go into `CollectOutcome.warnings`).
+pub struct CollectorError {
+    pub message: str
+}
+
 /// Result of running one collector. Failures are reported by the collector
 /// failing as a whole; per-item problems go into `warnings`.
 pub struct CollectOutcome {
