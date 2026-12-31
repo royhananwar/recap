@@ -1,0 +1,229 @@
+namespace recap
+
+priv fn zdt_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn zdt_window(start: str, end: str) -> CollectRequest {
+    let s = recap.parse_rfc3339(start) ?? std.time.Timestamp { ns: 0i64 }
+    let e = recap.parse_rfc3339(end) ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: s, end: e }
+}
+
+priv fn zdt_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn zdt_pstr(ev: Event, key: str) -> str {
+    let p = zdt_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn zdt_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn zdt_evt_id(source: str) -> str {
+    let h = recap.sha256_hex(source)
+    let short = h[..16].clone()
+    "evt_$short"
+}
+
+priv fn zdt_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn zdt_seed_db(
+    db_path: str,
+    modern_json: str,
+    legacy_json: str,
+    old_json: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL, parent_id TEXT, folder_paths TEXT, folder_paths_order TEXT, created_at TEXT)")?
+    let modern_bytes = std.bytes.of_str(modern_json)
+    let modern_zstd = std.compress.zstd.compress(modern_bytes.view_of())
+    let _ = db.exec_params("INSERT INTO threads (id, summary, updated_at, data_type, data, parent_id, folder_paths, folder_paths_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+        bsqlite.OwnedVal.text("11111111-1111-4111-8111-111111111111"),
+        bsqlite.OwnedVal.text("Refactor parser"),
+        bsqlite.OwnedVal.text("2026-01-15T10:05:00Z"),
+        bsqlite.OwnedVal.text("zstd"),
+        bsqlite.OwnedVal.blob(modern_zstd.view_of()),
+        bsqlite.OwnedVal.Null,
+        bsqlite.OwnedVal.text("/Users/dev/project\n"),
+        bsqlite.OwnedVal.text("0"),
+        bsqlite.OwnedVal.text("2026-01-15T10:00:00Z"),
+    ])?
+    let legacy_bytes = std.bytes.of_str(legacy_json)
+    let _ = db.exec_params("INSERT INTO threads (id, summary, updated_at, data_type, data, parent_id, folder_paths, folder_paths_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+        bsqlite.OwnedVal.text("22222222-2222-4222-8222-222222222222"),
+        bsqlite.OwnedVal.text("Legacy thread"),
+        bsqlite.OwnedVal.text("2026-01-15T11:05:00Z"),
+        bsqlite.OwnedVal.text("json"),
+        bsqlite.OwnedVal.blob(legacy_bytes.view_of()),
+        bsqlite.OwnedVal.Null,
+        bsqlite.OwnedVal.text("/Users/dev/legacy\n"),
+        bsqlite.OwnedVal.text("0"),
+        bsqlite.OwnedVal.text("2026-01-15T11:00:00Z"),
+    ])?
+    let old_bytes = std.bytes.of_str(old_json)
+    let _ = db.exec_params("INSERT INTO threads (id, summary, updated_at, data_type, data, parent_id, folder_paths, folder_paths_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+        bsqlite.OwnedVal.text("33333333-3333-4333-8333-333333333333"),
+        bsqlite.OwnedVal.text("Old thread"),
+        bsqlite.OwnedVal.text("2026-01-10T08:05:00Z"),
+        bsqlite.OwnedVal.text("json"),
+        bsqlite.OwnedVal.blob(old_bytes.view_of()),
+        bsqlite.OwnedVal.Null,
+        bsqlite.OwnedVal.text("/Users/dev/old\n"),
+        bsqlite.OwnedVal.text("0"),
+        bsqlite.OwnedVal.text("2026-01-10T08:00:00Z"),
+    ])?
+    ()
+}
+
+test "zed fixture parses modern and legacy threads, tools, redaction and window" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zed-fixture")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "threads.db")
+        let fix = "tests/fixtures/agents/zed"
+        let modern = std.sys.Fs.read_text(std.path.join(fix, "thread_modern.json"))?
+        let legacy = std.sys.Fs.read_text(std.path.join(fix, "thread_legacy.json"))?
+        let old = std.sys.Fs.read_text(std.path.join(fix, "thread_old.json"))?
+        zdt_seed_db(db_path, modern, legacy, old)?
+
+        let win = zdt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_zed(zdt_cfg(db_path), win, recap.Trace.off())?
+        assert out.events.len() == 9
+        assert out.warnings.len() == 0
+        assert out.cursor is .Some(c) && c == "2026-01-15T11:00:00Z"
+        for ev in out.events {
+            assert ev.source == "zed"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ev.started_at.starts_with("2026-01-15T")
+        }
+
+        let modern_id = "11111111-1111-4111-8111-111111111111"
+        let prompts = zdt_kind(out.events, "prompt")
+        assert prompts.len() == 3
+        assert zdt_title_of(prompts[0]) == "Refactor the parser"
+        assert zdt_pstr(prompts[0], "session_id") == modern_id
+        assert zdt_pstr(prompts[0], "cwd") == "/Users/dev/project"
+        assert zdt_pstr(prompts[0], "session_title") == "Refactor parser"
+        assert prompts[0].id == zdt_evt_id("zed|${modern_id}|m0|0")
+        assert zdt_title_of(prompts[1]) == "Also update the README"
+        assert zdt_title_of(prompts[2]) == "Does the old shape still load?"
+        assert zdt_pstr(prompts[2], "session_id") == "22222222-2222-4222-8222-222222222222"
+        assert zdt_pstr(prompts[2], "cwd") == "/Users/dev/legacy"
+        assert zdt_pstr(prompts[2], "session_title") == "Legacy thread"
+        assert prompts[2].id == zdt_evt_id("zed|22222222-2222-4222-8222-222222222222|m0|0")
+
+        let texts = zdt_kind(out.events, "assistant_text")
+        assert texts.len() == 2
+        assert zdt_title_of(texts[0]) == "Sure, I'll run the tests."
+        assert texts[0].id == zdt_evt_id("zed|${modern_id}|m2|1")
+        assert zdt_title_of(texts[1]) == "Yes, it loads."
+        assert texts[1].id == zdt_evt_id("zed|22222222-2222-4222-8222-222222222222|m1|1")
+
+        let cmds = zdt_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert zdt_title_of(cmds[0]) == "cargo test"
+        assert zdt_pstr(cmds[0], "command") == "cargo test"
+        assert zdt_pstr(cmds[0], "tool") == "terminal"
+        assert cmds[0].id == zdt_evt_id("zed|${modern_id}|m2|2")
+
+        let writes = zdt_kind(out.events, "file_write")
+        assert writes.len() == 1
+        assert zdt_title_of(writes[0]) == "README.md"
+        assert zdt_pstr(writes[0], "file_path") == "README.md"
+        assert zdt_pstr(writes[0], "tool") == "edit_file"
+        assert writes[0].id == zdt_evt_id("zed|${modern_id}|m4|0")
+
+        let reads = zdt_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert zdt_title_of(reads[0]) == "src/lib.rs"
+        assert zdt_pstr(reads[0], "file_path") == "src/lib.rs"
+        assert reads[0].id == zdt_evt_id("zed|22222222-2222-4222-8222-222222222222|m1|2")
+
+        let errs = zdt_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert zdt_title_of(errs[0]) == "permission denied for token [REDACTED]"
+        assert zdt_pstr(errs[0], "tool") == "edit_file"
+        assert zdt_pstr(errs[0], "error").contains("[REDACTED]")
+        assert !errs[0].payload_json.contains("sk-test1234567890abcdefghijklmnop")
+        assert errs[0].id == zdt_evt_id("zed|${modern_id}|m4|1")
+
+        let old_win = zdt_window("2026-01-10T00:00:00Z", "2026-01-11T00:00:00Z")
+        let old_out = recap.collect_zed(zdt_cfg(db_path), old_win, recap.Trace.off())?
+        assert old_out.events.len() == 1
+        assert zdt_pstr(old_out.events[0], "session_id") == "33333333-3333-4333-8333-333333333333"
+        assert zdt_title_of(old_out.events[0]) == "Old zed prompt"
+
+        let none_win = zdt_window("2026-01-16T00:00:00Z", "2026-01-17T00:00:00Z")
+        let none_out = recap.collect_zed(zdt_cfg(db_path), none_win, recap.Trace.off())?
+        assert none_out.events.len() == 0
+        assert none_out.cursor is .None
+    }
+}
+
+test "zed missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("zed-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist.db")
+        let win = zdt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_zed(zdt_cfg(missing), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "zed: store not found ($missing)\n"
+    }
+}
+
+test "zed trace reports snapshot copy and counts" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("zed-trace")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "threads.db")
+        let fix = "tests/fixtures/agents/zed"
+        let modern = std.sys.Fs.read_text(std.path.join(fix, "thread_modern.json"))?
+        let legacy = std.sys.Fs.read_text(std.path.join(fix, "thread_legacy.json"))?
+        let old = std.sys.Fs.read_text(std.path.join(fix, "thread_old.json"))?
+        zdt_seed_db(db_path, modern, legacy, old)?
+        let win = zdt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+
+        let off = recap.collect_zed(zdt_cfg(db_path), win, recap.Trace.off())?
+        assert off.events.len() == 9
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        let out = recap.collect_zed(zdt_cfg(db_path), win, recap.Trace.on())?
+        assert out.events.len() == 9
+        let expected = "zed: db ${db_path} (snapshot copy mode)\nzed: ${db_path}: 3 thread(s), 3 parsed, 9 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "zed empty threads table reports no sessions" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("zed-empty")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "threads.db")
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL)")?
+        let win = zdt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_zed(zdt_cfg(db_path), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "zed: db ${db_path} (snapshot copy mode)\nzed: no sessions found (${db_path})\n"
+    }
+}

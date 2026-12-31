@@ -1,0 +1,23 @@
+[
+  {
+    "sessionId": "sess-continue-a",
+    "title": "Fix login bug",
+    "dateCreated": "2026-01-15T09:00:00Z",
+    "workspaceDirectory": "file:///Users/dev/my%20project",
+    "messageCount": 1
+  },
+  {
+    "sessionId": "sess-continue-b",
+    "title": "Doc tweak",
+    "dateCreated": "1768473000000",
+    "workspaceDirectory": "file:///Users/dev/project",
+    "messageCount": 1
+  },
+  {
+    "sessionId": "sess-continue-old",
+    "title": "Old session",
+    "dateCreated": "2026-01-10T08:00:00Z",
+    "workspaceDirectory": "/Users/dev/old",
+    "messageCount": 1
+  }
+]

@@ -1,0 +1,878 @@
+namespace recap
+
+// Zed agent thread collector.
+//
+// Default store: ~/Library/Application Support/Zed/threads/threads.db
+// The `threads` table holds one row per thread:
+//   id, summary, updated_at, data_type ('zstd' | 'json'), data,
+//   parent_id, folder_paths, folder_paths_order, created_at
+// (the last four are added by ALTER TABLE on newer installs, so columns are
+// probed before selecting). `data` is the thread JSON either raw or a zstd
+// frame. The DB is always snapshot-copied (plus -wal/-shm) into a temp dir
+// before opening with bsqlite; the source store is never opened or modified.
+//
+// Two blob generations are parsed:
+//   - 0.3.0 ACP: messages = [{"User":{content:[{"Text":...}]}} |
+//                            {"Agent":{content:[{"Text":...}|{"ToolUse":...}],
+//                                      tool_results:{id:{...}}}} | "Resume" ...]
+//   - 0.1/0.2 legacy: messages = [{role, segments:[{type:"text",text}],
+//                                  tool_uses:[], tool_results:[]}]
+// Threads carry no per-message timestamps; events inherit the thread's
+// created_at (falling back to updated_at).
+
+priv const ZD_SOURCE: str = "zed"
+priv const ZD_PROMPT_TITLE_MAX: u64 = 200
+priv const ZD_ASSISTANT_TITLE_MAX: u64 = 280
+priv const ZD_PATH_COMMAND_MAX: u64 = 120
+priv const ZD_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const ZD_SESSION_TITLE_MAX: u64 = 160
+priv const ZD_MAX_DECOMPRESS: u64 = 16_777_216
+
+priv struct ZdState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    now: str
+}
+
+priv struct ZdCtx {
+    session_id: str
+    session_title: str
+    cwd: Option<str>
+    folder_paths: str
+    parent_session_id: Option<str>
+    is_subagent: bool
+    file: str
+    message_index: u64
+    ts: std.time.Timestamp
+}
+
+/// Collect Zed agent threads within `[req.start, req.end)`.
+pub fn collect_zed(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let path = zd_db_path(cfg)
+    if !zd_is_file(path) {
+        tr.line(ZD_SOURCE, "store not found ($path)")
+        return recap.empty_outcome()
+    }
+
+    let tmp_res = try std.r#test.TempDir.with_prefix("recap-zed-")
+    let tmp = match tmp_res {
+        .Ok(t) => t
+        .Err(_) => {
+            tr.line(ZD_SOURCE, "store not found ($path)")
+            return recap.empty_outcome()
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let copy_res = try zd_copy_snapshot(path, dir)
+    let dest = match copy_res {
+        .Ok(d) => d
+        .Err(_) => {
+            tr.line(ZD_SOURCE, "store not found ($path)")
+            return recap.empty_outcome()
+        }
+    }
+
+    let opened = try { bsqlite.Database.open(dest)? }
+    let db = match opened {
+        .Ok(d) => d
+        .Err(_) => {
+            tr.line(ZD_SOURCE, "store not found ($path)")
+            return recap.empty_outcome()
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let probe = try { db.query("SELECT count(*) FROM sqlite_master")? }
+    match probe {
+        .Ok(_) => ()
+        .Err(_) => {
+            tr.line(ZD_SOURCE, "store not found ($path)")
+            return recap.empty_outcome()
+        }
+    }
+    tr.line(ZD_SOURCE, "db $path (snapshot copy mode)")
+
+    let cols = zd_table_columns(mut db, "threads")
+    if cols.len() == 0 || !cols.contains("id") || !cols.contains("data")
+        || !cols.contains("data_type") || !cols.contains("summary") || !cols.contains("updated_at") {
+        tr.line(ZD_SOURCE, "no sessions found ($path)")
+        return recap.empty_outcome()
+    }
+    let folder_expr = if cols.contains("folder_paths") { "COALESCE(folder_paths, '')" } else { "''" }
+    let parent_expr = if cols.contains("parent_id") { "COALESCE(parent_id, '')" } else { "''" }
+    let created_expr = if cols.contains("created_at") { "COALESCE(created_at, '')" } else { "''" }
+    let sql = "SELECT id, summary, updated_at, data_type, data, ${folder_expr}, ${parent_expr}, ${created_expr} FROM threads ORDER BY updated_at ASC, id ASC"
+    let rs_res = try { db.query(sql)? }
+    let rs = match rs_res {
+        .Ok(r) => r
+        .Err(_) => {
+            tr.line(ZD_SOURCE, "store not found ($path)")
+            return recap.empty_outcome()
+        }
+    }
+    let thread_count = rs.len()
+    if thread_count == 0 {
+        tr.line(ZD_SOURCE, "no sessions found ($path)")
+        return recap.empty_outcome()
+    }
+
+    let st = ZdState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+        now: recap.now_rfc3339(),
+    }
+    let parsed: u64 = 0
+    for i in 0..thread_count {
+        let thread_id = zd_cell_text(rs, i, 0)
+        if thread_id.trim().len() == 0 { continue }
+        let summary = zd_cell_text(rs, i, 1)
+        let updated_at = zd_cell_text(rs, i, 2)
+        let data_type = zd_cell_text(rs, i, 3)
+        let folder_paths = zd_cell_text(rs, i, 5)
+        let parent_id = zd_cell_text(rs, i, 6)
+        let created_at = zd_cell_text(rs, i, 7)
+        let json_opt = zd_decode_data(rs, i, data_type)
+        let .Some(json_text) = json_opt else {
+            if st.warnings.len() < 20 {
+                st.warnings.push("zed: skipped thread ${thread_id}: failed to decode ${data_type} data")
+            }
+            continue
+        }
+        let parsed_v = try { std.json.Value.parse(json_text.trim())? }
+        let .Ok(value) = parsed_v else {
+            if st.warnings.len() < 20 {
+                st.warnings.push("zed: skipped thread ${thread_id}: malformed thread JSON")
+            }
+            continue
+        }
+        if !value.is_object() {
+            if st.warnings.len() < 20 {
+                st.warnings.push("zed: skipped thread ${thread_id}: thread JSON is not an object")
+            }
+            continue
+        }
+        parsed += 1
+        let ts_text = if created_at.trim().len() > 0 {
+            created_at.clone()
+        } else if updated_at.trim().len() > 0 {
+            updated_at.clone()
+        } else if zd_str_opt(value, "updated_at") is .Some(uv) {
+            uv
+        } else {
+            recap.own_text("")
+        }
+        let ts_opt = recap.parse_rfc3339(ts_text)
+        let .Some(ts) = ts_opt else {
+            if st.warnings.len() < 20 {
+                st.warnings.push("zed: skipped thread ${thread_id}: invalid thread timestamp '${ts_text}'")
+            }
+            continue
+        }
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns {
+            continue
+        }
+        zd_process_thread(value, thread_id, summary, folder_paths, parent_id, path, ts, mut st)
+    }
+
+    zd_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = st.events.len()
+    tr.line(ZD_SOURCE, "$path: ${thread_count} thread(s), ${parsed} parsed, ${nevents} event(s) in window")
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths / snapshot copy / DB helpers
+// ---------------------------------------------------------------------------
+
+priv fn zd_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn zd_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn zd_db_path(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(p) {
+        let expanded = recap.expand_tilde(p)
+        if expanded.ends_with(".db") { return expanded }
+        if zd_is_dir(expanded) { return std.path.join(expanded, "threads.db") }
+        return std.path.join(expanded, "threads.db")
+    }
+    std.path.join(recap.home_dir(), "Library/Application Support/Zed/threads/threads.db")
+}
+
+priv fn zd_copy_snapshot(src: str, dest_dir: str) -> str needs { std.sys.Fs } fails { CollectorError } {
+    let dest = std.path.join(dest_dir, "threads.db")
+    let r = try std.sys.Fs.copy_file(src, dest)
+    match r {
+        .Ok(_) => ()
+        .Err(_) => fail CollectorError { message: "failed to copy zed database $src" }
+    }
+    let suffixes = ["-wal", "-shm"]
+    for suffix in suffixes {
+        let s = "${src}${suffix}"
+        if zd_is_file(s) {
+            let d = "${dest}${suffix}"
+            let rr = try std.sys.Fs.copy_file(s, d)
+            match rr {
+                .Ok(_) => ()
+                .Err(_) => fail CollectorError { message: "failed to copy $s into zed snapshot" }
+            }
+        }
+    }
+    dest
+}
+
+priv fn zd_table_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let sql = "PRAGMA table_info($table)"
+    let res = try { db.query(sql)? }
+    let .Ok(rs) = res else { return out }
+    for i in 0..rs.len() {
+        let .Some(cell) = rs.cell(i, 1) else { continue }
+        if cell.as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn zd_cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(cell) = rs.cell(row, col) else { return "" }
+    if cell.is_null() { return "" }
+    if cell.as_str() is .Some(s) { return s.clone() }
+    ""
+}
+
+priv fn zd_decode_data(rs: bsqlite.RowSet, row: u64, data_type: str) -> Option<str> {
+    let .Some(cell) = rs.cell(row, 4) else { return .None }
+    if cell.is_null() { return .None }
+    if data_type == "zstd" {
+        let .Some(blob) = cell.as_blob() else { return .None }
+        let dec = try { std.compress.zstd.decompress(blob, ZD_MAX_DECOMPRESS)? }
+        let .Ok(bytes) = dec else { return .None }
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+    if data_type == "json" {
+        if cell.as_blob() is .Some(blob2) {
+            return .Some(std.text.from_utf8_lossy(blob2))
+        }
+        if cell.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Generic helpers
+// ---------------------------------------------------------------------------
+
+priv fn zd_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(events[j - 1].started_at, events[j].started_at) is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn zd_field(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn zd_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn zd_nonempty_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = zd_str_opt(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn zd_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { b } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn zd_push_str(mut b: std.json.ObjectBuilder, key: str, value: str) {
+    b.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+priv fn zd_push_opt_str(mut b: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(s) {
+        zd_push_str(mut b, key, s)
+    } else {
+        b.push(key, std.json.Value.Null)
+    }
+}
+
+priv fn zd_push_bool(mut b: std.json.ObjectBuilder, key: str, value: bool) {
+    b.push(key, std.json.Value.Bool { value: value })
+}
+
+priv fn zd_push_u64(mut b: std.json.ObjectBuilder, key: str, value: u64) {
+    b.push(key, std.json.Value.from_u64(value))
+}
+
+priv fn zd_push_base(mut b: std.json.ObjectBuilder, ctx: ZdCtx) {
+    zd_push_opt_str(mut b, "cwd", ctx.cwd)
+    zd_push_str(mut b, "file", ctx.file)
+    zd_push_str(mut b, "folder_paths", ctx.folder_paths)
+    zd_push_bool(mut b, "is_subagent", ctx.is_subagent)
+    zd_push_u64(mut b, "message_index", ctx.message_index)
+    zd_push_opt_str(mut b, "parent_session_id", ctx.parent_session_id)
+    zd_push_str(mut b, "session_id", ctx.session_id)
+    zd_push_str(mut b, "session_title", ctx.session_title)
+}
+
+priv fn zd_payload_text(ctx: ZdCtx, text: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    zd_push_base(mut b, ctx)
+    zd_push_str(mut b, "text", text)
+    b.finish().encode()
+}
+
+priv fn zd_payload_tool_error(ctx: ZdCtx, tool: Option<str>, tool_use_id: Option<str>, error: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    zd_push_base(mut b, ctx)
+    zd_push_str(mut b, "error", error)
+    zd_push_opt_str(mut b, "tool", tool)
+    zd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn zd_payload_file(ctx: ZdCtx, tool: str, tool_use_id: Option<str>, file_path: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    zd_push_base(mut b, ctx)
+    zd_push_str(mut b, "file_path", file_path)
+    zd_push_str(mut b, "tool", tool)
+    zd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn zd_payload_command(ctx: ZdCtx, tool: str, tool_use_id: Option<str>, command: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    zd_push_base(mut b, ctx)
+    zd_push_str(mut b, "command", command)
+    zd_push_str(mut b, "tool", tool)
+    zd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn zd_payload_tool_call(ctx: ZdCtx, tool: str, tool_use_id: Option<str>, summary: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    zd_push_base(mut b, ctx)
+    zd_push_str(mut b, "summary", summary)
+    zd_push_str(mut b, "tool", tool)
+    zd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn zd_hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10i64 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10i64 }
+    else { -1i64 }
+}
+
+priv fn zd_decode_uri(raw: str) -> str {
+    let s = raw.trim()
+    if !s.starts_with("file://") { return recap.own_text(s) }
+    let body = recap.own_text(s[7..])
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == '%' && i + 2 < body.len() {
+            let hi = zd_hex_val(body.byte(i + 1))
+            let lo = zd_hex_val(body.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn zd_first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return recap.own_text(t) }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Thread / message parsing
+// ---------------------------------------------------------------------------
+
+priv fn zd_project_path(value: std.json.Value, folder_paths: str) -> Option<str> {
+    let first_folder = zd_first_line(folder_paths)
+    if first_folder.len() > 0 {
+        let decoded = zd_decode_uri(first_folder)
+        if decoded.trim().len() > 0 { return .Some(decoded) }
+    }
+    if value.get_view("initial_project_snapshot") is .Some(snap) {
+        if snap.get_view("worktree_snapshots") is .Some(worktrees) && worktrees.is_array() && worktrees.len() > 0 {
+            if worktrees.at_view(0) is .Some(wt) && wt.is_object() {
+                if zd_nonempty_str(wt, "worktree_path") is .Some(p) {
+                    let decoded = zd_decode_uri(p)
+                    if decoded.trim().len() > 0 { return .Some(decoded) }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn zd_process_thread(
+    value: std.json.Value,
+    thread_id: str,
+    summary: str,
+    folder_paths: str,
+    parent_id: str,
+    file: str,
+    ts: std.time.Timestamp,
+    mut st: ZdState,
+) {
+    let title_raw = if zd_nonempty_str(value, "title") is .Some(t0) {
+        t0
+    } else if zd_nonempty_str(value, "summary") is .Some(t1) {
+        t1
+    } else {
+        summary.clone()
+    }
+    let title = recap.clean_title(title_raw, ZD_SESSION_TITLE_MAX)
+    let cwd = zd_project_path(value, folder_paths)
+    let parent_opt: Option<str> = if parent_id.trim().len() > 0 {
+        .Some(recap.own_text(parent_id.trim()))
+    } else if value.get_view("subagent_context") is .Some(sub) {
+        if zd_nonempty_str(sub, "parent_thread_id") is .Some(pt) { .Some(pt) } else { Option.None }
+    } else {
+        Option.None
+    }
+    let is_subagent = parent_opt is .Some(_)
+    let .Some(messages) = zd_field(value, "messages") else { return }
+    if !messages.is_array() { return }
+    for idx in 0..messages.len() {
+        let msg = messages.at(idx) ?? continue
+        if !msg.is_object() { continue }
+        let ctx = ZdCtx {
+            session_id: thread_id.clone()
+            session_title: title.clone()
+            cwd: cwd.clone()
+            folder_paths: folder_paths.clone()
+            parent_session_id: parent_opt.clone()
+            is_subagent: is_subagent
+            file: file.clone()
+            message_index: idx
+            ts: ts
+        }
+        if msg.get_view("User") is .Some(user_obj) {
+            zd_process_modern_user(user_obj, ctx, mut st)
+        } else if msg.get_view("Agent") is .Some(agent_obj) {
+            zd_process_modern_agent(agent_obj, ctx, mut st)
+        } else if msg.get_view("Compaction") is .Some(_) {
+            continue
+        } else if zd_str_opt(msg, "role") is .Some(role) {
+            zd_process_legacy_message(role, msg, ctx, mut st)
+        }
+    }
+}
+
+priv fn zd_push_event(
+    mut st: ZdState,
+    ctx: ZdCtx,
+    block_idx: u64,
+    kind: str,
+    title: str,
+    payload_json: str,
+) {
+    let id_source = "${ZD_SOURCE}|${ctx.session_id}|m${ctx.message_index}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    st.events.push(Event {
+        id: id
+        source: recap.own_text(ZD_SOURCE)
+        kind: recap.own_text(kind)
+        started_at: recap.format_rfc3339(ctx.ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(title.clone())
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: st.now.clone()
+    })
+}
+
+priv fn zd_emit_prompt(text: str, block_idx: u64, ctx: ZdCtx, mut st: ZdState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, ZD_PROMPT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), ZD_PAYLOAD_TEXT_MAX)
+    let payload_json = zd_payload_text(ctx, body)
+    zd_push_event(mut st, ctx, block_idx, "prompt", title, payload_json)
+}
+
+priv fn zd_emit_assistant_text(text: str, block_idx: u64, ctx: ZdCtx, mut st: ZdState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, ZD_ASSISTANT_TITLE_MAX)
+    if title.len() == 0 { return }
+    let body = recap.truncate_chars(recap.redact_secrets(text), ZD_PAYLOAD_TEXT_MAX)
+    let payload_json = zd_payload_text(ctx, body)
+    zd_push_event(mut st, ctx, block_idx, "assistant_text", title, payload_json)
+}
+
+priv fn zd_input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+    if !input.is_object() { return .None }
+    for key in keys {
+        if zd_nonempty_str(input, key) is .Some(s) { return .Some(s) }
+    }
+    Option.None
+}
+
+priv fn zd_tool_use_input(tu: view std.json.Value) -> std.json.Value {
+    if tu.get_view("input") is .Some(inp) {
+        if inp.is_object() {
+            if inp.get_view("value") is .Some(val) && val.is_object() {
+                return val.to_owned()
+            }
+            return inp.to_owned()
+        }
+    }
+    if tu.get_view("raw_input") is .Some(raw) {
+        if raw.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if trimmed.starts_with("{") {
+                let parsed = try { std.json.Value.parse(trimmed)? }
+                if parsed is .Ok(v) { return v }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn zd_emit_tool_use(
+    mut st: ZdState,
+    ctx: ZdCtx,
+    block_idx: u64,
+    tu: view std.json.Value,
+) {
+    let name = zd_str_opt(tu, "name") ?? recap.own_text("tool")
+    let tool_use_id = zd_nonempty_str(tu, "id")
+    let input = zd_tool_use_input(tu)
+    let name_l = std.text.ascii_lower_str(name)
+
+    let is_read = name_l == "read" || name_l == "read_file" || name_l == "view_file"
+        || name_l == "read_file_range" || name_l == "read_file_tool"
+    let is_write = name_l == "edit" || name_l == "write" || name_l == "edit_file"
+        || name_l == "write_file" || name_l == "create_file" || name_l == "delete_file"
+        || name_l == "apply_patch" || name_l == "replace_file_content"
+        || name_l == "multi_replace_file_content" || name_l == "edit_existing_file"
+        || name_l == "create_new_file"
+    let is_command = name_l == "terminal" || name_l == "bash" || name_l == "shell"
+        || name_l == "shell_command" || name_l == "run_terminal_command" || name_l == "run_command"
+
+    if is_read {
+        let path = zd_input_str(input, ["file_path", "filepath", "path", "target_file", "filename"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), ZD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, ZD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, ZD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = zd_payload_file(ctx, name, tool_use_id, redacted)
+        zd_push_event(mut st, ctx, block_idx, "file_read", title, payload_json)
+        return
+    }
+    if is_write {
+        let path = zd_input_str(input, ["file_path", "filepath", "path", "target_file", "filename"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), ZD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, ZD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, ZD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = zd_payload_file(ctx, name, tool_use_id, redacted)
+        zd_push_event(mut st, ctx, block_idx, "file_write", title, payload_json)
+        return
+    }
+    if is_command {
+        let command = zd_input_str(input, ["command", "cmd"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(command), ZD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, ZD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, ZD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = zd_payload_command(ctx, name, tool_use_id, redacted)
+        zd_push_event(mut st, ctx, block_idx, "command", title, payload_json)
+        return
+    }
+
+    let serialized = input.encode()
+    let redacted = recap.truncate_chars(recap.redact_secrets(serialized), ZD_PAYLOAD_TEXT_MAX)
+    let summary = recap.clean_title(redacted, ZD_PATH_COMMAND_MAX)
+    let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+        recap.clean_title(name, ZD_PATH_COMMAND_MAX)
+    } else {
+        recap.clean_title("$name $summary", ZD_PATH_COMMAND_MAX)
+    }
+    let payload_json = zd_payload_tool_call(ctx, name, tool_use_id, redacted)
+    zd_push_event(mut st, ctx, block_idx, "tool_call", title, payload_json)
+}
+
+priv fn zd_result_content_text(result: view std.json.Value) -> str {
+    if result.get_view("content") is .Some(content) {
+        if content.as_str() is .Some(s) {
+            if s.trim().len() > 0 { return s.clone() }
+        }
+        if content.is_array() {
+            let out = ""
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(s2) {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(s2)
+                    } else if item.is_object() {
+                        if item.get_view("Text") is .Some(tv) && tv.as_str() is .Some(t) {
+                            if out.len() > 0 { out.push("\n") }
+                            out.push(t)
+                        } else if item.get_view("text") is .Some(tv2) && tv2.as_str() is .Some(t2) {
+                            if out.len() > 0 { out.push("\n") }
+                            out.push(t2)
+                        }
+                    }
+                }
+            }
+            if out.trim().len() > 0 { return out }
+        }
+    }
+    if result.get_view("output") is .Some(o) && !o.is_null() {
+        if o.as_str() is .Some(os) {
+            if os.trim().len() > 0 { return os.clone() }
+        } else {
+            return o.to_owned().encode()
+        }
+    }
+    recap.own_text("tool failed")
+}
+
+priv fn zd_emit_tool_result(
+    mut st: ZdState,
+    ctx: ZdCtx,
+    block_idx: u64,
+    result: view std.json.Value,
+) {
+    if !result.is_object() { return }
+    if !zd_bool_or(result, "is_error", false) { return }
+    let tool = zd_nonempty_str(result, "tool_name")
+    let tool_use_id = zd_nonempty_str(result, "tool_use_id")
+    let raw = zd_result_content_text(result)
+    let truncated = recap.truncate_chars(recap.redact_secrets(raw), ZD_PAYLOAD_TEXT_MAX)
+    let first = recap.clean_title(zd_first_line(truncated), ZD_PATH_COMMAND_MAX)
+    let tool_label = tool ?? recap.own_text("tool")
+    let title = if first.len() == 0 {
+        recap.clean_title("$tool_label failed", ZD_PATH_COMMAND_MAX)
+    } else {
+        first
+    }
+    let payload_json = zd_payload_tool_error(ctx, tool, tool_use_id, truncated)
+    zd_push_event(mut st, ctx, block_idx, "tool_error", title, payload_json)
+}
+
+priv fn zd_process_tool_results(
+    mut st: ZdState,
+    ctx: ZdCtx,
+    results: std.json.Value,
+    base_idx: u64,
+) {
+    if results.is_array() {
+        for i in 0..results.len() {
+            let r = results.at(i) ?? continue
+            if r.is_object() {
+                zd_emit_tool_result(mut st, ctx, base_idx + i, r)
+            }
+        }
+        return
+    }
+    if results.is_object() {
+        match results {
+            .Object { keys, values } => {
+                let ks = std.buf.view_of(keys)
+                let vs = std.buf.view_of(values)
+                for i in 0..ks.len() {
+                    if vs[i].is_object() {
+                        zd_emit_tool_result(mut st, ctx, base_idx + i, vs[i])
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modern 0.3.0 ACP message shapes
+// ---------------------------------------------------------------------------
+
+priv fn zd_process_modern_user(user_obj: view std.json.Value, ctx: ZdCtx, mut st: ZdState) {
+    if user_obj.get_view("content") is .Some(content) {
+        if content.as_str() is .Some(s) {
+            zd_emit_prompt(s, 0, ctx, mut st)
+        } else if content.is_array() {
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(block) {
+                    if block.as_str() is .Some(s2) {
+                        zd_emit_prompt(s2, i, ctx, mut st)
+                    } else if block.is_object() {
+                        if block.get_view("Text") is .Some(tv) {
+                            if tv.as_str() is .Some(t) {
+                                zd_emit_prompt(t, i, ctx, mut st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn zd_process_modern_agent(agent_obj: view std.json.Value, ctx: ZdCtx, mut st: ZdState) {
+    let content_len: u64 = if agent_obj.get_view("content") is .Some(c) {
+        if c.is_array() {
+            c.len()
+        } else if c.is_str() {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    if agent_obj.get_view("content") is .Some(content) {
+        if content.as_str() is .Some(s) {
+            zd_emit_assistant_text(s, 0, ctx, mut st)
+        } else if content.is_array() {
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(block) {
+                    if block.as_str() is .Some(s2) {
+                        zd_emit_assistant_text(s2, i, ctx, mut st)
+                    } else if block.is_object() {
+                        if block.get_view("Text") is .Some(tv) {
+                            if tv.as_str() is .Some(t) {
+                                zd_emit_assistant_text(t, i, ctx, mut st)
+                            }
+                        } else if block.get_view("ToolUse") is .Some(tu) {
+                            zd_emit_tool_use(mut st, ctx, i, tu)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if agent_obj.get_view("tool_results") is .Some(trs) {
+        let owned = trs.to_owned()
+        zd_process_tool_results(mut st, ctx, owned, content_len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 0.1.0 / 0.2.0 message shapes
+// ---------------------------------------------------------------------------
+
+priv fn zd_legacy_role(role: str) -> str {
+    if role == "user" { "user" } else if role == "assistant" { "assistant" } else { "" }
+}
+
+priv fn zd_process_legacy_message(role_raw: str, msg: std.json.Value, ctx: ZdCtx, mut st: ZdState) {
+    let role = zd_legacy_role(role_raw)
+    if role.len() == 0 { return }
+    let seg_len: u64 = if msg.get_view("segments") is .Some(seg) && seg.is_array() { seg.len() } else { 0 }
+    if msg.get_view("segments") is .Some(segments) && segments.is_array() {
+        for i in 0..segments.len() {
+            let seg = segments.at(i) ?? continue
+            if seg.is_object() {
+                let stype = zd_str_opt(seg, "type") ?? ""
+                if stype == "text" {
+                    if zd_str_opt(seg, "text") is .Some(text) {
+                        if role == "user" {
+                            zd_emit_prompt(text, i, ctx, mut st)
+                        } else {
+                            zd_emit_assistant_text(text, i, ctx, mut st)
+                        }
+                    }
+                }
+            }
+        }
+    } else if zd_str_opt(msg, "text") is .Some(t) {
+        if role == "user" {
+            zd_emit_prompt(t, 0, ctx, mut st)
+        } else {
+            zd_emit_assistant_text(t, 0, ctx, mut st)
+        }
+    }
+    let tool_base = seg_len
+    let tool_uses_len: u64 = 0
+    if msg.get_view("tool_uses") is .Some(tool_uses) && tool_uses.is_array() {
+        for i in 0..tool_uses.len() {
+            let tu = tool_uses.at(i) ?? continue
+            if tu.is_object() {
+                zd_emit_tool_use(mut st, ctx, tool_base + i, tu)
+            }
+        }
+        tool_uses_len = tool_uses.len()
+    }
+    let result_base = tool_base + tool_uses_len
+    if msg.get_view("tool_results") is .Some(results) {
+        let owned = results.to_owned()
+        zd_process_tool_results(mut st, ctx, owned, result_base)
+    }
+}

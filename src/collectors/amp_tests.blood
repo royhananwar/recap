@@ -1,0 +1,146 @@
+namespace recap
+
+priv fn att_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn att_window(start: str, end: str) -> CollectRequest {
+    let s = recap.parse_rfc3339(start) ?? std.time.Timestamp { ns: 0i64 }
+    let e = recap.parse_rfc3339(end) ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: s, end: e }
+}
+
+priv fn att_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn att_pstr(ev: Event, key: str) -> str {
+    let p = att_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn att_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn att_evt_id(source: str) -> str {
+    let h = recap.sha256_hex(source)
+    let short = h[..16].clone()
+    "evt_$short"
+}
+
+priv fn att_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+test "amp fixture parses thread messages timestamps tools and window" {
+    provide { std.sys.Host } {
+        let root = "tests/fixtures/agents/amp/threads"
+        let sid = "T-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001"
+        let win = att_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_amp(att_cfg(root), win, recap.Trace.off())?
+        assert out.events.len() == 5
+        assert out.warnings.len() == 0
+        assert out.cursor is .Some(c) && c == "2026-01-15T09:01:10Z"
+        for ev in out.events {
+            assert ev.source == "amp"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert att_pstr(ev, "session_id") == sid
+            assert att_pstr(ev, "cwd") == "/Users/dev/my project"
+            assert att_pstr(ev, "git_branch") == "main"
+            assert att_pstr(ev, "session_title") == "Fix the off-by-one"
+        }
+
+        let prompts = att_kind(out.events, "prompt")
+        assert prompts.len() == 1
+        assert att_title_of(prompts[0]) == "fix the loop bound"
+        assert att_pstr(prompts[0], "text") == "fix the loop bound"
+        assert prompts[0].started_at == "2026-01-15T09:01:00Z"
+        assert prompts[0].id == att_evt_id("amp|${sid}|m0|0")
+
+        let texts = att_kind(out.events, "assistant_text")
+        assert texts.len() == 2
+        assert att_title_of(texts[0]) == "I'll run the tests first."
+        assert texts[0].started_at == "2026-01-15T09:01:05Z"
+        assert texts[0].id == att_evt_id("amp|${sid}|m1|0")
+        assert att_title_of(texts[1]) == "The test run failed; fixing the bound."
+        assert texts[1].started_at == "2026-01-15T09:01:10Z"
+        assert texts[1].id == att_evt_id("amp|${sid}|m3|0")
+
+        let cmds = att_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert att_title_of(cmds[0]) == "cargo test"
+        assert att_pstr(cmds[0], "command") == "cargo test"
+        assert att_pstr(cmds[0], "tool") == "Bash"
+        assert cmds[0].id == att_evt_id("amp|${sid}|m1|1")
+
+        let errs = att_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert att_title_of(errs[0]) == "command failed with token [REDACTED]"
+        assert att_pstr(errs[0], "tool") == "Bash"
+        assert att_pstr(errs[0], "error").contains("[REDACTED]")
+        assert !errs[0].payload_json.contains("sk-test1234567890abcdefghijklmnop")
+        assert errs[0].started_at == "2026-01-15T09:01:05Z"
+        assert errs[0].id == att_evt_id("amp|${sid}|m2|0")
+
+        let old = att_window("2026-01-10T00:00:00Z", "2026-01-11T00:00:00Z")
+        let old_out = recap.collect_amp(att_cfg(root), old, recap.Trace.off())?
+        assert old_out.events.len() == 1
+        assert att_pstr(old_out.events[0], "session_id") == "T-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002"
+        assert att_title_of(old_out.events[0]) == "old prompt"
+
+        let none = att_window("2026-01-16T00:00:00Z", "2026-01-17T00:00:00Z")
+        let none_out = recap.collect_amp(att_cfg(root), none, recap.Trace.off())?
+        assert none_out.events.len() == 0
+        assert none_out.cursor is .None
+    }
+}
+
+test "amp missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("am-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        let win = att_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_amp(att_cfg(missing), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "amp: store not found ($missing)\n"
+    }
+}
+
+test "amp empty root reports no sessions" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("am-empty")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let win = att_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_amp(att_cfg(dir), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "amp: no sessions found ($dir)\n"
+    }
+}
+
+test "amp trace reports counts and is off by default" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = "tests/fixtures/agents/amp/threads"
+        let win = att_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let off = recap.collect_amp(att_cfg(root), win, recap.Trace.off())?
+        assert off.events.len() == 5
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = recap.collect_amp(att_cfg(root), win, recap.Trace.on())?
+        assert out.events.len() == 5
+        let expected = "amp: ${root}: 2 thread file(s), 2 parsed, 5 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}

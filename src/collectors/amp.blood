@@ -1,0 +1,739 @@
+namespace recap
+
+// Amp collector (~/.local/share/amp/threads/T-*.json).
+//
+// One pretty-printed JSON document per thread:
+//   {v, id, created (epoch ms), title, env.initial.trees[{uri, repository.ref}],
+//    messages:[{role, messageId, meta.sentAt (ms), usage.timestamp (RFC3339),
+//               content:[{type:"text"|"thinking"|"tool_use"|"tool_result"|"image", ...}]}]}
+//
+// Timestamps are sparse: user prompts carry `meta.sentAt`, newer assistant
+// turns carry `usage.timestamp`, and other messages inherit the last seen
+// timestamp (falling back to `created`). Message content follows the
+// Anthropic block convention (tool_use on assistant, tool_result on the next
+// user message). Current server-authoritative Amp CLIs no longer write this
+// legacy directory; it is read when present and never modified.
+
+priv const AM_SOURCE: str = "amp"
+priv const AM_PROMPT_TITLE_MAX: u64 = 200
+priv const AM_ASSISTANT_TITLE_MAX: u64 = 280
+priv const AM_PATH_COMMAND_MAX: u64 = 120
+priv const AM_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const AM_SESSION_TITLE_MAX: u64 = 160
+
+priv struct AmState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    now: str
+}
+
+priv struct AmCtx {
+    session_id: str
+    session_title: str
+    cwd: Option<str>
+    git_branch: Option<str>
+    file: str
+    is_subagent: bool
+    message_index: u64
+    message_key: str
+    ts: std.time.Timestamp
+}
+
+/// Collect Amp threads within `[req.start, req.end)`.
+pub fn collect_amp(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = am_root(cfg)
+    if !am_is_dir(root) {
+        tr.line(AM_SOURCE, "store not found ($root)")
+        return recap.empty_outcome()
+    }
+    let listing = try std.sys.Fs.list(root)
+    let files = Vec.new<str>()
+    match listing {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind is .File && e.name.ends_with(".json") && e.name.len() > 5 {
+                    files.push(std.path.join(root, e.name))
+                }
+            }
+        }
+        .Err(_) => {
+            tr.line(AM_SOURCE, "store not found ($root)")
+            return recap.empty_outcome()
+        }
+    }
+    am_sort_strs(mut files)
+    if files.len() == 0 {
+        tr.line(AM_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    let st = AmState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+        now: recap.now_rfc3339(),
+    }
+    let parsed: u64 = 0
+    for path in files {
+        if am_process_file(path, req, mut st) {
+            parsed += 1
+        }
+    }
+    if parsed == 0 {
+        tr.line(AM_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    am_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nfiles = files.len()
+    let nevents = st.events.len()
+    let msg = "$root: ${nfiles} thread file(s), ${parsed} parsed, ${nevents} event(s) in window"
+    tr.line(AM_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths / generic helpers
+// ---------------------------------------------------------------------------
+
+priv fn am_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    if std.sys.Env.var("AMP_THREADS_DIR") is .Some(dir) {
+        let t = dir.trim()
+        if t.len() > 0 { return recap.expand_tilde(t) }
+    }
+    if std.sys.Env.var("AMP_HOME") is .Some(home) {
+        let t = home.trim()
+        if t.len() > 0 { return std.path.join(recap.expand_tilde(t), "threads") }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if t.len() > 0 { return std.path.join(recap.expand_tilde(t), "amp/threads") }
+    }
+    std.path.join(recap.home_dir(), ".local/share/amp/threads")
+}
+
+priv fn am_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn am_file_stem(path: str) -> str {
+    let name = recap.basename(path)
+    if name.ends_with(".json") && name.len() > 5 {
+        return name[..name.len() - 5].clone()
+    }
+    name
+}
+
+priv fn am_sort_strs(mut xs: Vec<str>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(xs[j - 1], xs[j]) is .Less | .Equal { break }
+            xs.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn am_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(events[j - 1].started_at, events[j].started_at) is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn am_field(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn am_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn am_nonempty_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = am_str_opt(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn am_push_str(mut b: std.json.ObjectBuilder, key: str, value: str) {
+    b.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+priv fn am_push_opt_str(mut b: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(s) {
+        am_push_str(mut b, key, s)
+    } else {
+        b.push(key, std.json.Value.Null)
+    }
+}
+
+priv fn am_push_bool(mut b: std.json.ObjectBuilder, key: str, value: bool) {
+    b.push(key, std.json.Value.Bool { value: value })
+}
+
+priv fn am_push_u64(mut b: std.json.ObjectBuilder, key: str, value: u64) {
+    b.push(key, std.json.Value.from_u64(value))
+}
+
+priv fn am_push_base(mut b: std.json.ObjectBuilder, ctx: AmCtx) {
+    am_push_opt_str(mut b, "cwd", ctx.cwd)
+    am_push_str(mut b, "file", ctx.file)
+    am_push_opt_str(mut b, "git_branch", ctx.git_branch)
+    am_push_bool(mut b, "is_subagent", ctx.is_subagent)
+    am_push_str(mut b, "message_key", ctx.message_key)
+    am_push_u64(mut b, "message_index", ctx.message_index)
+    am_push_str(mut b, "session_id", ctx.session_id)
+    am_push_str(mut b, "session_title", ctx.session_title)
+}
+
+priv fn am_payload_text(ctx: AmCtx, text: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    am_push_base(mut b, ctx)
+    am_push_str(mut b, "text", text)
+    b.finish().encode()
+}
+
+priv fn am_payload_tool_error(ctx: AmCtx, tool: Option<str>, tool_use_id: Option<str>, error: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    am_push_base(mut b, ctx)
+    am_push_str(mut b, "error", error)
+    am_push_opt_str(mut b, "tool", tool)
+    am_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn am_payload_file(ctx: AmCtx, tool: str, tool_use_id: Option<str>, file_path: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    am_push_base(mut b, ctx)
+    am_push_str(mut b, "file_path", file_path)
+    am_push_str(mut b, "tool", tool)
+    am_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn am_payload_command(ctx: AmCtx, tool: str, tool_use_id: Option<str>, command: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    am_push_base(mut b, ctx)
+    am_push_str(mut b, "command", command)
+    am_push_str(mut b, "tool", tool)
+    am_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn am_payload_tool_call(ctx: AmCtx, tool: str, tool_use_id: Option<str>, summary: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    am_push_base(mut b, ctx)
+    am_push_str(mut b, "summary", summary)
+    am_push_str(mut b, "tool", tool)
+    am_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Dates / workspace URI decoding
+// ---------------------------------------------------------------------------
+
+priv fn am_ms_to_ts(ms: i64) -> Option<std.time.Timestamp> {
+    if ms <= 0 || ms > 9_223_372_036_854i64 { return .None }
+    .Some(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn am_parse_date_str(raw: str) -> Option<std.time.Timestamp> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    let first = s.byte(0)
+    if first >= '0' && first <= '9' && !s.contains("-") {
+        let n: i64 = 0
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c < '0' || c > '9' { return .None }
+            if n > 900_000_000_000i64 { return .None }
+            n = n * 10i64 + (c - '0').to_i64()
+        }
+        return am_ms_to_ts(n)
+    }
+    recap.parse_rfc3339(s)
+}
+
+priv fn am_parse_date_value(v: view std.json.Value) -> Option<std.time.Timestamp> {
+    if v.as_str() is .Some(s) { return am_parse_date_str(s) }
+    if v.as_u64() is .Some(n) {
+        if n <= 9_223_372_036_854u64 { return am_ms_to_ts(n.to_i64()) }
+    }
+    if v.as_i64() is .Some(i) { return am_ms_to_ts(i) }
+    .None
+}
+
+priv fn am_hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10i64 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10i64 }
+    else { -1i64 }
+}
+
+priv fn am_decode_uri(raw: str) -> str {
+    let s = raw.trim()
+    if !s.starts_with("file://") { return recap.own_text(s) }
+    let body = recap.own_text(s[7..])
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == '%' && i + 2 < body.len() {
+            let hi = am_hex_val(body.byte(i + 1))
+            let lo = am_hex_val(body.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn am_strip_ref_heads(ref_name: str) -> str {
+    let s = ref_name.trim()
+    if s.starts_with("refs/heads/") { return recap.own_text(s[11..]) }
+    recap.own_text(s)
+}
+
+// ---------------------------------------------------------------------------
+// Thread parsing
+// ---------------------------------------------------------------------------
+
+priv fn am_message_id_key(msg: view std.json.Value, idx: u64) -> str {
+    if msg.get_view("messageId") is .Some(mv) {
+        if mv.as_u64() is .Some(n) { return "m${n}" }
+        if mv.as_str() is .Some(s) {
+            let t = s.trim()
+            if t.len() > 0 { return "m${t}" }
+        }
+    }
+    "m${idx}"
+}
+
+priv fn am_message_ts(msg: view std.json.Value) -> Option<std.time.Timestamp> {
+    if msg.get_view("meta") is .Some(meta) {
+        if meta.get_view("sentAt") is .Some(sv) {
+            if am_parse_date_value(sv) is .Some(t) { return .Some(t) }
+        }
+    }
+    if msg.get_view("usage") is .Some(usage) {
+        if usage.get_view("timestamp") is .Some(tv) {
+            if am_parse_date_value(tv) is .Some(t) { return .Some(t) }
+        }
+    }
+    if msg.get_view("timestamp") is .Some(tv2) {
+        if am_parse_date_value(tv2) is .Some(t2) { return .Some(t2) }
+    }
+    .None
+}
+
+priv fn am_thread_created(value: view std.json.Value, path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    if value.get_view("created") is .Some(cv) {
+        if am_parse_date_value(cv) is .Some(t) { return .Some(t) }
+    }
+    if value.get_view("createdAt") is .Some(cv2) {
+        if am_parse_date_value(cv2) is .Some(t2) { return .Some(t2) }
+    }
+    let meta_r = try std.sys.Fs.stat(path)
+    match meta_r {
+        .Ok(meta) => .Some(std.time.Timestamp { ns: meta.modified.ns })
+        .Err(_) => .None
+    }
+}
+
+priv fn am_tree_cwd(value: view std.json.Value) -> (Option<str>, Option<str>) {
+    if value.get_view("env") is .Some(env) {
+        if env.get_view("initial") is .Some(initial) {
+            if initial.get_view("trees") is .Some(trees) && trees.is_array() && trees.len() > 0 {
+                if trees.at_view(0) is .Some(tree) && tree.is_object() {
+                    let cwd: Option<str> = .None
+                    if am_nonempty_str(tree, "uri") is .Some(uri) {
+                        let decoded = am_decode_uri(uri)
+                        if decoded.trim().len() > 0 { cwd = .Some(decoded) }
+                    } else if am_nonempty_str(tree, "path") is .Some(p) {
+                        cwd = .Some(recap.own_text(p.trim()))
+                    }
+                    let branch: Option<str> = .None
+                    if tree.get_view("repository") is .Some(repo) {
+                        if am_nonempty_str(repo, "ref") is .Some(ref_name) {
+                            branch = .Some(am_strip_ref_heads(ref_name))
+                        }
+                    }
+                    return (cwd, branch)
+                }
+            }
+        }
+    }
+    (Option.None, Option.None)
+}
+
+priv fn am_process_file(path: str, req: CollectRequest, mut st: AmState) -> bool needs { std.sys.Fs } {
+    let read_r = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_r else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("amp: failed to read thread file $path")
+        }
+        return false
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text.trim())? }
+    let .Ok(value) = parsed else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("amp: skipped malformed thread file $path")
+        }
+        return false
+    }
+    if !value.is_object() { return false }
+    let .Some(messages) = am_field(value, "messages") else { return false }
+    if !messages.is_array() { return false }
+    let session_id = am_nonempty_str(value, "id") ?? am_file_stem(path)
+    let raw_title = am_str_opt(value, "title") ?? ""
+    let title = recap.clean_title(raw_title, AM_SESSION_TITLE_MAX)
+    let tree_pair = am_tree_cwd(value)
+    let cwd = tree_pair.0
+    let branch = tree_pair.1
+    let created_opt = am_thread_created(value, path)
+    let is_subagent = am_nonempty_str(value, "parentThreadId") is .Some(_) || am_nonempty_str(value, "parent_id") is .Some(_)
+
+    let last_ts: Option<std.time.Timestamp> = created_opt
+    let tool_names = Vec.new<(str, str)>()
+    for idx in 0..messages.len() {
+        let msg = messages.at(idx) ?? continue
+        if !msg.is_object() { continue }
+        let role = am_str_opt(msg, "role") ?? ""
+        let explicit = am_message_ts(msg)
+        let effective: Option<std.time.Timestamp> = match explicit {
+            .Some(t) => .Some(t),
+            .None => last_ts,
+        }
+        let .Some(ts) = effective else { continue }
+        last_ts = .Some(ts)
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
+        let msg_key = am_message_id_key(msg, idx)
+        let ctx = AmCtx {
+            session_id: session_id.clone()
+            session_title: title.clone()
+            cwd: cwd.clone()
+            git_branch: branch.clone()
+            file: path.clone()
+            is_subagent: is_subagent
+            message_index: idx
+            message_key: msg_key
+            ts: ts
+        }
+        let content = am_field(msg, "content") ?? std.json.Value.Null
+        am_process_message(role, content, ctx, mut tool_names, mut st)
+    }
+    true
+}
+
+priv fn am_push_event(
+    mut st: AmState,
+    ctx: AmCtx,
+    block_idx: u64,
+    kind: str,
+    title: str,
+    payload_json: str,
+) {
+    let id_source = "${AM_SOURCE}|${ctx.session_id}|${ctx.message_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    st.events.push(Event {
+        id: id
+        source: recap.own_text(AM_SOURCE)
+        kind: recap.own_text(kind)
+        started_at: recap.format_rfc3339(ctx.ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(title.clone())
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: st.now.clone()
+    })
+}
+
+priv fn am_emit_prompt(text: str, block_idx: u64, ctx: AmCtx, mut st: AmState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, AM_PROMPT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), AM_PAYLOAD_TEXT_MAX)
+    let payload_json = am_payload_text(ctx, body)
+    am_push_event(mut st, ctx, block_idx, "prompt", title, payload_json)
+}
+
+priv fn am_emit_assistant_text(text: str, block_idx: u64, ctx: AmCtx, mut st: AmState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, AM_ASSISTANT_TITLE_MAX)
+    if title.len() == 0 { return }
+    let body = recap.truncate_chars(recap.redact_secrets(text), AM_PAYLOAD_TEXT_MAX)
+    let payload_json = am_payload_text(ctx, body)
+    am_push_event(mut st, ctx, block_idx, "assistant_text", title, payload_json)
+}
+
+priv fn am_first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return recap.own_text(t) }
+    }
+    ""
+}
+
+priv fn am_input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+    if !input.is_object() { return .None }
+    for key in keys {
+        if am_nonempty_str(input, key) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn am_first_nonempty(v: view std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if am_nonempty_str(v, key) is .Some(s) { return .Some(s) }
+    }
+    Option.None
+}
+
+priv fn am_tool_name_lookup(tools: Vec<(str, str)>, id: str) -> Option<str> {
+    for i in 0..tools.len() {
+        if tools[i].0 == id { return .Some(tools[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn am_record_tool(mut tools: Vec<(str, str)>, id: Option<str>, name: str) {
+    if id is .Some(tid) {
+        if tid.trim().len() > 0 {
+            tools.push((tid.clone(), name.clone()))
+        }
+    }
+}
+
+priv fn am_emit_tool_use(
+    mut st: AmState,
+    ctx: AmCtx,
+    block_idx: u64,
+    block: std.json.Value,
+    mut tools: Vec<(str, str)>,
+) {
+    let name = am_str_opt(block, "name") ?? recap.own_text("tool")
+    let input = am_field(block, "input") ?? std.json.Value.Null
+    let tool_use_id = am_nonempty_str(block, "id")
+    am_record_tool(mut tools, tool_use_id, name)
+    let name_l = std.text.ascii_lower_str(name)
+
+    let is_read = name_l == "read" || name_l == "read_file" || name_l == "view_file" || name_l == "read_file_range"
+    let is_write = name_l == "edit_file" || name_l == "create_file" || name_l == "write_file"
+        || name_l == "edit" || name_l == "write" || name_l == "multi_edit"
+        || name_l == "apply_patch" || name_l == "delete_file"
+        || name_l == "replace_file_content" || name_l == "multi_replace_file_content"
+        || name_l == "edit_existing_file" || name_l == "create_new_file"
+    let is_command = name_l == "bash" || name_l == "shell_command" || name_l == "shell"
+        || name_l == "run_terminal_command" || name_l == "terminal"
+
+    if is_read {
+        let path = am_input_str(input, ["file_path", "filepath", "path", "target_file"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), AM_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, AM_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, AM_PATH_COMMAND_MAX) } else { t }
+        let payload_json = am_payload_file(ctx, name, tool_use_id, redacted)
+        am_push_event(mut st, ctx, block_idx, "file_read", title, payload_json)
+        return
+    }
+    if is_write {
+        let path = am_input_str(input, ["file_path", "filepath", "path", "target_file"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), AM_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, AM_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, AM_PATH_COMMAND_MAX) } else { t }
+        let payload_json = am_payload_file(ctx, name, tool_use_id, redacted)
+        am_push_event(mut st, ctx, block_idx, "file_write", title, payload_json)
+        return
+    }
+    if is_command {
+        let command = am_input_str(input, ["command", "cmd"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(command), AM_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, AM_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, AM_PATH_COMMAND_MAX) } else { t }
+        let payload_json = am_payload_command(ctx, name, tool_use_id, redacted)
+        am_push_event(mut st, ctx, block_idx, "command", title, payload_json)
+        return
+    }
+
+    let serialized = input.encode()
+    let redacted = recap.truncate_chars(recap.redact_secrets(serialized), AM_PAYLOAD_TEXT_MAX)
+    let summary = recap.clean_title(redacted, AM_PATH_COMMAND_MAX)
+    let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+        recap.clean_title(name, AM_PATH_COMMAND_MAX)
+    } else {
+        recap.clean_title("$name $summary", AM_PATH_COMMAND_MAX)
+    }
+    let payload_json = am_payload_tool_call(ctx, name, tool_use_id, redacted)
+    am_push_event(mut st, ctx, block_idx, "tool_call", title, payload_json)
+}
+
+priv fn am_tool_result_error_text(block: std.json.Value) -> str {
+    let .Some(run) = am_field(block, "run") else { return recap.own_text("tool failed") }
+    if run.get_view("error") is .Some(err) {
+        if err.as_str() is .Some(s) {
+            if s.trim().len() > 0 { return s.clone() }
+        } else if !err.is_null() {
+            return err.to_owned().encode()
+        }
+    }
+    if run.get_view("result") is .Some(res) {
+        if res.as_str() is .Some(s2) {
+            if s2.trim().len() > 0 { return s2.clone() }
+        } else if res.is_object() {
+            if am_str_opt(res, "output") is .Some(out) {
+                if out.trim().len() > 0 { return out }
+            }
+            return res.to_owned().encode()
+        } else if !res.is_null() {
+            return res.to_owned().encode()
+        }
+    }
+    if run.get_view("reason") is .Some(reason) {
+        if reason.as_str() is .Some(s3) {
+            if s3.trim().len() > 0 { return s3.clone() }
+        }
+    }
+    recap.own_text("tool failed")
+}
+
+priv fn am_process_tool_result(
+    mut st: AmState,
+    ctx: AmCtx,
+    block_idx: u64,
+    block: std.json.Value,
+    tools: Vec<(str, str)>,
+) {
+    let .Some(run) = am_field(block, "run") else { return }
+    let status = am_str_opt(run, "status") ?? ""
+    let is_error = status == "error" || status == "cancelled" || status == "canceled" || status == "rejected-by-user" || status == "failed"
+    if !is_error { return }
+    let tool_use_id = am_first_nonempty(block, ["toolUseID", "tool_use_id", "toolUseId"])
+    let tool: Option<str> = if tool_use_id is .Some(tid) {
+        am_tool_name_lookup(tools, tid)
+    } else {
+        Option.None
+    }
+    let raw = am_tool_result_error_text(block)
+    let truncated = recap.truncate_chars(recap.redact_secrets(raw), AM_PAYLOAD_TEXT_MAX)
+    let first = recap.clean_title(am_first_line(truncated), AM_PATH_COMMAND_MAX)
+    let tool_label = tool ?? "tool"
+    let title = if first.len() == 0 { recap.clean_title("$tool_label failed", AM_PATH_COMMAND_MAX) } else { first }
+    let payload_json = am_payload_tool_error(ctx, tool, tool_use_id, truncated)
+    am_push_event(mut st, ctx, block_idx, "tool_error", title, payload_json)
+}
+
+priv fn am_process_block(
+    role: str,
+    block: std.json.Value,
+    block_idx: u64,
+    ctx: AmCtx,
+    mut tools: Vec<(str, str)>,
+    mut st: AmState,
+) {
+    if block.as_str() is .Some(text) {
+        if role == "user" { am_emit_prompt(text, block_idx, ctx, mut st) }
+        else if role == "assistant" { am_emit_assistant_text(text, block_idx, ctx, mut st) }
+        return
+    }
+    if !block.is_object() { return }
+    let btype = am_str_opt(block, "type") ?? ""
+    if role == "user" {
+        if btype == "text" {
+            if am_str_opt(block, "text") is .Some(text) {
+                am_emit_prompt(text, block_idx, ctx, mut st)
+            }
+        } else if btype == "tool_result" {
+            am_process_tool_result(mut st, ctx, block_idx, block, tools)
+        }
+    } else if role == "assistant" {
+        if btype == "text" {
+            if am_str_opt(block, "text") is .Some(text) {
+                am_emit_assistant_text(text, block_idx, ctx, mut st)
+            }
+        } else if btype == "tool_use" {
+            am_emit_tool_use(mut st, ctx, block_idx, block, mut tools)
+        }
+    }
+}
+
+priv fn am_process_message(
+    role: str,
+    content: std.json.Value,
+    ctx: AmCtx,
+    mut tools: Vec<(str, str)>,
+    mut st: AmState,
+) {
+    if role != "user" && role != "assistant" { return }
+    if content.as_str() is .Some(text) {
+        if role == "user" { am_emit_prompt(text, 0, ctx, mut st) }
+        else { am_emit_assistant_text(text, 0, ctx, mut st) }
+        return
+    }
+    if content.is_array() {
+        for idx in 0..content.len() {
+            let block = content.at(idx) ?? continue
+            am_process_block(role, block, idx, ctx, mut tools, mut st)
+        }
+    }
+}

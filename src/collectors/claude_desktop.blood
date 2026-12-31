@@ -1,0 +1,682 @@
+namespace recap
+
+// Claude Desktop local agent / Cowork session collector.
+//
+// Layout observed on macOS:
+//   ~/Library/Application Support/Claude/local-agent-mode-sessions/<account>/<org>/local_<uuid>.json
+//   ~/Library/Application Support/Claude/local-agent-mode-sessions/<account>/<org>/local_<uuid>/audit.jsonl
+//
+// The metadata JSON carries the session id, title, workspace folders, creation
+// time and model; audit.jsonl is the canonical transcript (user/assistant
+// messages with Anthropic-style content blocks, timestamps in `_audit_timestamp`).
+// The nested `.claude/projects/**/*.jsonl` transcripts duplicate audit.jsonl,
+// so they are deliberately not scanned a second time.
+
+priv const CD_SOURCE: str = "claude_desktop"
+priv const CD_PROMPT_TITLE_MAX: u64 = 200
+priv const CD_ASSISTANT_TITLE_MAX: u64 = 280
+priv const CD_PATH_COMMAND_MAX: u64 = 120
+priv const CD_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const CD_SESSION_TITLE_MAX: u64 = 160
+
+priv struct CdMeta {
+    session_id: str
+    cli_session_id: Option<str>
+    title: str
+    cwd: Option<str>
+    audit_path: str
+}
+
+priv struct CdState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    now: str
+}
+
+priv struct CdCtx {
+    session_id: str
+    session_title: str
+    cli_session_id: Option<str>
+    cwd: Option<str>
+    uuid: str
+    file: str
+    is_subagent: bool
+    ts: std.time.Timestamp
+}
+
+/// Collect Claude Desktop local agent sessions within `[req.start, req.end)`.
+pub fn collect_claude_desktop(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = cd_root(cfg)
+    if !cd_is_dir(root) {
+        tr.line(CD_SOURCE, "store not found ($root)")
+        return recap.empty_outcome()
+    }
+    let root_probe = try std.sys.Fs.list(root)
+    match root_probe {
+        .Ok(_) => ()
+        .Err(_) => {
+            tr.line(CD_SOURCE, "store not found ($root)")
+            return recap.empty_outcome()
+        }
+    }
+
+    let st = CdState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+        now: recap.now_rfc3339(),
+    }
+
+    let files: Vec<str> = Vec.new<str>()
+    cd_walk_meta(root, mut files, mut st)
+    cd_sort_strs(mut files)
+
+    if files.len() == 0 {
+        tr.line(CD_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    let audit_files: u64 = 0
+    for meta_path in files {
+        let parsed = cd_load_meta(meta_path, mut st)
+        let .Some(meta) = parsed else { continue }
+        if !cd_is_file(meta.audit_path) { continue }
+        audit_files += 1
+        cd_process_audit(meta, meta.audit_path, req, mut st)
+    }
+
+    if audit_files == 0 {
+        tr.line(CD_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    cd_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nsessions = files.len()
+    let nevents = st.events.len()
+    let msg = "$root: ${nsessions} session(s), ${audit_files} audit file(s), ${nevents} event(s) in window"
+    tr.line(CD_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths / filesystem helpers
+// ---------------------------------------------------------------------------
+
+priv fn cd_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    std.path.join(recap.home_dir(), "Library/Application Support/Claude/local-agent-mode-sessions")
+}
+
+priv fn cd_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cd_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn cd_is_meta_name(name: str) -> bool {
+    name.starts_with("local_") && name.ends_with(".json") && name.len() > 11
+}
+
+priv fn cd_skip_dir(name: str) -> bool {
+    name == ".claude" || name == "cowork_plugins" || name == "skills-plugin"
+        || name == ".git" || name == "debug" || name == "uploads" || name == "outputs"
+        || name.starts_with("local_")
+}
+
+priv fn cd_walk_meta(dir: str, mut files: Vec<str>, mut st: CdState) needs { std.sys.Fs } {
+    let listing = try std.sys.Fs.list(dir)
+    match listing {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File {
+                    if cd_is_meta_name(e.name) {
+                        files.push(std.path.join(dir, e.name))
+                    }
+                } else if e.kind == .Dir {
+                    if cd_skip_dir(e.name) { continue }
+                    cd_walk_meta(std.path.join(dir, e.name), mut files, mut st)
+                }
+            }
+        }
+        .Err(err) => {
+            if st.warnings.len() < 20 {
+                st.warnings.push("claude_desktop: skipped unreadable directory $dir: $err")
+            }
+        }
+    }
+}
+
+priv fn cd_sort_strs(mut xs: Vec<str>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(xs[j - 1], xs[j]) is .Less | .Equal { break }
+            xs.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn cd_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(events[j - 1].started_at, events[j].started_at) is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn cd_field(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn cd_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn cd_nonempty_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cd_str_opt(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn cd_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { b } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn cd_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cd_push_str(mut b: std.json.ObjectBuilder, key: str, value: str) {
+    b.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+priv fn cd_push_opt_str(mut b: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(s) {
+        cd_push_str(mut b, key, s)
+    } else {
+        b.push(key, std.json.Value.Null)
+    }
+}
+
+priv fn cd_push_bool(mut b: std.json.ObjectBuilder, key: str, value: bool) {
+    b.push(key, std.json.Value.Bool { value: value })
+}
+
+priv fn cd_push_base(mut b: std.json.ObjectBuilder, ctx: CdCtx) {
+    cd_push_opt_str(mut b, "cli_session_id", ctx.cli_session_id)
+    cd_push_opt_str(mut b, "cwd", ctx.cwd)
+    cd_push_str(mut b, "file", ctx.file)
+    cd_push_bool(mut b, "is_subagent", ctx.is_subagent)
+    cd_push_str(mut b, "session_id", ctx.session_id)
+    cd_push_str(mut b, "session_title", ctx.session_title)
+    cd_push_str(mut b, "uuid", ctx.uuid)
+}
+
+priv fn cd_payload_text(ctx: CdCtx, text: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    cd_push_base(mut b, ctx)
+    cd_push_str(mut b, "text", text)
+    b.finish().encode()
+}
+
+priv fn cd_payload_tool_error(ctx: CdCtx, tool_use_id: Option<str>, error: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    cd_push_base(mut b, ctx)
+    cd_push_str(mut b, "error", error)
+    cd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn cd_payload_file(ctx: CdCtx, tool: str, tool_use_id: Option<str>, file_path: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    cd_push_base(mut b, ctx)
+    cd_push_str(mut b, "file_path", file_path)
+    cd_push_str(mut b, "tool", tool)
+    cd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn cd_payload_command(ctx: CdCtx, tool: str, tool_use_id: Option<str>, command: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    cd_push_base(mut b, ctx)
+    cd_push_str(mut b, "command", command)
+    cd_push_str(mut b, "tool", tool)
+    cd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn cd_payload_tool_call(ctx: CdCtx, tool: str, tool_use_id: Option<str>, summary: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    cd_push_base(mut b, ctx)
+    cd_push_str(mut b, "summary", summary)
+    cd_push_str(mut b, "tool", tool)
+    cd_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+priv fn cd_file_stem_strip(path: str, suffix: str) -> str {
+    let name = recap.basename(path)
+    if name.ends_with(suffix) && name.len() > suffix.len() {
+        return name[..name.len() - suffix.len()].clone()
+    }
+    name
+}
+
+priv fn cd_meta_cwd(value: view std.json.Value) -> Option<str> {
+    if value.get_view("userSelectedFolders") is .Some(folders) {
+        if folders.is_array() {
+            for i in 0..folders.len() {
+                if folders.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if t.len() > 0 { return .Some(t.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    if cd_nonempty_str(value, "cwd") is .Some(cwd) {
+        return .Some(cwd.trim().clone())
+    }
+    .None
+}
+
+priv fn cd_load_meta(path: str, mut st: CdState) -> Option<CdMeta> needs { std.sys.Fs } {
+    let read_r = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_r else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("claude_desktop: failed to read session metadata $path")
+        }
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text.trim())? }
+    let .Ok(value) = parsed else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("claude_desktop: skipped malformed session metadata $path")
+        }
+        return .None
+    }
+    if !value.is_object() { return .None }
+    let session_id = cd_nonempty_str(value, "sessionId") ?? cd_file_stem_strip(path, ".json")
+    let cli_session_id = cd_nonempty_str(value, "cliSessionId")
+    let raw_title = cd_str_opt(value, "title") ?? ""
+    let title = recap.clean_title(raw_title, CD_SESSION_TITLE_MAX)
+    let cwd = cd_meta_cwd(value)
+    let dir = if path.ends_with(".json") && path.len() > 5 {
+        path[..path.len() - 5].clone()
+    } else {
+        path.clone()
+    }
+    let audit_path = std.path.join(dir, "audit.jsonl")
+    .Some(CdMeta {
+        session_id: session_id
+        cli_session_id: cli_session_id
+        title: title
+        cwd: cwd
+        audit_path: audit_path
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Audit transcript
+// ---------------------------------------------------------------------------
+
+priv fn cd_process_audit(meta: CdMeta, path: str, req: CollectRequest, mut st: CdState) needs { std.sys.Fs } {
+    let read_r = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_r else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("claude_desktop: failed to read audit transcript $path")
+        }
+        return
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = text.lines()
+    let malformed: u64 = 0
+    for line_idx in 0..lines.len() {
+        let trimmed = lines[line_idx].trim()
+        if trimmed.len() == 0 { continue }
+        let parsed = try { std.json.Value.parse(trimmed)? }
+        let .Ok(value) = parsed else {
+            malformed += 1
+            continue
+        }
+        cd_process_line(value, line_idx, meta, path, req, mut st)
+    }
+    if malformed > 0 && st.warnings.len() < 20 {
+        st.warnings.push("claude_desktop: skipped $malformed malformed line(s) in $path")
+    }
+}
+
+priv fn cd_line_ts(value: view std.json.Value) -> Option<std.time.Timestamp> {
+    if cd_str_opt(value, "_audit_timestamp") is .Some(ts_text) {
+        if recap.parse_rfc3339(ts_text) is .Some(ts) { return .Some(ts) }
+    }
+    if cd_str_opt(value, "timestamp") is .Some(ts_text2) {
+        if recap.parse_rfc3339(ts_text2) is .Some(ts2) { return .Some(ts2) }
+    }
+    .None
+}
+
+priv fn cd_process_line(
+    value: std.json.Value,
+    line_idx: u64,
+    meta: CdMeta,
+    file: str,
+    req: CollectRequest,
+    mut st: CdState,
+) {
+    let .Some(line_type) = cd_str_opt(value, "type") else { return }
+    if line_type != "user" && line_type != "assistant" { return }
+    if cd_bool_or(value, "isMeta", false) { return }
+    let .Some(ts) = cd_line_ts(value) else { return }
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+    let uuid = cd_nonempty_str(value, "uuid") ?? "${meta.session_id}#L${line_idx}"
+    let parent_id = cd_nonempty_str(value, "parent_tool_use_id")
+    let is_subagent = parent_id is .Some(_)
+    let .Some(message) = cd_field(value, "message") else { return }
+    let .Some(content) = cd_field(message, "content") else { return }
+    let ctx = CdCtx {
+        session_id: meta.session_id.clone()
+        session_title: meta.title.clone()
+        cli_session_id: meta.cli_session_id.clone()
+        cwd: meta.cwd.clone()
+        uuid: uuid
+        file: file.clone()
+        is_subagent: is_subagent
+        ts: ts
+    }
+    if line_type == "user" {
+        cd_process_user(content, ctx, mut st)
+    } else {
+        cd_process_assistant(content, ctx, mut st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event emission
+// ---------------------------------------------------------------------------
+
+priv fn cd_push_event(
+    mut st: CdState,
+    ctx: CdCtx,
+    block_idx: u64,
+    kind: str,
+    title: str,
+    payload_json: str,
+) {
+    let id_source = "${CD_SOURCE}|${ctx.session_id}|${ctx.uuid}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    st.events.push(Event {
+        id: id
+        source: recap.own_text(CD_SOURCE)
+        kind: recap.own_text(kind)
+        started_at: recap.format_rfc3339(ctx.ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(title.clone())
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: st.now.clone()
+    })
+}
+
+priv fn cd_emit_prompt(text: str, block_idx: u64, ctx: CdCtx, mut st: CdState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, CD_PROMPT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CD_PAYLOAD_TEXT_MAX)
+    let payload_json = cd_payload_text(ctx, body)
+    cd_push_event(mut st, ctx, block_idx, "prompt", title, payload_json)
+}
+
+priv fn cd_emit_assistant_text(text: str, block_idx: u64, ctx: CdCtx, mut st: CdState) {
+    if text.trim().len() == 0 { return }
+    let title = recap.clean_title(text, CD_ASSISTANT_TITLE_MAX)
+    if title.len() == 0 { return }
+    let body = recap.truncate_chars(recap.redact_secrets(text), CD_PAYLOAD_TEXT_MAX)
+    let payload_json = cd_payload_text(ctx, body)
+    cd_push_event(mut st, ctx, block_idx, "assistant_text", title, payload_json)
+}
+
+priv fn cd_extract_result_text(value: view std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return s.clone() }
+    if value.is_array() {
+        let out = ""
+        let first = true
+        for i in 0..value.len() {
+            let item_opt = value.at_view(i)
+            if item_opt is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if !first { out.push("\n") }
+                    out.push(s)
+                    first = false
+                } else if item.is_object() {
+                    if cd_str_opt(item, "text") is .Some(t) {
+                        if !first { out.push("\n") }
+                        out.push(t)
+                        first = false
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if value.is_null() { return "" }
+    value.to_owned().encode()
+}
+
+priv fn cd_first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return recap.own_text(t) }
+    }
+    ""
+}
+
+priv fn cd_emit_tool_error(
+    block: std.json.Value,
+    block_idx: u64,
+    ctx: CdCtx,
+    mut st: CdState,
+) {
+    let raw = if cd_field(block, "content") is .Some(c) {
+        cd_extract_result_text(c)
+    } else {
+        recap.own_text("")
+    }
+    let truncated = recap.truncate_chars(recap.redact_secrets(raw), CD_PAYLOAD_TEXT_MAX)
+    let first = cd_first_line(truncated)
+    let cleaned = recap.clean_title(first, CD_PATH_COMMAND_MAX)
+    let title = if cleaned.len() == 0 { recap.own_text("Tool error") } else { cleaned }
+    let tool_use_id = cd_str_opt(block, "tool_use_id")
+    let payload_json = cd_payload_tool_error(ctx, tool_use_id, truncated)
+    cd_push_event(mut st, ctx, block_idx, "tool_error", title, payload_json)
+}
+
+priv fn cd_input_str(input: view std.json.Value, key: str) -> Option<str> {
+    cd_nonempty_str(input, key)
+}
+
+priv fn cd_first_input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+    if !input.is_object() { return .None }
+    for key in keys {
+        if cd_input_str(input, key) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn cd_emit_tool_use(
+    block: std.json.Value,
+    block_idx: u64,
+    ctx: CdCtx,
+    mut st: CdState,
+) {
+    let name = cd_str_opt(block, "name") ?? recap.own_text("tool")
+    let input = cd_field(block, "input") ?? std.json.Value.Null
+    let tool_use_id = cd_str_opt(block, "id")
+    let name_l = std.text.ascii_lower_str(name)
+
+    let is_read = name_l == "read" || name_l == "read_file" || name_l == "view_file" || name_l == "read_file_range"
+    let is_write = name_l == "write" || name_l == "edit" || name_l == "multiedit"
+        || name_l == "notebookedit" || name_l == "write_file" || name_l == "edit_file"
+        || name_l == "create_file" || name_l == "edit_existing_file"
+        || name_l == "single_find_and_replace" || name_l == "multi_find_and_replace"
+        || name_l == "apply_patch"
+    let is_command = name_l == "bash" || name_l == "shell" || name_l == "shell_command"
+        || name_l == "run_terminal_command" || name_l == "terminal"
+
+    if is_read && input.is_object() {
+        let path = cd_first_input_str(input, ["file_path", "notebook_path", "path", "filepath", "target_file"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), CD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = cd_payload_file(ctx, name, tool_use_id, redacted)
+        cd_push_event(mut st, ctx, block_idx, "file_read", title, payload_json)
+        return
+    }
+    if is_write && input.is_object() {
+        let path = cd_first_input_str(input, ["file_path", "notebook_path", "path", "filepath", "target_file"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), CD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = cd_payload_file(ctx, name, tool_use_id, redacted)
+        cd_push_event(mut st, ctx, block_idx, "file_write", title, payload_json)
+        return
+    }
+    if is_command && input.is_object() {
+        let command = cd_first_input_str(input, ["command", "cmd"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(command), CD_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CD_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CD_PATH_COMMAND_MAX) } else { t }
+        let payload_json = cd_payload_command(ctx, name, tool_use_id, redacted)
+        cd_push_event(mut st, ctx, block_idx, "command", title, payload_json)
+        return
+    }
+
+    let serialized = input.encode()
+    let redacted = recap.truncate_chars(recap.redact_secrets(serialized), CD_PAYLOAD_TEXT_MAX)
+    let summary = recap.clean_title(redacted, CD_PATH_COMMAND_MAX)
+    let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+        recap.clean_title(name, CD_PATH_COMMAND_MAX)
+    } else {
+        let combined = "$name $summary"
+        recap.clean_title(combined, CD_PATH_COMMAND_MAX)
+    }
+    let payload_json = cd_payload_tool_call(ctx, name, tool_use_id, redacted)
+    cd_push_event(mut st, ctx, block_idx, "tool_call", title, payload_json)
+}
+
+priv fn cd_process_user(content: std.json.Value, ctx: CdCtx, mut st: CdState) {
+    if content.as_str() is .Some(text) {
+        if text.trim().len() > 0 {
+            cd_emit_prompt(text, 0, ctx, mut st)
+        }
+        return
+    }
+    if content.is_array() {
+        for idx in 0..content.len() {
+            let block = content.at(idx) ?? continue
+            let .Some(btype) = cd_str_opt(block, "type") else { continue }
+            if btype == "text" {
+                let .Some(text) = cd_str_opt(block, "text") else { continue }
+                if text.trim().len() > 0 {
+                    cd_emit_prompt(text, idx, ctx, mut st)
+                }
+            } else if btype == "tool_result" {
+                if cd_bool_or(block, "is_error", false) {
+                    cd_emit_tool_error(block, idx, ctx, mut st)
+                }
+            }
+        }
+    }
+}
+
+priv fn cd_process_assistant(content: std.json.Value, ctx: CdCtx, mut st: CdState) {
+    if content.as_str() is .Some(text) {
+        if text.trim().len() > 0 {
+            cd_emit_assistant_text(text, 0, ctx, mut st)
+        }
+        return
+    }
+    if content.is_array() {
+        for idx in 0..content.len() {
+            let block = content.at(idx) ?? continue
+            let .Some(btype) = cd_str_opt(block, "type") else { continue }
+            if btype == "text" {
+                let .Some(text) = cd_str_opt(block, "text") else { continue }
+                if text.trim().len() > 0 {
+                    cd_emit_assistant_text(text, idx, ctx, mut st)
+                }
+            } else if btype == "tool_use" {
+                cd_emit_tool_use(block, idx, ctx, mut st)
+            }
+        }
+    }
+}

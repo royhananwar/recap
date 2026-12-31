@@ -1,0 +1,155 @@
+namespace recap
+
+priv fn ctt_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn ctt_window(start: str, end: str) -> CollectRequest {
+    let s = recap.parse_rfc3339(start) ?? std.time.Timestamp { ns: 0i64 }
+    let e = recap.parse_rfc3339(end) ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: s, end: e }
+}
+
+priv fn ctt_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn ctt_pstr(ev: Event, key: str) -> str {
+    let p = ctt_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn ctt_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn ctt_evt_id(source: str) -> str {
+    let h = recap.sha256_hex(source)
+    let short = h[..16].clone()
+    "evt_$short"
+}
+
+priv fn ctt_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+test "continue fixture parses sessions tools workspace and window" {
+    provide { std.sys.Host } {
+        let root = "tests/fixtures/agents/continue/sessions"
+        let win = ctt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_continue(ctt_cfg(root), win, recap.Trace.off())?
+        assert out.events.len() == 7
+        assert out.warnings.len() == 0
+        assert out.cursor is .Some(c) && c == "2026-01-15T10:30:00Z"
+        for ev in out.events {
+            assert ev.source == "continue"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ctt_title_ok(ev)
+        }
+
+        let prompts = ctt_kind(out.events, "prompt")
+        assert prompts.len() == 2
+        assert ctt_title_of(prompts[0]) == "Fix the login bug"
+        assert ctt_pstr(prompts[0], "session_id") == "sess-continue-a"
+        assert ctt_pstr(prompts[0], "cwd") == "/Users/dev/my project"
+        assert ctt_pstr(prompts[0], "workspace_directory") == "file:///Users/dev/my%20project"
+        assert ctt_pstr(prompts[0], "session_title") == "Fix login bug"
+        assert prompts[0].id == ctt_evt_id("continue|sess-continue-a|h0|0")
+
+        assert ctt_pstr(prompts[1], "session_id") == "sess-continue-b"
+        assert ctt_pstr(prompts[1], "cwd") == "/Users/dev/project"
+        assert ctt_title_of(prompts[1]) == "Use key [REDACTED] to call the API"
+        assert !prompts[1].payload_json.contains("sk-test1234567890abcdefghijklmnop")
+        assert prompts[1].started_at == "2026-01-15T10:30:00Z"
+
+        let texts = ctt_kind(out.events, "assistant_text")
+        assert texts.len() == 2
+        assert ctt_title_of(texts[0]) == "Sure, I'll update the auth handler."
+        assert texts[0].id == ctt_evt_id("continue|sess-continue-a|h1|0")
+        assert ctt_title_of(texts[1]) == "Sorry, I cannot use that key."
+
+        let writes = ctt_kind(out.events, "file_write")
+        assert writes.len() == 1
+        assert ctt_title_of(writes[0]) == "src/auth.ts"
+        assert ctt_pstr(writes[0], "file_path") == "src/auth.ts"
+        assert ctt_pstr(writes[0], "tool") == "edit_existing_file"
+        assert ctt_pstr(writes[0], "tool_use_id") == "call_1"
+        assert writes[0].id == ctt_evt_id("continue|sess-continue-a|h1|1")
+
+        let cmds = ctt_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert ctt_title_of(cmds[0]) == "npm test"
+        assert ctt_pstr(cmds[0], "command") == "npm test"
+        assert cmds[0].id == ctt_evt_id("continue|sess-continue-a|h1|2")
+
+        let errs = ctt_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert ctt_title_of(errs[0]) == "permission denied for [REDACTED]"
+        assert ctt_pstr(errs[0], "error").contains("[REDACTED]")
+        assert !errs[0].payload_json.contains("sk-test1234567890abcdefghijklmnop")
+
+        let old = ctt_window("2026-01-10T00:00:00Z", "2026-01-11T00:00:00Z")
+        let old_out = recap.collect_continue(ctt_cfg(root), old, recap.Trace.off())?
+        assert old_out.events.len() == 1
+        assert ctt_pstr(old_out.events[0], "session_id") == "sess-continue-old"
+        assert ctt_title_of(old_out.events[0]) == "Old prompt"
+
+        let none = ctt_window("2026-01-16T00:00:00Z", "2026-01-17T00:00:00Z")
+        let none_out = recap.collect_continue(ctt_cfg(root), none, recap.Trace.off())?
+        assert none_out.events.len() == 0
+        assert none_out.cursor is .None
+    }
+}
+
+priv fn ctt_title_ok(ev: Event) -> bool {
+    if ev.title is .Some(t) { t.len() > 0 } else { false }
+}
+
+test "continue missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("ct-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        let win = ctt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_continue(ctt_cfg(missing), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "continue: store not found ($missing)\n"
+    }
+}
+
+test "continue empty root reports no sessions" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("ct-empty")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let win = ctt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let out = recap.collect_continue(ctt_cfg(dir), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "continue: no sessions found ($dir)\n"
+    }
+}
+
+test "continue trace reports counts and is off by default" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = "tests/fixtures/agents/continue/sessions"
+        let win = ctt_window("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z")
+        let off = recap.collect_continue(ctt_cfg(root), win, recap.Trace.off())?
+        assert off.events.len() == 7
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = recap.collect_continue(ctt_cfg(root), win, recap.Trace.on())?
+        assert out.events.len() == 7
+        let expected = "continue: ${root}: 3 session file(s), 3 parsed, 7 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}

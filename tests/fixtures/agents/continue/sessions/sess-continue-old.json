@@ -1,0 +1,14 @@
+{
+  "sessionId": "sess-continue-old",
+  "title": "Old session",
+  "workspaceDirectory": "/Users/dev/old",
+  "history": [
+    {
+      "message": {
+        "role": "user",
+        "content": "Old prompt"
+      },
+      "contextItems": []
+    }
+  ]
+}

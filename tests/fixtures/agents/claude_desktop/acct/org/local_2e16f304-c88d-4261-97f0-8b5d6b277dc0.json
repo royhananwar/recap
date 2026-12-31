@@ -1,0 +1,14 @@
+{
+  "sessionId": "local_2e16f304-c88d-4261-97f0-8b5d6b277dc0",
+  "cliSessionId": "fa47d3f5-2b37-4142-9ace-1c54fca7ac97",
+  "cwd": "/sessions/gifted-amazing-dijkstra",
+  "userSelectedFolders": [
+    "/Users/dev/project"
+  ],
+  "createdAt": 1772637509595,
+  "lastActivityAt": 1772686238645,
+  "model": "claude-sonnet-4-5-20250929",
+  "isArchived": false,
+  "title": "Analyze blue-chip stocks",
+  "initialMessage": "I want you to analyze blue-chip stocks"
+}

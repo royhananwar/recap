@@ -1,0 +1,52 @@
+{
+  "version": "0.2.0",
+  "summary": "Legacy thread",
+  "updated_at": "2026-01-15T11:05:00Z",
+  "messages": [
+    {
+      "id": 1,
+      "role": "user",
+      "segments": [
+        {
+          "type": "text",
+          "text": "Does the old shape still load?"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "role": "assistant",
+      "segments": [
+        {
+          "type": "thinking",
+          "text": "hmm"
+        },
+        {
+          "type": "text",
+          "text": "Yes, it loads."
+        }
+      ],
+      "tool_uses": [
+        {
+          "id": "toolu_legacy",
+          "name": "read_file",
+          "input": {
+            "path": "src/lib.rs"
+          }
+        }
+      ],
+      "tool_results": [
+        {
+          "tool_use_id": "toolu_legacy",
+          "tool_name": "read_file",
+          "is_error": false,
+          "content": [
+            {
+              "Text": "file contents"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

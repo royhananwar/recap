@@ -1,0 +1,99 @@
+{
+  "v": 42,
+  "id": "T-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+  "created": 1768467600000,
+  "title": "Fix the off-by-one",
+  "agentMode": "smart",
+  "env": {
+    "initial": {
+      "trees": [
+        {
+          "uri": "file:///Users/dev/my%20project",
+          "repository": {
+            "ref": "refs/heads/main",
+            "type": "git"
+          }
+        }
+      ],
+      "platform": {
+        "client": "CLI",
+        "clientVersion": "0.0.1768178000-gaaaaaa"
+      }
+    }
+  },
+  "messages": [
+    {
+      "role": "user",
+      "messageId": 0,
+      "meta": {
+        "sentAt": 1768467660000
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "fix the loop bound"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "messageId": 1,
+      "content": [
+        {
+          "type": "text",
+          "text": "I'll run the tests first."
+        },
+        {
+          "type": "tool_use",
+          "complete": true,
+          "id": "toolu_01",
+          "name": "Bash",
+          "input": {
+            "cmd": "cargo test",
+            "cwd": "/Users/dev/my%20project"
+          }
+        }
+      ],
+      "state": {
+        "type": "complete",
+        "stopReason": "tool_use"
+      },
+      "usage": {
+        "model": "claude-opus-4-5-20251101",
+        "inputTokens": 12,
+        "outputTokens": 80,
+        "timestamp": "2026-01-15T09:01:05Z"
+      }
+    },
+    {
+      "role": "user",
+      "messageId": 2,
+      "content": [
+        {
+          "type": "tool_result",
+          "toolUseID": "toolu_01",
+          "run": {
+            "status": "error",
+            "error": "command failed with token sk-test1234567890abcdefghijklmnop"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "messageId": 3,
+      "content": [
+        {
+          "type": "text",
+          "text": "The test run failed; fixing the bound."
+        }
+      ],
+      "usage": {
+        "model": "claude-opus-4-5-20251101",
+        "inputTokens": 14,
+        "outputTokens": 20,
+        "timestamp": "2026-01-15T09:01:10Z"
+      }
+    }
+  ]
+}
