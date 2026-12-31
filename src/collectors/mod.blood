@@ -1,0 +1,37 @@
+namespace recap
+
+/// Half-open UTC window `[start, end)` to collect.
+pub struct CollectRequest {
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+}
+
+/// Result of running one collector. Failures are reported by the collector
+/// failing as a whole; per-item problems go into `warnings`.
+pub struct CollectOutcome {
+    pub events: Vec<Event>
+    pub cursor: Option<str>
+    pub warnings: Vec<str>
+}
+
+pub fn empty_outcome() -> CollectOutcome {
+    CollectOutcome { events: [], cursor: .None, warnings: [] }
+}
+
+pub fn CollectRequest.start_rfc3339(r: CollectRequest) -> str {
+    std.time.format_rfc3339(r.start)
+}
+
+pub fn CollectRequest.end_rfc3339(r: CollectRequest) -> str {
+    std.time.format_rfc3339(r.end)
+}
+
+/// Parse an RFC 3339 string, returning `.None` when malformed.
+pub fn parse_ts(s: str) -> Option<std.time.Timestamp> {
+    recap.parse_rfc3339(s)
+}
+
+/// Seconds between two instants (`b - a`), for trace timings.
+pub fn elapsed_secs(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns <= start_ns { 0.0 } else { (end_ns - start_ns).to_f64() / 1_000_000_000.0 }
+}
