@@ -1,0 +1,171 @@
+namespace recap
+
+priv fn gmtest_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn gmtest_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn gmtest_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn gmtest_pstr(p: std.json.Value, key: str) -> str {
+    match p.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn gmtest_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn gmtest_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn gmtest_evt_id(source: str) -> str {
+    let hash = recap.sha256_hex(source)
+    let short = hash[..16].clone()
+    "evt_$short"
+}
+
+test "gemini fixture parses conversation and tool calls" {
+    provide { std.sys.Host } {
+        let cfg = gmtest_cfg("tests/fixtures/agents/gemini")
+        let out = recap.collect_gemini(cfg, gmtest_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 5
+
+        let prompts = gmtest_by_kind(out.events, "prompt")
+        let assistant = gmtest_by_kind(out.events, "assistant_text")
+        let reads = gmtest_by_kind(out.events, "file_read")
+        let commands = gmtest_by_kind(out.events, "command")
+        let errors = gmtest_by_kind(out.events, "tool_error")
+        assert prompts.len() == 1
+        assert assistant.len() == 1
+        assert reads.len() == 1
+        assert commands.len() == 1
+        assert errors.len() == 1
+
+        assert gmtest_title_of(prompts[0]) == "Explain the auth middleware"
+        assert gmtest_title_of(assistant[0]) == "The middleware verifies JWTs and rejects expired tokens."
+        assert gmtest_title_of(reads[0]) == "src/auth.js"
+        assert gmtest_pstr(gmtest_payload(reads[0]), "file_path") == "src/auth.js"
+        assert gmtest_title_of(commands[0]) == "npm test"
+        assert gmtest_pstr(gmtest_payload(commands[0]), "command") == "npm test"
+        assert gmtest_title_of(errors[0]) == "permission denied"
+        assert gmtest_pstr(gmtest_payload(errors[0]), "error") == "permission denied"
+
+        for ev in out.events {
+            assert ev.source == "gemini"
+            assert ev.id.starts_with("evt_")
+            assert ev.id.len() == 20
+            assert ev.started_at >= "2026-01-15T00:00:00Z"
+            assert ev.started_at < "2026-01-16T00:00:00Z"
+            let p = gmtest_payload(ev)
+            assert gmtest_pstr(p, "session_id") == "sess-gem-1"
+            assert gmtest_pstr(p, "cwd") == "/repo/gemini-demo"
+            assert gmtest_title_of(ev) != "Out of window followup"
+        }
+    }
+}
+
+test "gemini window filtering and deterministic ids" {
+    provide { std.sys.Host } {
+        let start = recap.parse_rfc3339("2026-01-15T10:00:02Z") ?? std.time.Timestamp { ns: 0i64 }
+        let end = recap.parse_rfc3339("2026-01-15T10:00:03Z") ?? std.time.Timestamp { ns: 0i64 }
+        let req = CollectRequest { start: start, end: end }
+        let out = recap.collect_gemini(gmtest_cfg("tests/fixtures/agents/gemini"), req, recap.Trace.off())?
+        assert out.events.len() == 4
+        assert gmtest_by_kind(out.events, "prompt").len() == 0
+        assert gmtest_by_kind(out.events, "assistant_text").len() == 1
+        assert gmtest_by_kind(out.events, "file_read").len() == 1
+        assert gmtest_by_kind(out.events, "command").len() == 1
+        assert gmtest_by_kind(out.events, "tool_error").len() == 1
+
+        let full = recap.collect_gemini(gmtest_cfg("tests/fixtures/agents/gemini"), gmtest_window(), recap.Trace.off())?
+        let prompts = gmtest_by_kind(full.events, "prompt")
+        assert prompts[0].id == gmtest_evt_id("gemini|sess-gem-1|m1|0")
+        let reads = gmtest_by_kind(full.events, "file_read")
+        assert reads[0].id == gmtest_evt_id("gemini|sess-gem-1|m2:tool|0")
+        let commands = gmtest_by_kind(full.events, "command")
+        assert commands[0].id == gmtest_evt_id("gemini|sess-gem-1|m2:tool|1")
+    }
+}
+
+test "gemini maps project hash through projects.json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gm-map")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let chats = std.path.join(root, "tmp/proj-hash-xyz/chats")
+        std.sys.Fs.make_dir_all(chats)?
+        let projects = "{\"projects\":{\"/repo/mapped-project\":\"proj-hash-xyz\"}}"
+        std.sys.write_text(std.path.join(root, "projects.json"), projects)?
+        let session = "{\"sessionId\":\"sess-map\",\"projectHash\":\"proj-hash-xyz\",\"startTime\":\"2026-01-15T10:00:00Z\",\"messages\":[{\"id\":\"u1\",\"timestamp\":\"2026-01-15T10:00:01Z\",\"type\":\"user\",\"content\":\"hello\"}]}"
+        std.sys.write_text(std.path.join(chats, "session-x.json"), session)?
+        let out = recap.collect_gemini(gmtest_cfg(root), gmtest_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert gmtest_pstr(gmtest_payload(out.events[0]), "cwd") == "/repo/mapped-project"
+    }
+}
+
+test "gemini missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("gm-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-gemini")
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_gemini(gmtest_cfg(missing.clone()), gmtest_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        let expected = "gemini: store not found (${missing})\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "gemini trace line reports files and window events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_gemini(gmtest_cfg("tests/fixtures/agents/gemini"), gmtest_window(), recap.Trace.on())?
+        assert out.events.len() == 5
+        let expected = "gemini: tests/fixtures/agents/gemini: 1 session file(s), 1 parsed, 5 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_gemini(gmtest_cfg("tests/fixtures/agents/gemini"), gmtest_window(), recap.Trace.off())?
+        assert out2.events.len() == 5
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "gemini redacts secrets in titles and payloads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gm-secret")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let chats = std.path.join(root, "tmp/h/chats")
+        std.sys.Fs.make_dir_all(chats)?
+        let secret = "sk-test1234567890abcdefghijklmnop"
+        let session = "{\"sessionId\":\"sess-sec\",\"startTime\":\"2026-01-15T10:00:00Z\",\"messages\":[{\"id\":\"u1\",\"timestamp\":\"2026-01-15T10:00:01Z\",\"type\":\"user\",\"content\":\"Use key ${secret} please\"}]}"
+        std.sys.write_text(std.path.join(chats, "session-sec.json"), session)?
+        let out = recap.collect_gemini(gmtest_cfg(root), gmtest_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert !gmtest_title_of(out.events[0]).contains(secret)
+        assert !out.events[0].payload_json.contains(secret)
+        assert gmtest_title_of(out.events[0]).contains("[REDACTED]")
+    }
+}

@@ -1,0 +1,187 @@
+namespace recap
+
+priv fn adtest_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn adtest_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn adtest_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn adtest_pstr(p: std.json.Value, key: str) -> str {
+    match p.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn adtest_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn adtest_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn adtest_evt_id(source: str) -> str {
+    let hash = recap.sha256_hex(source)
+    let short = hash[..16].clone()
+    "evt_$short"
+}
+
+test "aider fixture parses chat history prompts and replies" {
+    provide { std.sys.Host } {
+        let cfg = adtest_cfg("tests/fixtures/agents/aider/home")
+        let out = recap.collect_aider(cfg, adtest_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 4
+
+        let prompts = adtest_by_kind(out.events, "prompt")
+        let assistant = adtest_by_kind(out.events, "assistant_text")
+        assert prompts.len() == 2
+        assert assistant.len() == 2
+        let prompt_titles = ""
+        for ev in prompts { prompt_titles.push(adtest_title_of(ev)); prompt_titles.push("\n") }
+        let assistant_titles = ""
+        for ev in assistant { assistant_titles.push(adtest_title_of(ev)); assistant_titles.push("\n") }
+        assert prompt_titles.contains("Add input validation to the signup form\n")
+        assert prompt_titles.contains("Now add tests for it\n")
+        assert assistant_titles.contains("I'll add validation in src/signup.py.\n")
+        assert assistant_titles.contains("Tests added in tests/test_signup.py.\n")
+
+        for ev in out.events {
+            assert ev.source == "aider"
+            assert ev.id.starts_with("evt_")
+            assert ev.id.len() == 20
+            assert ev.started_at == "2026-01-15T10:00:00Z"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            let p = adtest_payload(ev)
+            assert adtest_pstr(p, "session_id") == "aider-chat-0"
+            assert adtest_pstr(p, "file").ends_with(".aider.chat.history.md")
+            assert !adtest_title_of(ev).contains("Next day")
+        }
+        for ev in prompts {
+            if adtest_title_of(ev) == "Add input validation to the signup form" {
+                assert ev.id == adtest_evt_id("aider|aider-chat-0|m0|0")
+            }
+        }
+        for ev in assistant {
+            if adtest_title_of(ev) == "I'll add validation in src/signup.py." {
+                assert ev.id == adtest_evt_id("aider|aider-chat-0|m1|0")
+            }
+        }
+        assert out.cursor is .Some(c) && c == "2026-01-15T10:00:00Z"
+    }
+}
+
+test "aider input history fixture is used when chat history is absent" {
+    provide { std.sys.Host } {
+        let cfg = adtest_cfg("tests/fixtures/agents/aider/input_only")
+        let out = recap.collect_aider(cfg, adtest_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 2
+        let prompts = adtest_by_kind(out.events, "prompt")
+        assert prompts.len() == 2
+        assert adtest_title_of(prompts[0]) == "Add input validation to the signup form please"
+        assert adtest_pstr(adtest_payload(prompts[0]), "text") == "Add input validation to the signup form\nplease"
+        assert adtest_title_of(prompts[1]) == "Now add tests for it"
+        assert prompts[0].started_at == "2026-01-15T10:00:00.123456Z"
+        assert prompts[1].started_at == "2026-01-15T10:05:00Z"
+        for ev in out.events {
+            assert adtest_pstr(adtest_payload(ev), "session_id") == "aider-input"
+            assert !adtest_title_of(ev).contains("Out of window")
+        }
+    }
+}
+
+test "aider window filtering uses session timestamps" {
+    provide { std.sys.Host } {
+        let start = recap.parse_rfc3339("2026-01-15T10:01:00Z") ?? std.time.Timestamp { ns: 0i64 }
+        let end = recap.parse_rfc3339("2026-01-15T11:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+        let req = CollectRequest { start: start, end: end }
+        let out = recap.collect_aider(adtest_cfg("tests/fixtures/agents/aider/home"), req, recap.Trace.off())?
+        assert out.events.len() == 0
+        assert out.cursor is .None
+    }
+}
+
+test "aider falls back to file mtime when no session header exists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ad-mtime")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let chat = std.path.join(root, ".aider.chat.history.md")
+        let secret = "sk-test1234567890abcdefghijklmnop"
+        let body = "#### Use key ${secret} in the client\nHere is the reply.\n"
+        std.sys.Fs.write(chat, std.bytes.of_str(body))?
+        let mt = recap.parse_rfc3339("2026-01-15T10:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+        std.sys.Fs.set_times(chat, .Omit, .At { value: mt })?
+
+        let out = recap.collect_aider(adtest_cfg(root), adtest_window(), recap.Trace.off())?
+        assert out.events.len() == 2
+        let prompts = adtest_by_kind(out.events, "prompt")
+        assert prompts.len() == 1
+        assert prompts[0].started_at == "2026-01-15T10:00:00Z"
+        assert adtest_pstr(adtest_payload(prompts[0]), "session_id") == "aider-chat-0"
+        assert !adtest_title_of(prompts[0]).contains(secret)
+        assert !prompts[0].payload_json.contains(secret)
+        assert adtest_title_of(prompts[0]).contains("[REDACTED]")
+
+        let later_start = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+        let later_end = recap.parse_rfc3339("2026-01-17T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+        let req2 = CollectRequest { start: later_start, end: later_end }
+        let out2 = recap.collect_aider(adtest_cfg(root), req2, recap.Trace.off())?
+        assert out2.events.len() == 0
+    }
+}
+
+test "aider missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("ad-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-aider")
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_aider(adtest_cfg(missing.clone()), adtest_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        let expected = "aider: store not found (${missing})\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "aider trace line reports files and window events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_aider(adtest_cfg("tests/fixtures/agents/aider/home"), adtest_window(), recap.Trace.on())?
+        assert out.events.len() == 4
+        let expected = "aider: tests/fixtures/agents/aider/home: 2 file(s), 2 chat session(s), 0 input prompt(s), 4 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let input_out = recap.collect_aider(adtest_cfg("tests/fixtures/agents/aider/input_only"), adtest_window(), recap.Trace.on())?
+        assert input_out.events.len() == 2
+        let expected_input = "aider: tests/fixtures/agents/aider/input_only: 1 file(s), 0 chat session(s), 2 input prompt(s), 2 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected_input
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_aider(adtest_cfg("tests/fixtures/agents/aider/home"), adtest_window(), recap.Trace.off())?
+        assert out2.events.len() == 4
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

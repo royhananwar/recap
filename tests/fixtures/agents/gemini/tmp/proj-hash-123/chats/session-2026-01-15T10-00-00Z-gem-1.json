@@ -1,0 +1,31 @@
+{
+  "sessionId": "sess-gem-1",
+  "projectHash": "proj-hash-123",
+  "startTime": "2026-01-15T10:00:00Z",
+  "lastUpdated": "2026-01-15T10:05:00Z",
+  "messages": [
+    {
+      "id": "m1",
+      "timestamp": "2026-01-15T10:00:01Z",
+      "type": "user",
+      "content": [{"text": "Explain the auth middleware"}]
+    },
+    {
+      "id": "m2",
+      "timestamp": "2026-01-15T10:00:02Z",
+      "type": "gemini",
+      "content": "The middleware verifies JWTs and rejects expired tokens.",
+      "toolCalls": [
+        {"id": "tc1", "name": "read_file", "args": {"file_path": "src/auth.js"}, "result": "export function auth() {}", "status": "success"},
+        {"id": "tc2", "name": "run_shell_command", "args": {"command": "npm test"}, "result": "ok", "status": "success"},
+        {"id": "tc3", "name": "write_file", "args": {"file_path": "src/auth.js"}, "result": "permission denied", "status": "error"}
+      ]
+    },
+    {
+      "id": "m3",
+      "timestamp": "2026-01-16T00:00:01Z",
+      "type": "user",
+      "content": "Out of window followup"
+    }
+  ]
+}

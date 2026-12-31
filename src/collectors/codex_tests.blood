@@ -1,0 +1,176 @@
+namespace recap
+
+priv fn cdtest_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cdtest_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cdtest_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cdtest_pstr(p: std.json.Value, key: str) -> str {
+    match p.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cdtest_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn cdtest_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn cdtest_evt_id(source: str) -> str {
+    let hash = recap.sha256_hex(source)
+    let short = hash[..16].clone()
+    "evt_$short"
+}
+
+test "codex fixture parses rollouts and history" {
+    provide { std.sys.Host } {
+        let cfg = cdtest_cfg("tests/fixtures/agents/codex")
+        let out = recap.collect_codex(cfg, cdtest_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 6
+
+        let prompts = cdtest_by_kind(out.events, "prompt")
+        let assistant = cdtest_by_kind(out.events, "assistant_text")
+        let commands = cdtest_by_kind(out.events, "command")
+        let writes = cdtest_by_kind(out.events, "file_write")
+        assert prompts.len() == 3
+        assert assistant.len() == 1
+        assert commands.len() == 1
+        assert writes.len() == 1
+
+        assert cdtest_title_of(assistant[0]) == "I'll update src/client.py to retry failed requests."
+        assert cdtest_title_of(commands[0]) == "bash -lc pytest -q"
+        assert cdtest_pstr(cdtest_payload(commands[0]), "command") == "bash -lc pytest -q"
+        assert cdtest_title_of(writes[0]) == "src/client.py"
+        assert cdtest_pstr(cdtest_payload(writes[0]), "file_path") == "src/client.py"
+
+        let sids = Set.new<str>()
+        for ev in out.events {
+            assert ev.source == "codex"
+            assert ev.id.starts_with("evt_")
+            assert ev.id.len() == 20
+            assert ev.started_at >= "2026-01-15T00:00:00Z"
+            assert ev.started_at < "2026-01-16T00:00:00Z"
+            let p = cdtest_payload(ev)
+            let sid = cdtest_pstr(p, "session_id")
+            assert sid.len() > 0
+            let _ = sids.insert(sid.clone())
+            if sid == "sess-codex-1" {
+                assert cdtest_pstr(p, "cwd") == "/repo/codex-demo"
+            }
+            if ev.kind == "prompt" {
+                assert !cdtest_title_of(ev).contains("Next day")
+                assert !cdtest_title_of(ev).contains("Out of window")
+            }
+        }
+        assert sids.contains("sess-codex-1")
+        assert sids.contains("sess-codex-2")
+        assert sids.contains("sess-codex-hist")
+
+        // response_item messages win over duplicate event_msg lines.
+        let prompt_texts = ""
+        for ev in cdtest_by_kind(out.events, "prompt") {
+            prompt_texts.push(cdtest_title_of(ev))
+            prompt_texts.push("\n")
+        }
+        assert prompt_texts.contains("Add retry logic to the API client")
+        assert prompt_texts.contains("Summarize the failing test")
+        assert prompt_texts.contains("Investigate the flaky checkout test")
+        assert !prompt_texts.contains("Next day")
+        assert !prompt_texts.contains("Out of window")
+    }
+}
+
+test "codex window filters events and history" {
+    provide { std.sys.Host } {
+        let start = recap.parse_rfc3339("2026-01-15T10:00:02Z") ?? std.time.Timestamp { ns: 0i64 }
+        let end = recap.parse_rfc3339("2026-01-15T10:00:04Z") ?? std.time.Timestamp { ns: 0i64 }
+        let req = CollectRequest { start: start, end: end }
+        let out = recap.collect_codex(cdtest_cfg("tests/fixtures/agents/codex"), req, recap.Trace.off())?
+        assert out.events.len() == 2
+        assert out.events[0].kind == "assistant_text"
+        assert out.events[1].kind == "command"
+        assert out.cursor is .Some(c) && c == "2026-01-15T10:00:03Z"
+    }
+}
+
+test "codex event ids follow the shared deterministic formula" {
+    provide { std.sys.Host } {
+        let out = recap.collect_codex(cdtest_cfg("tests/fixtures/agents/codex"), cdtest_window(), recap.Trace.off())?
+        let prompts = cdtest_by_kind(out.events, "prompt")
+        let hist = if prompts[0].title is .Some(t) && t == "Investigate the flaky checkout test" {
+            prompts[0].clone()
+        } else {
+            prompts[1].clone()
+        }
+        assert hist.id == cdtest_evt_id("codex|sess-codex-hist|hist-1|0")
+    }
+}
+
+test "codex missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cd-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_codex(cdtest_cfg(missing.clone()), cdtest_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        let expected = "codex: store not found (${missing})\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "codex trace line reports files and window events" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_codex(cdtest_cfg("tests/fixtures/agents/codex"), cdtest_window(), recap.Trace.on())?
+        assert out.events.len() == 6
+        let expected = "codex: tests/fixtures/agents/codex: 2 rollout file(s), 2 parsed, 1 history prompt(s), 6 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_codex(cdtest_cfg("tests/fixtures/agents/codex"), cdtest_window(), recap.Trace.off())?
+        assert out2.events.len() == 6
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "codex redacts secrets in titles and payloads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cd-secret")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let dir = std.path.join(root, "sessions/2026/01/15")
+        std.sys.Fs.make_dir_all(dir)?
+        let secret = "sk-test1234567890abcdefghijklmnop"
+        let line = "{\"timestamp\":\"2026-01-15T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-secret\",\"cwd\":\"/repo\"}}\n{\"timestamp\":\"2026-01-15T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Use key ${secret} to call the API\"}]}}\n"
+        std.sys.Fs.write(std.path.join(dir, "rollout-secret.jsonl"), std.bytes.of_str(line))?
+        let out = recap.collect_codex(cdtest_cfg(root), cdtest_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        let title = cdtest_title_of(out.events[0])
+        assert !title.contains(secret)
+        assert !out.events[0].payload_json.contains(secret)
+        assert title.contains("[REDACTED]")
+    }
+}

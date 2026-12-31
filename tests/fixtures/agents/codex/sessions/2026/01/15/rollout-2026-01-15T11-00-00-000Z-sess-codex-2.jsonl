@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-15T11:00:00.000Z","type":"session_meta","payload":{"id":"sess-codex-2","cwd":"/repo/other"}}
+{"timestamp":"2026-01-15T11:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Summarize the failing test"}}
