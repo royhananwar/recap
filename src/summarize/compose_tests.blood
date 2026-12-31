@@ -1,0 +1,1433 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Loopback mock LLM server (same pattern as spikes/spike_http.blood)
+// ---------------------------------------------------------------------------
+
+pub const CPT_MOCK_KEY: str = "test-key"
+
+@derive(std.Json)
+priv struct CptChatMsg {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct CptChatChoice {
+    message: CptChatMsg
+    finish_reason: str
+}
+
+@derive(std.Json)
+priv struct CptChatEnvelope {
+    choices: Vec<CptChatChoice>
+}
+
+@derive(std.Json)
+priv struct CptPromptDetails {
+    cached_tokens: u64
+}
+
+@derive(std.Json)
+priv struct CptCompletionDetails {
+    reasoning_tokens: u64
+}
+
+@derive(std.Json)
+priv struct CptGoUsage {
+    billing_source: str
+    list_cost: f64
+    allowance: f64
+}
+
+@derive(std.Json)
+priv struct CptUsage {
+    prompt_tokens: u64
+    completion_tokens: u64
+    total_tokens: u64
+    prompt_tokens_details: CptPromptDetails
+    completion_tokens_details: CptCompletionDetails
+    cost: f64
+    opencode: CptGoUsage
+}
+
+@derive(std.Json)
+priv struct CptChatEnvelopeUsage {
+    choices: Vec<CptChatChoice>
+    usage: CptUsage
+}
+
+priv fn cpt_chat_ok(content: str) -> str {
+    let choices: Vec<CptChatChoice> = []
+    choices.push(CptChatChoice {
+        message: CptChatMsg { role: "assistant".clone(), content: content.clone() }
+        finish_reason: "stop".clone()
+    })
+    std.json.encode(CptChatEnvelope { choices: choices })
+}
+
+priv fn cpt_chat_ok_usage(content: str) -> str {
+    let choices: Vec<CptChatChoice> = []
+    choices.push(CptChatChoice {
+        message: CptChatMsg { role: "assistant".clone(), content: content.clone() }
+        finish_reason: "stop".clone()
+    })
+    std.json.encode(CptChatEnvelopeUsage {
+        choices: choices
+        usage: CptUsage {
+            prompt_tokens: 1876
+            completion_tokens: 412
+            total_tokens: 2288
+            prompt_tokens_details: CptPromptDetails { cached_tokens: 256 }
+            completion_tokens_details: CptCompletionDetails { reasoning_tokens: 0 }
+            cost: 0.0
+            opencode: CptGoUsage {
+                billing_source: "go".clone()
+                list_cost: 0.00052
+                allowance: 0.00052
+            }
+        }
+    })
+}
+
+priv fn cpt_http_json(status: u16, body: str) -> str {
+    let reason = if status == 200 { "OK" } else { "Error" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn cpt_bad(msg: str) -> str {
+    cpt_http_json(400, "{\"error\":{\"message\":\"$msg\"}}")
+}
+
+priv fn cpt_find_head_end(s: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), "\r\n\r\n")
+}
+
+priv fn cpt_header_value(request: str, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    let lower = std.text.ascii_lower_str(request)
+    for line in lower.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("${want}:") {
+            let rest = line[want.len() + 1..].trim()
+            if !rest.is_empty() { return .Some(rest.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cpt_content_length(request: str) -> u64 {
+    let head = match cpt_find_head_end(request) {
+        .Some(i) => request[0..i]
+        .None => request
+    }
+    for line in head.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let rest = line[15..].trim()
+            return std.num.parse_u64(rest) ?? 0
+        }
+    }
+    0
+}
+
+priv fn cpt_read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let .Some(head_end) = cpt_find_head_end(text) else {
+            if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+            continue
+        }
+        let need = head_end + 4 + cpt_content_length(text)
+        if text.len() >= need { return text }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+    }
+}
+
+priv fn cpt_body_str(root: view std.json.Value, key: str) -> str {
+    if root.get_view(key) is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn cpt_body_u64(root: view std.json.Value, key: str) -> Option<u64> {
+    if root.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn cpt_msg_len(root: view std.json.Value) -> u64 {
+    if root.get_view("messages") is .Some(m) && m.is_array() { m.len() } else { 0 }
+}
+
+priv fn cpt_msg_role(root: view std.json.Value, idx: u64) -> str {
+    if root.get_view("messages") is .Some(m) && m.is_array() {
+        if m.at_view(idx) is .Some(msg) {
+            if msg.get_view("role") is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+        }
+    }
+    ""
+}
+
+priv fn cpt_msg_content(root: view std.json.Value, idx: u64) -> str {
+    if root.get_view("messages") is .Some(m) && m.is_array() {
+        if m.at_view(idx) is .Some(msg) {
+            if msg.get_view("content") is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+        }
+    }
+    ""
+}
+
+priv fn cpt_digest_projects_len(digest: view std.json.Value) -> u64 {
+    if digest.get_view("projects") is .Some(p) && p.is_array() { p.len() } else { 0 }
+}
+
+priv fn cpt_digest_project_name(digest: view std.json.Value, idx: u64) -> str {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(idx) is .Some(p) && p.is_object() {
+            if p.get_view("project") is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+        }
+    }
+    ""
+}
+
+priv fn cpt_digest_sessions_len(digest: view std.json.Value, idx: u64) -> u64 {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(idx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(s) && s.is_array() { return s.len() }
+        }
+    }
+    0
+}
+
+priv fn cpt_digest_session_str(digest: view std.json.Value, pidx: u64, sidx: u64, key: str) -> str {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(pidx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                    if s.get_view(key) is .Some(v) && v.as_str() is .Some(t) { return t.clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpt_digest_session_u64(digest: view std.json.Value, pidx: u64, sidx: u64, key: str) -> Option<u64> {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(pidx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                    if s.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cpt_digest_session_bool(digest: view std.json.Value, pidx: u64, sidx: u64, key: str) -> bool {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(pidx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                    if s.get_view(key) is .Some(v) && v.as_bool() is .Some(b) { return b }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cpt_digest_session_array_len(digest: view std.json.Value, pidx: u64, sidx: u64, key: str) -> u64 {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(pidx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                    if s.get_view(key) is .Some(v) && v.is_array() { return v.len() }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn cpt_digest_session_array_str(digest: view std.json.Value, pidx: u64, sidx: u64, key: str, idx: u64) -> str {
+    if digest.get_view("projects") is .Some(ps) && ps.is_array() {
+        if ps.at_view(pidx) is .Some(p) && p.is_object() {
+            if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                    if s.get_view(key) is .Some(v) && v.is_array() {
+                        if v.at_view(idx) is .Some(e) && e.as_str() is .Some(t) { return t.clone() }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpt_digest_section_projects_len(digest: view std.json.Value, key: str) -> u64 {
+    if digest.get_view(key) is .Some(sec) && sec.is_object() {
+        if sec.get_view("projects") is .Some(ps) && ps.is_array() { return ps.len() }
+    }
+    0
+}
+
+priv fn cpt_digest_section_date(digest: view std.json.Value, key: str) -> str {
+    if digest.get_view(key) is .Some(sec) && sec.is_object() {
+        if sec.get_view("date") is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn cpt_digest_section_project_name(digest: view std.json.Value, key: str, idx: u64) -> str {
+    if digest.get_view(key) is .Some(sec) && sec.is_object() {
+        if sec.get_view("projects") is .Some(ps) && ps.is_array() {
+            if ps.at_view(idx) is .Some(p) && p.is_object() {
+                if p.get_view("project") is .Some(v) && v.as_str() is .Some(s) { return s.clone() }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpt_digest_section_session_str(digest: view std.json.Value, sec_key: str, pidx: u64, sidx: u64, key: str) -> str {
+    if digest.get_view(sec_key) is .Some(sec) && sec.is_object() {
+        if sec.get_view("projects") is .Some(ps) && ps.is_array() {
+            if ps.at_view(pidx) is .Some(p) && p.is_object() {
+                if p.get_view("sessions") is .Some(ss) && ss.is_array() {
+                    if ss.at_view(sidx) is .Some(s) && s.is_object() {
+                        if s.get_view(key) is .Some(v) && v.as_str() is .Some(t) { return t.clone() }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpt_base_request_ok(root: view std.json.Value, request: str, go: bool, max_tokens: u64) -> str {
+    let expected_model = if go { "deepseek-v4.1-flash" } else { "test-model" }
+    if cpt_body_str(root, "model") != expected_model { return "model mismatch" }
+    let actual_max = cpt_body_u64(root, "max_tokens") ?? 0
+    if actual_max != max_tokens { return "max_tokens mismatch ${actual_max}" }
+    if go {
+        if cpt_body_str(root, "reasoning_effort") != "none" { return "reasoning_effort mismatch" }
+        let session = cpt_header_value(request, "x-opencode-session") ?? ""
+        if !session.starts_with("ses_recap_") { return "session header mismatch" }
+    }
+    if cpt_header_value(request, "user-agent") != .Some("recap/0.1.0") { return "user-agent mismatch" }
+    if cpt_header_value(request, "authorization") != .Some("bearer test-key") { return "authorization mismatch" }
+    "ok"
+}
+
+priv fn cpt_digest_check_daily(digest: view std.json.Value, body: str) -> str {
+    if cpt_digest_projects_len(digest) != 2 { return "daily projects count" }
+    if cpt_digest_project_name(digest, 0) != "billing-api" { return "daily project 0 name" }
+    if cpt_digest_project_name(digest, 1) != "web-app" { return "daily project 1 name" }
+    if cpt_digest_sessions_len(digest, 0) != 1 { return "daily billing sessions" }
+    if cpt_digest_session_str(digest, 0, 0, "session") != "aaaaaaaa" { return "daily session id" }
+    if cpt_digest_session_u64(digest, 0, 0, "commit_count") != .Some(2) { return "daily commit_count" }
+    if cpt_digest_session_array_len(digest, 0, 0, "commits") != 2 { return "daily commits len" }
+    if cpt_digest_session_array_str(digest, 0, 0, "commits", 0) != "Handle session expiry in auth" { return "daily commit 0" }
+    if cpt_digest_session_array_str(digest, 0, 0, "commits", 1) != "Add login retry" { return "daily commit 1" }
+    if cpt_digest_session_array_len(digest, 0, 0, "files_touched") != 2 { return "daily files len" }
+    if cpt_digest_session_array_str(digest, 0, 0, "files_touched", 0) != "auth.rs" { return "daily file 0" }
+    if cpt_digest_session_array_str(digest, 0, 0, "files_touched", 1) != "session.rs" { return "daily file 1" }
+    if cpt_digest_session_array_str(digest, 0, 0, "commands_run", 0) != "cargo test" { return "daily command" }
+    if cpt_digest_session_array_str(digest, 0, 0, "activity", 0) != "accepted MR !7: Fix login timeout" { return "daily activity" }
+    if cpt_digest_session_array_str(digest, 0, 0, "open_questions", 0) != "Should retries use backoff?" { return "daily question" }
+    if cpt_digest_session_bool(digest, 0, 0, "discussion_only") { return "daily discussion_only" }
+    if cpt_digest_session_array_len(digest, 0, 0, "prompts") != 1 { return "daily prompts len" }
+    if cpt_digest_session_array_str(digest, 0, 0, "prompts", 0) != "Fix login timeout" { return "daily prompt 0" }
+    if cpt_digest_session_str(digest, 0, 0, "time") == "" { return "daily time" }
+    if body.contains("payload_marker_report") { return "daily raw payload leak" }
+    if body.contains("raw prompt marker") { return "daily raw prompt leak" }
+    "ok"
+}
+
+priv fn cpt_digest_check_week(digest: view std.json.Value) -> str {
+    let rs = match digest.get_view("range_start") {
+        .Some(v) => if v.as_str() is .Some(s) { s.clone() } else { "" }
+        .None => ""
+    }
+    if rs != "2026-12-21" { return "week range_start" }
+    let re = match digest.get_view("range_end") {
+        .Some(v) => if v.as_str() is .Some(s) { s.clone() } else { "" }
+        .None => ""
+    }
+    if re != "2026-12-27" { return "week range_end" }
+    if cpt_digest_projects_len(digest) != 2 { return "week projects count" }
+    if cpt_digest_project_name(digest, 0) != "billing-api" { return "week billing name" }
+    if cpt_digest_sessions_len(digest, 0) != 2 { return "week billing sessions" }
+    if cpt_digest_session_str(digest, 0, 0, "date") != "2026-12-24" { return "week session0 date" }
+    if cpt_digest_session_str(digest, 0, 0, "session") != "aaaaaaaa" { return "week session0 id" }
+    if cpt_digest_session_u64(digest, 0, 0, "commit_count") != .Some(2) { return "week session0 commits" }
+    if cpt_digest_session_str(digest, 0, 1, "date") != "2026-12-25" { return "week session1 date" }
+    if cpt_digest_session_str(digest, 0, 1, "session") != "cccccccc" { return "week session1 id" }
+    if cpt_digest_project_name(digest, 1) != "web-app" { return "week web name" }
+    "ok"
+}
+
+priv fn cpt_digest_check_standup(digest: view std.json.Value) -> str {
+    let date = match digest.get_view("date") {
+        .Some(v) => if v.as_str() is .Some(s) { s.clone() } else { "" }
+        .None => ""
+    }
+    if date != "2026-12-25" { return "standup date" }
+    if cpt_digest_section_date(digest, "yesterday") != "2026-12-24" { return "standup y date" }
+    if cpt_digest_section_date(digest, "today") != "2026-12-25" { return "standup t date" }
+    if cpt_digest_section_projects_len(digest, "yesterday") != 1 { return "standup y projects" }
+    if cpt_digest_section_project_name(digest, "yesterday", 0) != "billing-api" { return "standup y name" }
+    if cpt_digest_section_session_str(digest, "yesterday", 0, 0, "date") != "2026-12-24" { return "standup y session date" }
+    if cpt_digest_section_session_str(digest, "yesterday", 0, 0, "session") != "aaaaaaaa" { return "standup y session id" }
+    if cpt_digest_section_projects_len(digest, "today") != 1 { return "standup t projects" }
+    if cpt_digest_section_project_name(digest, "today", 0) != "web-app" { return "standup t name" }
+    if cpt_digest_section_session_str(digest, "today", 0, 0, "session") != "bbbbbbbb" { return "standup t session id" }
+    if digest.get_view("blockers") is .Some(bs) && bs.is_array() {
+        if bs.len() != 1 { return "standup blockers len" }
+        if bs.at_view(0) is .Some(b) && b.is_object() {
+            if b.get_view("project") is .Some(v) && v.as_str() is .Some(s) {
+                if s != "billing-api" { return "standup blocker project" }
+            }
+            if b.get_view("text") is .Some(v) && v.as_str() is .Some(s) {
+                if s != "Blocked: CI flake" { return "standup blocker text" }
+            }
+        }
+    } else {
+        return "standup blockers missing"
+    }
+    "ok"
+}
+
+priv fn cpt_mock_response(mode: str, index: u64, request: str) -> str {
+    let .Some(head_end) = cpt_find_head_end(request) else { return cpt_bad("incomplete request") }
+    let head = request[0..head_end]
+    let body = request[head_end + 4..]
+    let lines = head.lines()
+    if lines.is_empty() { return cpt_bad("empty request") }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return cpt_bad("bad request line") }
+    let method = parts[0]
+    let path = parts[1]
+    if method != "POST" || !path.ends_with("/chat/completions") {
+        return cpt_http_json(404, r#"{"error":{"message":"not found"}}"#)
+    }
+    if mode == "daily_http_500" {
+        return cpt_http_json(500, r#"{"error":{"message":"upstream down"}}"#)
+    }
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => return cpt_bad("invalid json body")
+    }
+    let go = mode == "week_ok_go"
+    let max_tokens: u64 = if go { 8000 } else { 3000 }
+    let base_check = cpt_base_request_ok(root, request, go, max_tokens)
+    if base_check != "ok" { return cpt_bad(base_check) }
+
+    if mode == "daily_ok" || mode == "daily_tokens" {
+        if cpt_msg_len(root) != 2 { return cpt_bad("daily message count") }
+        if cpt_msg_content(root, 0) != recap.CP_COMPOSE_SYSTEM_PROMPT { return cpt_bad("daily system prompt") }
+        let user = cpt_msg_content(root, 1)
+        let digest = match try std.json.Value.parse(user) {
+            .Ok(v) => v
+            .Err(_) => return cpt_bad("daily digest json")
+        }
+        let check = cpt_digest_check_daily(digest, body)
+        if check != "ok" { return cpt_bad(check) }
+        let content = r#"{"projects":[{"project":"billing-api","bullets":[{"text":"Fixed the login timeout: shipped session expiry + retry (2 commits) and merged MR !7.","sessions":["aaaaaaaa"]},{"text":"Open question: should retries use backoff?","sessions":["aaaaaaaa"]}]},{"project":"web-app","bullets":[{"text":"Started refactoring the nav bar in nav.rs.","sessions":["bbbbbbbb"]}]}]}"#
+        if mode == "daily_tokens" { return cpt_http_json(200, cpt_chat_ok_usage(content)) }
+        return cpt_http_json(200, cpt_chat_ok(content))
+    }
+
+    if mode == "daily_citation_repair" {
+        if index == 0 {
+            if cpt_msg_len(root) != 2 { return cpt_bad("daily repair msg0 count") }
+            if cpt_msg_content(root, 0) != recap.CP_COMPOSE_SYSTEM_PROMPT { return cpt_bad("daily repair system") }
+            let user = cpt_msg_content(root, 1)
+            let digest = match try std.json.Value.parse(user) {
+                .Ok(v) => v
+                .Err(_) => return cpt_bad("daily repair digest json")
+            }
+            let check = cpt_digest_check_daily(digest, body)
+            if check != "ok" { return cpt_bad(check) }
+            let bad = r#"{"projects":[{"project":"billing-api","bullets":[{"text":"Invalid citation bullet.","sessions":["zzzz"]},{"text":"Missing citation bullet.","sessions":[]}]}]}"#
+            return cpt_http_json(200, cpt_chat_ok(bad))
+        }
+        if cpt_msg_len(root) != 4 { return cpt_bad("daily repair retry message count") }
+        if cpt_msg_content(root, 0) != recap.CP_COMPOSE_SYSTEM_PROMPT { return cpt_bad("daily repair retry system") }
+        if cpt_msg_role(root, 2) != "assistant" { return cpt_bad("daily repair retry assistant role") }
+        if !cpt_msg_content(root, 2).contains("Invalid citation bullet.") { return cpt_bad("daily repair retry previous reply") }
+        if cpt_msg_role(root, 3) != "user" || cpt_msg_content(root, 3) != recap.CP_COMPOSE_REPAIR_PROMPT {
+            return cpt_bad("daily repair retry prompt")
+        }
+        let ok = r#"{"projects":[{"project":"billing-api","bullets":[{"text":"Repaired billing recap.","sessions":["aaaaaaaa"]}]}]}"#
+        return cpt_http_json(200, cpt_chat_ok(ok))
+    }
+
+    if mode == "daily_repair_fail" {
+        if index == 0 {
+            if cpt_msg_len(root) != 2 { return cpt_bad("daily fail msg0 count") }
+            return cpt_http_json(200, cpt_chat_ok("not json at all"))
+        }
+        if cpt_msg_len(root) != 4 { return cpt_bad("daily fail retry message count") }
+        if cpt_msg_role(root, 3) != "user" || cpt_msg_content(root, 3) != recap.CP_COMPOSE_REPAIR_PROMPT {
+            return cpt_bad("daily fail retry prompt")
+        }
+        return cpt_http_json(200, cpt_chat_ok("still not json"))
+    }
+
+    if mode == "week_ok_go" {
+        if cpt_msg_len(root) != 2 { return cpt_bad("week message count") }
+        if cpt_msg_content(root, 0) != recap.CP_WEEK_SYSTEM_PROMPT { return cpt_bad("week system prompt") }
+        let user = cpt_msg_content(root, 1)
+        let digest = match try std.json.Value.parse(user) {
+            .Ok(v) => v
+            .Err(_) => return cpt_bad("week digest json")
+        }
+        let check = cpt_digest_check_week(digest)
+        if check != "ok" { return cpt_bad(check) }
+        let content = r#"{"projects":[{"project":"billing-api","theme":"Auth stability","bullets":[{"text":"Shipped login timeout fixes across 2 sessions (2 commits) and merged MR !7.","sessions":["aaaaaaaa"]},{"text":"Added exponential backoff after a session citing a valid id.","sessions":["cccccccc"]}]}],"recurring_blockers":["Blocked: CI flake"],"next_week":[{"text":"Verify retry backoff in staging","kind":"continue"},{"text":"Decide retry tuning","kind":"follow_up"}]}"#
+        return cpt_http_json(200, cpt_chat_ok(content))
+    }
+
+    if mode == "standup_ok" || mode == "standup_clear" {
+        if cpt_msg_len(root) != 2 { return cpt_bad("standup message count") }
+        if cpt_msg_content(root, 0) != recap.CP_STANDUP_SYSTEM_PROMPT { return cpt_bad("standup system prompt") }
+        let user = cpt_msg_content(root, 1)
+        let digest = match try std.json.Value.parse(user) {
+            .Ok(v) => v
+            .Err(_) => return cpt_bad("standup digest json")
+        }
+        let check = cpt_digest_check_standup(digest)
+        if check != "ok" { return cpt_bad(check) }
+        if mode == "standup_clear" {
+            let content = r#"{"yesterday":[{"project":"billing-api","bullets":[{"text":"Yesterday standup.","sessions":["aaaaaaaa"]}]}],"today":[{"project":"web-app","bullets":[{"text":"Today standup.","sessions":["bbbbbbbb"]}]}],"blockers":[]}"#
+            return cpt_http_json(200, cpt_chat_ok(content))
+        }
+        let content = r#"{"yesterday":[{"project":"billing-api","bullets":[{"text":"Finished login timeout work and shipped session expiry.","sessions":["aaaaaaaa"]}]}],"today":[{"project":"web-app","bullets":[{"text":"Refactored nav bar layout.","sessions":["bbbbbbbb"]}]}],"blockers":[{"text":"CI flake is blocking billing verification","project":"billing-api","sessions":["aaaaaaaa"]}]}"#
+        return cpt_http_json(200, cpt_chat_ok(content))
+    }
+
+    cpt_bad("unknown mode")
+}
+
+priv fn cpt_handle_conn(move client: std.os.Fd, mode: str, index: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let request = cpt_read_http_request(client)?
+    let response = cpt_mock_response(mode, index, request)
+    std.sys.Net.send(client, std.bytes.of_str(response))?
+}
+
+priv fn cpt_serve(listener: std.os.Fd, mode: str, expected: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..expected {
+        let client = std.sys.Net.accept(listener)?
+        cpt_handle_conn(move client, mode, i)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures (ported from Rust compose tests)
+// ---------------------------------------------------------------------------
+
+priv fn cpt_summary(project: str, goal: str, outcome: str) -> SessionSummary {
+    SessionSummary {
+        goal: goal.clone()
+        outcome: outcome.clone()
+        project: project.clone()
+        files_touched: []
+        commands_run: []
+        open_questions: []
+        blockers: []
+        confidence: 0.0
+    }
+}
+
+priv fn cpt_event(id: str, kind: str, title: str, payload: str) -> Event {
+    Event {
+        id: id.clone()
+        source: "test".clone()
+        kind: kind.clone()
+        started_at: "2026-12-25T02:00:00Z".clone()
+        ended_at: .None
+        project_id: .Some("proj_1".clone())
+        title: .Some(title.clone())
+        payload_json: payload.clone()
+        confidence: 1.0
+        created_at: "2026-12-25T02:00:00Z".clone()
+    }
+}
+
+priv fn cpt_session_at(id: str, summary: SessionSummary, started_at: str, ended_at: str) -> Session {
+    Session {
+        id: id.clone()
+        started_at: started_at.clone()
+        ended_at: ended_at.clone()
+        project_id: .Some("proj_1".clone())
+        summary: .Some(summary.clone())
+        created_at: started_at.clone()
+        event_ids: []
+    }
+}
+
+priv fn cpt_compose_inputs() -> Vec<SessionInput> {
+    let billing_summary = SessionSummary {
+        goal: "Fix login timeout".clone()
+        outcome: "Committed 2: Handle session expiry in auth; Add login retry".clone()
+        project: "billing-api".clone()
+        files_touched: ["/repo/src/auth.rs".clone(), "/repo/src/session.rs".clone()]
+        commands_run: ["cargo test".clone()]
+        open_questions: ["Should retries use backoff?".clone()]
+        blockers: []
+        confidence: 1.0
+    }
+    let billing = SessionInput {
+        session: cpt_session_at(
+            "ses_aaaaaaaa1111",
+            billing_summary,
+            "2026-12-25T02:00:00Z",
+            "2026-12-25T03:00:00Z",
+        )
+        events: [
+            cpt_event(
+                "evt_a1",
+                "prompt",
+                "Fix login timeout",
+                r#"{"payload_marker_report":"not sent","text":"raw prompt marker"}"#,
+            ),
+            cpt_event("evt_a2", "git_commit", "Handle session expiry in auth", "{}"),
+            cpt_event("evt_a3", "git_commit", "Add login retry", "{}"),
+            cpt_event(
+                "evt_a4",
+                "file_write",
+                "/repo/src/auth.rs",
+                r#"{"file_path":"/repo/src/auth.rs"}"#,
+            ),
+            cpt_event(
+                "evt_a5",
+                "gitlab_mr",
+                "accepted MR !7: Fix login timeout",
+                r#"{"project_path":"acme/billing-api"}"#,
+            ),
+        ]
+    }
+    let web_summary = cpt_summary("web-app", "Refactor nav bar", "Modified 1 files: nav.rs")
+    let web = SessionInput {
+        session: cpt_session_at(
+            "ses_bbbbbbbb2222",
+            web_summary,
+            "2026-12-25T06:00:00Z",
+            "2026-12-25T07:00:00Z",
+        )
+        events: [
+            cpt_event("evt_b1", "prompt", "Refactor nav bar", "{}"),
+            cpt_event(
+                "evt_b2",
+                "file_write",
+                "/repo/web/nav.rs",
+                r#"{"file_path":"/repo/web/nav.rs"}"#,
+            ),
+        ]
+    }
+    [billing, web]
+}
+
+priv fn cpt_week_fixture() -> (WeekReport, Vec<SessionInput>) {
+    let billing_summary = SessionSummary {
+        goal: "Fix login timeout".clone()
+        outcome: "Committed 2: Handle session expiry in auth; Add login retry".clone()
+        project: "billing-api".clone()
+        files_touched: ["/repo/src/auth.rs".clone()]
+        commands_run: ["cargo test".clone()]
+        open_questions: ["Should retries use backoff?".clone()]
+        blockers: []
+        confidence: 0.0
+    }
+    let billing1 = SessionInput {
+        session: cpt_session_at(
+            "ses_aaaaaaaa1111",
+            billing_summary,
+            "2026-12-24T02:00:00Z",
+            "2026-12-24T03:00:00Z",
+        )
+        events: [
+            cpt_event("evt_a1", "prompt", "Fix login timeout", "{}"),
+            cpt_event("evt_a2", "git_commit", "Handle session expiry in auth", "{}"),
+            cpt_event("evt_a3", "git_commit", "Add login retry", "{}"),
+            cpt_event("evt_a5", "gitlab_mr", "accepted MR !7: Fix login timeout", "{}"),
+        ]
+    }
+    let billing2 = SessionInput {
+        session: cpt_session_at(
+            "ses_cccccccc4444",
+            cpt_summary("billing-api", "Tune retry backoff", "Committed 1: Add exponential backoff"),
+            "2026-12-25T04:00:00Z",
+            "2026-12-25T05:00:00Z",
+        )
+        events: [
+            cpt_event("evt_c1", "prompt", "Tune retry backoff", "{}"),
+            cpt_event("evt_c2", "git_commit", "Add exponential backoff", "{}"),
+        ]
+    }
+    let web = SessionInput {
+        session: cpt_session_at(
+            "ses_bbbbbbbb2222",
+            cpt_summary("web-app", "Refactor nav bar", "Modified 1 files: nav.rs"),
+            "2026-12-25T06:00:00Z",
+            "2026-12-25T07:00:00Z",
+        )
+        events: [
+            cpt_event("evt_b1", "prompt", "Refactor nav bar", "{}"),
+            cpt_event(
+                "evt_b2",
+                "file_write",
+                "/repo/web/nav.rs",
+                r#"{"file_path":"/repo/web/nav.rs"}"#,
+            ),
+        ]
+    }
+    let billing_project = WeekProject {
+        project: "billing-api".clone()
+        sessions: 2
+        commits: 2
+        days: 2
+        outcomes: [
+            ReportBullet {
+                text: "Deterministic billing outcome".clone()
+                session_ids: ["ses_aaaaaaaa1111".clone()]
+                event_ids: ["evt_a2".clone()]
+            },
+        ]
+    }
+    let web_project = WeekProject {
+        project: "web-app".clone()
+        sessions: 1
+        commits: 0
+        days: 1
+        outcomes: [
+            ReportBullet {
+                text: "Deterministic web outcome".clone()
+                session_ids: ["ses_bbbbbbbb2222".clone()]
+                event_ids: ["evt_b1".clone()]
+            },
+        ]
+    }
+    let report = WeekReport {
+        range_start: "2026-12-21".clone()
+        range_end: "2026-12-27".clone()
+        timezone: "UTC".clone()
+        themes: [
+            "billing-api: 2 session(s), 2 commit(s) across 2 day(s)".clone(),
+            "web-app: 1 session(s), 0 commit(s) across 1 day(s)".clone(),
+        ]
+        projects: [billing_project, web_project]
+        recurring_blockers: [
+            RecurringBlocker { text: "Blocked: CI flake".clone(), days: 3 },
+        ]
+        next_week: [
+            NextItem { text: "Continue deterministic".clone(), kind: "continue".clone() },
+        ]
+        markdown: "".clone()
+    }
+    let md = recap.render_week_plain(report)
+    report.markdown = md
+    (report, [billing1, billing2, web])
+}
+
+priv fn cpt_standup_fixture() -> (StandupReport, Vec<SessionInput>, Vec<SessionInput>) {
+    let y = SessionInput {
+        session: cpt_session_at(
+            "ses_aaaaaaaa1111",
+            cpt_summary("billing-api", "Fix login timeout", "Committed 1: Handle session expiry"),
+            "2026-12-24T02:00:00Z",
+            "2026-12-24T03:00:00Z",
+        )
+        events: [
+            cpt_event("evt_a1", "prompt", "Fix login timeout", "{}"),
+            cpt_event("evt_a2", "git_commit", "Handle session expiry in auth", "{}"),
+            cpt_event("evt_err", "tool_error", "CI flake failed", "{}"),
+        ]
+    }
+    let t = SessionInput {
+        session: cpt_session_at(
+            "ses_bbbbbbbb2222",
+            cpt_summary("web-app", "Refactor nav bar", "Committed 1: Fix nav layout"),
+            "2026-12-25T06:00:00Z",
+            "2026-12-25T07:00:00Z",
+        )
+        events: [
+            cpt_event("evt_b1", "prompt", "Refactor nav bar", "{}"),
+            cpt_event("evt_b2", "git_commit", "Fix nav layout", "{}"),
+        ]
+    }
+    let report = StandupReport {
+        date: "2026-12-25".clone()
+        timezone: "UTC".clone()
+        yesterday: DaySection {
+            date: "2026-12-24".clone()
+            projects: [
+                ProjectReport {
+                    project: "billing-api".clone()
+                    completed: [
+                        ReportBullet {
+                            text: "Deterministic billing".clone()
+                            session_ids: ["ses_aaaaaaaa1111".clone()]
+                            event_ids: ["evt_a2".clone()]
+                        },
+                    ]
+                    in_progress: [
+                        ReportBullet {
+                            text: "In progress billing".clone()
+                            session_ids: []
+                            event_ids: []
+                        },
+                    ]
+                    loose_ends: [
+                        ReportBullet {
+                            text: "Blocked: CI flake".clone()
+                            session_ids: ["ses_aaaaaaaa1111".clone()]
+                            event_ids: ["evt_err".clone()]
+                        },
+                    ]
+                },
+            ]
+        }
+        today: DaySection {
+            date: "2026-12-25".clone()
+            projects: [
+                ProjectReport {
+                    project: "web-app".clone()
+                    completed: [
+                        ReportBullet {
+                            text: "Deterministic web".clone()
+                            session_ids: ["ses_bbbbbbbb2222".clone()]
+                            event_ids: ["evt_b2".clone()]
+                        },
+                    ]
+                    in_progress: []
+                    loose_ends: []
+                },
+            ]
+        }
+        blockers: [
+            BlockerItem {
+                project: "billing-api".clone()
+                text: "Blocked: CI flake".clone()
+                session_ids: ["ses_aaaaaaaa1111".clone()]
+                event_ids: ["evt_err".clone()]
+            },
+        ]
+    }
+    (report, [y], [t])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "daily compose rewrites bullets and keeps valid evidence ids" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-daily")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            let before_md = report.markdown.clone()
+            scope {
+                let task = fork { try cpt_serve(listener, "daily_ok", 1) }
+                let after = recap.compose_daily(cfg, provider, report, inputs, Trace.off())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+
+                assert after.projects.len() == 2
+                assert after.projects[0].project == "billing-api"
+                assert after.projects[0].in_progress.len() == 0
+                assert after.projects[0].loose_ends.len() == 0
+                assert after.projects[0].completed.len() == 2
+                assert after.projects[0].completed[0].text == "Fixed the login timeout: shipped session expiry + retry (2 commits) and merged MR !7."
+                assert after.projects[0].completed[0].session_ids == ["ses_aaaaaaaa1111".clone()]
+                for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5"] {
+                    assert after.projects[0].completed[0].event_ids.contains(id)
+                }
+                assert !after.projects[0].completed[0].event_ids.contains("evt_a4")
+                assert after.projects[0].completed[1].text == "Open question: should retries use backoff?"
+                assert after.projects[1].project == "web-app"
+                assert after.projects[1].completed[0].text == "Started refactoring the nav bar in nav.rs."
+                assert after.projects[1].completed[0].session_ids == ["ses_bbbbbbbb2222".clone()]
+                assert after.projects[1].completed[0].event_ids == ["evt_b1".clone()]
+                assert after.markdown != before_md
+                assert after.markdown.contains("Fixed the login timeout: shipped session expiry")
+                assert after.markdown.contains("[aaaaaaaa]")
+                assert after.markdown.contains("## web-app")
+                assert !after.markdown.contains("committed 2:")
+            }
+        }
+    }
+}
+
+test "daily invalid citations trigger repair retry then success" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-repair")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            let web_before = report.projects[1].clone()
+            scope {
+                let task = fork { try cpt_serve(listener, "daily_citation_repair", 2) }
+                let after = recap.compose_daily(cfg, provider, report, inputs, Trace.on())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                let stderr = std.sys.Stdio.Capture.stderr_text()?
+                assert stderr.contains("compose reply was not the expected recap JSON → repair retry")
+                assert stderr.contains("compose ok (after repair) in ")
+                assert after.projects[0].completed.len() == 1
+                assert after.projects[0].completed[0].text == "Repaired billing recap."
+                assert after.projects[0].completed[0].session_ids == ["ses_aaaaaaaa1111".clone()]
+                for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5"] {
+                    assert after.projects[0].completed[0].event_ids.contains(id)
+                }
+                assert std.json.encode(after.projects[1].completed) == std.json.encode(web_before.completed)
+                assert std.json.encode(after.projects[1].in_progress) == std.json.encode(web_before.in_progress)
+                assert after.markdown.contains("Repaired billing recap.")
+                assert after.markdown.contains("In progress: Refactor nav bar")
+            }
+        }
+    }
+}
+
+test "daily second failure falls back unchanged with reason" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-fail")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            let before_projects = report.projects.clone()
+            let before_md = report.markdown.clone()
+            scope {
+                let task = fork { try cpt_serve(listener, "daily_repair_fail", 2) }
+                let after = recap.compose_daily(cfg, provider, report, inputs, Trace.on())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                let stderr = std.sys.Stdio.Capture.stderr_text()?
+                assert stderr.contains("compose failed in ")
+                assert stderr.contains("invalid JSON reply after retry → deterministic report")
+                assert stderr.contains("warning: llm: invalid JSON reply after retry — using deterministic text")
+                assert std.json.encode(after.projects) == std.json.encode(before_projects)
+                assert after.markdown == before_md
+                assert after.markdown.contains("committed 2:")
+            }
+        }
+    }
+}
+
+test "daily http 500 falls back with one warning and no retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-500")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            let before_md = report.markdown.clone()
+            scope {
+                let task = fork { try cpt_serve(listener, "daily_http_500", 1) }
+                let after = recap.compose_daily(cfg, provider, report, inputs, Trace.on())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                let stderr = std.sys.Stdio.Capture.stderr_text()?
+                assert stderr.contains("HTTP 500: upstream down")
+                assert stderr.contains("compose request failed in ")
+                assert stderr.contains("→ deterministic report")
+                assert stderr.contains("warning: llm:")
+                assert after.markdown == before_md
+            }
+        }
+    }
+}
+
+test "weekly go compose uses 8000 token budget and applies shape" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-week")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let endpoint = "http://127.0.0.1:${port}/v1"
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("OPENCODE_API_KEY", "test-key")?
+            .set("RECAP_OPENCODE_GO_BASE", endpoint.clone())?
+            .unset("RECAP_LLM_API_KEY")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            assert provider.is_go
+            let (report, inputs) = cpt_week_fixture()
+            let before = report.clone()
+            scope {
+                let task = fork { try cpt_serve(listener, "week_ok_go", 1) }
+                let after = recap.compose_week(cfg, provider, report, inputs, Trace.off())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                assert after.projects[0].outcomes.len() == 2
+                assert after.projects[0].outcomes[0].text == "Shipped login timeout fixes across 2 sessions (2 commits) and merged MR !7."
+                assert after.projects[0].outcomes[0].session_ids == ["ses_aaaaaaaa1111".clone()]
+                for id in ["evt_a1", "evt_a2", "evt_a3", "evt_a5"] {
+                    assert after.projects[0].outcomes[0].event_ids.contains(id)
+                }
+                assert !after.projects[0].outcomes[0].event_ids.contains("evt_c2")
+                assert after.projects[0].outcomes[1].session_ids == ["ses_cccccccc4444".clone()]
+                for id in ["evt_c1", "evt_c2"] {
+                    assert after.projects[0].outcomes[1].event_ids.contains(id)
+                }
+                assert after.themes[0] == "billing-api: Auth stability"
+                assert after.themes[1] == "web-app: 1 session(s), 0 commit(s) across 1 day(s)"
+                assert std.json.encode(after.projects[1].outcomes) == std.json.encode(before.projects[1].outcomes)
+                assert after.recurring_blockers.len() == 1
+                assert after.recurring_blockers[0].text == "Blocked: CI flake"
+                assert after.recurring_blockers[0].days == 3
+                assert after.next_week.len() == 2
+                assert after.next_week[1].kind == "follow_up"
+                assert after.markdown.contains("billing-api: Auth stability")
+                assert after.markdown.contains("Shipped login timeout fixes")
+                assert after.markdown.contains("Deterministic web outcome")
+                assert after.markdown.contains("Continue: Verify retry backoff in staging")
+                assert after.markdown.contains("Blocked: CI flake (3 days)")
+                assert !after.markdown.contains("Continue deterministic")
+            }
+        }
+    }
+}
+
+test "standup compose applies yesterday today and blockers shapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-standup")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let (report, y_inputs, t_inputs) = cpt_standup_fixture()
+            scope {
+                let task = fork { try cpt_serve(listener, "standup_ok", 1) }
+                let after = recap.compose_standup(cfg, provider, report, y_inputs, t_inputs, Trace.off())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                let y = after.yesterday.projects[0]
+                assert y.completed.len() == 1
+                assert y.completed[0].text == "Finished login timeout work and shipped session expiry."
+                assert y.in_progress.len() == 0
+                assert y.loose_ends.len() == 0
+                assert y.completed[0].session_ids == ["ses_aaaaaaaa1111".clone()]
+                for id in ["evt_a1", "evt_a2", "evt_err"] {
+                    assert y.completed[0].event_ids.contains(id)
+                }
+                let t = after.today.projects[0]
+                assert t.completed.len() == 1
+                assert t.completed[0].text == "Refactored nav bar layout."
+                assert t.completed[0].session_ids == ["ses_bbbbbbbb2222".clone()]
+                for id in ["evt_b1", "evt_b2"] {
+                    assert t.completed[0].event_ids.contains(id)
+                }
+                assert after.blockers.len() == 1
+                assert after.blockers[0].project == "billing-api"
+                assert after.blockers[0].text == "CI flake is blocking billing verification"
+                assert after.blockers[0].session_ids == ["ses_aaaaaaaa1111".clone()]
+                for id in ["evt_a1", "evt_a2", "evt_err"] {
+                    assert after.blockers[0].event_ids.contains(id)
+                }
+                let md = recap.render_standup_plain(after)
+                assert md.contains("Finished login timeout work and shipped session expiry.")
+                assert md.contains("Refactored nav bar layout.")
+                assert md.contains("- [billing-api] CI flake is blocking billing verification [aaaaaaaa]")
+                assert !md.contains("Deterministic billing")
+            }
+        }
+    }
+}
+
+test "standup empty blockers array clears blockers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-standup-clear")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let (report, y_inputs, t_inputs) = cpt_standup_fixture()
+            scope {
+                let task = fork { try cpt_serve(listener, "standup_clear", 1) }
+                let after = recap.compose_standup(cfg, provider, report, y_inputs, t_inputs, Trace.off())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                assert after.blockers.len() == 0
+                assert after.yesterday.projects[0].completed[0].text == "Yesterday standup."
+                assert after.today.projects[0].completed[0].text == "Today standup."
+            }
+        }
+    }
+}
+
+test "verbose token and compose trace lines match contract" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-tokens")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "test-key")?
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let endpoint = "http://127.0.0.1:${port}/v1"
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"$endpoint\"\nmodel = \"test-model\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            scope {
+                let task = fork { try cpt_serve(listener, "daily_tokens", 1) }
+                let after = recap.compose_daily(cfg, provider, report, inputs, Trace.on())
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                let stderr = std.sys.Stdio.Capture.stderr_text()?
+                assert stderr.contains("llm: provider local · model test-model · endpoint http://127.0.0.1:${port}/v1")
+                assert stderr.contains("llm: compose: 2 project(s), 2 session(s) of facts for the daily recap")
+                assert stderr.contains("llm: tokens: 1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go")
+                assert stderr.contains("llm: compose ok in ")
+                assert stderr.contains("(2 project(s), 3 bullet(s), human-language recap)")
+                assert !stderr.contains("warning: llm:")
+                assert after.projects[0].completed[0].text == "Fixed the login timeout: shipped session expiry + retry (2 commits) and merged MR !7."
+            }
+        }
+    }
+}
+
+test "no key falls back without network call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp-nokey")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", std.path.join(root.clone(), "cfg"))?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_OPENCODE_GO_BASE", "http://127.0.0.1:1/v1")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n")?
+            let provider = recap.provider_from_config(cfg)
+            let inputs = cpt_compose_inputs()
+            let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+            let before_projects = report.projects.clone()
+            let before_md = report.markdown.clone()
+            let after = recap.compose_daily(cfg, provider, report, inputs, Trace.on())
+            let stderr = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr.contains("llm: compose skipped: no API key configured (run `recap llm connect`) → deterministic report")
+            assert stderr.contains("warning: llm: no API key configured (run `recap llm connect`) — using deterministic text")
+            assert !stderr.contains("compose request failed")
+            assert !stderr.contains("llm: tokens:")
+            assert std.json.encode(after.projects) == std.json.encode(before_projects)
+            assert after.markdown == before_md
+        }
+    }
+}
