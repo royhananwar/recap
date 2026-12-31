@@ -1,0 +1,1116 @@
+namespace recap
+
+priv fn dt_mk_event(id: str, kind: str, title: str, started_at: str, payload: str, project: Option<str>) -> recap.Event {
+    recap.Event {
+        id: id.clone()
+        source: "test"
+        kind: kind.clone()
+        started_at: started_at.clone()
+        ended_at: .None
+        project_id: project.clone()
+        title: if title.len() == 0 { .None } else { .Some(title.clone()) }
+        payload_json: payload.clone()
+        confidence: 0.0
+        created_at: "2026-12-25T00:00:00Z"
+    }
+}
+
+priv fn dt_mk_session(id: str, project_id: Option<str>, summary: recap.SessionSummary) -> recap.Session {
+    recap.Session {
+        id: id.clone()
+        started_at: "2026-12-25T02:00:00Z"
+        ended_at: "2026-12-25T03:00:00Z"
+        project_id: project_id.clone()
+        summary: .Some(summary.clone())
+        created_at: "2026-12-25T00:00:00Z"
+        event_ids: []
+    }
+}
+
+priv fn dt_empty_summary() -> recap.SessionSummary {
+    recap.SessionSummary {
+        goal: ""
+        outcome: ""
+        project: ""
+        files_touched: []
+        commands_run: []
+        open_questions: []
+        blockers: []
+        confidence: 0.0
+    }
+}
+
+priv fn dt_summary_full(project: str, goal: str, outcome: str, blockers: Vec<str>, open_questions: Vec<str>) -> recap.SessionSummary {
+    recap.SessionSummary {
+        goal: goal.clone()
+        outcome: outcome.clone()
+        project: project.clone()
+        files_touched: []
+        commands_run: []
+        open_questions: open_questions.clone()
+        blockers: blockers.clone()
+        confidence: 1.0
+    }
+}
+
+priv fn dt_summary(project: str, goal: str, outcome: str) -> recap.SessionSummary {
+    dt_summary_full(project, goal, outcome, [], [])
+}
+
+priv fn dt_set_blockers(input: recap.SessionInput, blockers: Vec<str>) -> recap.SessionInput {
+    let old = if input.session.summary is .Some(s) { s.clone() } else { dt_empty_summary() }
+    let new_sum = recap.SessionSummary {
+        goal: old.goal.clone()
+        outcome: old.outcome.clone()
+        project: old.project.clone()
+        files_touched: old.files_touched.clone()
+        commands_run: old.commands_run.clone()
+        open_questions: old.open_questions.clone()
+        blockers: blockers.clone()
+        confidence: old.confidence
+    }
+    let s = input.session
+    let new_session = recap.Session {
+        id: s.id.clone()
+        started_at: s.started_at.clone()
+        ended_at: s.ended_at.clone()
+        project_id: s.project_id.clone()
+        summary: .Some(new_sum)
+        created_at: s.created_at.clone()
+        event_ids: s.event_ids.clone()
+    }
+    recap.SessionInput { session: new_session, events: input.events.clone() }
+}
+
+priv fn dt_set_outcome(input: recap.SessionInput, outcome: str) -> recap.SessionInput {
+    let old = if input.session.summary is .Some(s) { s.clone() } else { dt_empty_summary() }
+    let new_sum = recap.SessionSummary {
+        goal: old.goal.clone()
+        outcome: outcome.clone()
+        project: old.project.clone()
+        files_touched: old.files_touched.clone()
+        commands_run: old.commands_run.clone()
+        open_questions: old.open_questions.clone()
+        blockers: old.blockers.clone()
+        confidence: old.confidence
+    }
+    let s = input.session
+    let new_session = recap.Session {
+        id: s.id.clone()
+        started_at: s.started_at.clone()
+        ended_at: s.ended_at.clone()
+        project_id: s.project_id.clone()
+        summary: .Some(new_sum)
+        created_at: s.created_at.clone()
+        event_ids: s.event_ids.clone()
+    }
+    recap.SessionInput { session: new_session, events: input.events.clone() }
+}
+
+priv fn dt_commit_session() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_p1", "prompt", "Fix the login bug", "2026-12-25T02:00:00Z", "{}", .Some("proj_a")),
+        dt_mk_event("evt_w1", "file_write", "/repo/src/login.rs", "2026-12-25T02:10:00Z", "{\"file_path\":\"/repo/src/login.rs\"}", .Some("proj_a")),
+        dt_mk_event("evt_c1", "git_commit", "fix: login redirect", "2026-12-25T02:30:00Z", "{\"hash\":\"abc\"}", .Some("proj_a")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_aaaa11112222", .Some("proj_a"), dt_summary("acme", "Fix the login bug", "Committed 1: fix: login redirect"))
+        events: events
+    }
+}
+
+priv fn dt_assistant_session() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_p2", "prompt", "Refactor parser", "2026-12-25T03:00:00Z", "{}", .Some("proj_a")),
+        dt_mk_event("evt_t1", "assistant_text", "Refactored parser\nAdded tests", "2026-12-25T03:10:00Z", "{\"text\":\"Refactored parser\\nAdded tests\"}", .Some("proj_a")),
+        dt_mk_event("evt_w2", "file_write", "/repo/src/parser.rs", "2026-12-25T03:15:00Z", "{\"file_path\":\"/repo/src/parser.rs\"}", .Some("proj_a")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_bbbb33334444", .Some("proj_a"), dt_summary("acme", "Refactor parser", "Refactored parser"))
+        events: events
+    }
+}
+
+priv fn dt_edit_only_session() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_p3", "prompt", "Tweak styles", "2026-12-25T04:00:00Z", "{}", .Some("proj_b")),
+        dt_mk_event("evt_w3", "file_write", "/repo/src/a.css", "2026-12-25T04:05:00Z", "{\"file_path\":\"/repo/src/a.css\"}", .Some("proj_b")),
+        dt_mk_event("evt_w4", "file_write", "/repo/src/b.css", "2026-12-25T04:06:00Z", "{\"file_path\":\"/repo/src/b.css\"}", .Some("proj_b")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_cccc55556666", .Some("proj_b"), dt_summary("beta", "Tweak styles", "Modified 2 files: a.css, b.css"))
+        events: events
+    }
+}
+
+priv fn dt_error_question_session() -> recap.SessionInput {
+    let s = dt_summary_full("beta", "Why does auth fail?", "Worked on beta", ["permission denied"], ["Why does auth fail?"])
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_p4", "prompt", "Why does auth fail?", "2026-12-25T05:00:00Z", "{}", .Some("proj_b")),
+        dt_mk_event("evt_e1", "tool_error", "permission denied", "2026-12-25T05:05:00Z", "{}", .Some("proj_b")),
+        dt_mk_event("evt_w5", "file_write", "/repo/src/auth.rs", "2026-12-25T05:06:00Z", "{\"file_path\":\"/repo/src/auth.rs\"}", .Some("proj_b")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_dddd77778888", .Some("proj_b"), s)
+        events: events
+    }
+}
+
+priv fn dt_status_session() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_p5", "prompt", "Add feature", "2026-12-25T06:00:00Z", "{}", .Some("proj_c")),
+        dt_mk_event("evt_c2", "git_commit", "wip: partial", "2026-12-25T06:10:00Z", "{}", .Some("proj_c")),
+        dt_mk_event("evt_s1", "git_status", "Uncommitted changes in 2 files", "2026-12-25T06:30:00Z", "{\"files\":[\"a.rs\",\"b.rs\"]}", .Some("proj_c")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_eeee99990000", .Some("proj_c"), dt_summary("gamma", "Add feature", "Committed 1: wip: partial"))
+        events: events
+    }
+}
+
+priv fn dt_activity_only_session() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_g1", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T09:00:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")),
+        dt_mk_event("evt_g2", "gitlab_mr", "accepted MR !7: Add billing retry", "2026-12-25T09:10:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_act1", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to royhananwar/ledgerly:main", "2 tool activity items"))
+        events: events
+    }
+}
+
+priv fn dt_event_map(events: Vec<recap.Event>) -> Map<str, recap.Event> {
+    let m: Map<str, recap.Event> = Map.new<str, recap.Event>()
+    for e in events {
+        m.insert(e.id.clone(), e.clone())
+    }
+    m
+}
+
+priv fn dt_has_word(words: Vec<str>, w: str) -> bool {
+    for x in words {
+        if x == w { return true }
+    }
+    false
+}
+
+priv fn dt_session_with_goal(id: str, project_id: Option<str>, project: str, goal: str, started_at: str, ended_at: str, events: Vec<recap.Event>) -> recap.SessionInput {
+    let session = recap.Session {
+        id: id.clone()
+        started_at: started_at.clone()
+        ended_at: ended_at.clone()
+        project_id: project_id.clone()
+        summary: .Some(dt_summary(project, goal, "Done"))
+        created_at: "2026-12-25T00:00:00Z"
+        event_ids: []
+    }
+    recap.SessionInput { session: session, events: events.clone() }
+}
+
+priv fn dt_commit_events(prefix: str, project_id: Option<str>) -> Vec<recap.Event> {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("${prefix}_p", "prompt", "Work", "2026-12-25T06:27:00Z", "{}", project_id.clone()),
+        dt_mk_event("${prefix}_c", "git_commit", "feat: done", "2026-12-25T06:40:00Z", "{}", project_id.clone()),
+    ]
+    events
+}
+
+priv fn dt_edit_events(prefix: str, project_id: Option<str>) -> Vec<recap.Event> {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("${prefix}_p", "prompt", "Work", "2026-12-25T06:27:00Z", "{}", project_id.clone()),
+        dt_mk_event("${prefix}_w", "file_write", "/repo/a.rs", "2026-12-25T06:30:00Z", "{\"file_path\":\"/repo/a.rs\"}", project_id.clone()),
+    ]
+    events
+}
+
+priv fn dt_unassigned_completed() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_u1", "prompt", "Do alpha", "2026-12-25T02:00:00Z", "{}", .None),
+        dt_mk_event("evt_u2", "assistant_text", "Done alpha", "2026-12-25T02:10:00Z", "{}", .None),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_uaaa1111", .None, dt_summary("ignored", "Do alpha", "Done alpha"))
+        events: events
+    }
+}
+
+priv fn dt_unassigned_edit_only() -> recap.SessionInput {
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_u3", "prompt", "Do beta", "2026-12-25T02:20:00Z", "{}", .None),
+        dt_mk_event("evt_u4", "file_write", "/tmp/lib.rs", "2026-12-25T02:25:00Z", "{\"file_path\":\"/tmp/lib.rs\"}", .None),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_ubbb2222", .None, dt_summary("ignored", "Do beta", ""))
+        events: events
+    }
+}
+
+priv fn dt_unassigned_blocked() -> recap.SessionInput {
+    let s = dt_summary_full("ignored", "Do gamma", "Done gamma", ["stuck"], [])
+    let events: Vec<recap.Event> = [
+        dt_mk_event("evt_u5", "prompt", "Do gamma", "2026-12-25T02:40:00Z", "{}", .None),
+        dt_mk_event("evt_u6", "assistant_text", "Done gamma", "2026-12-25T02:45:00Z", "{}", .None),
+    ]
+    recap.SessionInput {
+        session: dt_mk_session("ses_ucccc3333", .None, s)
+        events: events
+    }
+}
+
+priv fn dt_prompt_and_text_events(prefix: str, title: str, project_id: Option<str>) -> Vec<recap.Event> {
+    let evs: Vec<recap.Event> = [
+        dt_mk_event("${prefix}_e", "prompt", title.clone(), "2026-12-25T02:00:00Z", "{}", project_id.clone()),
+        dt_mk_event("${prefix}_e_t", "assistant_text", "Done", "2026-12-25T02:01:00Z", "{}", project_id.clone()),
+    ]
+    evs
+}
+
+priv fn dt_assistant_events(prefix: str) -> Vec<recap.Event> {
+    let evs: Vec<recap.Event> = [
+        dt_mk_event("${prefix}_p", "prompt", "Work", "2026-12-25T06:27:00Z", "{}", .Some("p_a")),
+        dt_mk_event("${prefix}_t", "assistant_text", "Shipped it", "2026-12-25T06:50:00Z", "{\"text\":\"Shipped it\"}", .Some("p_a")),
+    ]
+    evs
+}
+
+test "commit_led_completed_bullet_and_evidence" {
+    provide { std.sys.Host } {
+        let input = dt_commit_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 1
+        let p = report.projects[0]
+        assert p.project == "acme"
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "Fix the login bug — committed 1: fix: login redirect"
+        assert p.completed[0].session_ids.len() == 1 && p.completed[0].session_ids[0] == "ses_aaaa11112222"
+        assert p.completed[0].event_ids.len() == 2
+        assert p.completed[0].event_ids[0] == "evt_p1"
+        assert p.completed[0].event_ids[1] == "evt_c1"
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 0
+        assert !report.markdown.is_empty()
+        assert !report.generated_at.is_empty()
+        assert report.date == "2026-12-25"
+        assert report.timezone == "UTC"
+    }
+}
+
+test "assistant_led_completed_without_in_progress" {
+    provide { std.sys.Host } {
+        let input = dt_assistant_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "Refactor parser — Refactored parser"
+        assert p.completed[0].event_ids.len() == 3
+        assert p.completed[0].event_ids[0] == "evt_p2"
+        assert p.completed[0].event_ids[1] == "evt_t1"
+        assert p.completed[0].event_ids[2] == "evt_w2"
+        assert p.in_progress.len() == 0
+    }
+}
+
+test "assistant_completed_avoids_duplicating_goal" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p", "prompt", "Ship it", "2026-12-25T02:00:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_t", "assistant_text", "ok", "2026-12-25T02:01:00Z", "{}", .Some("p")),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_1", .Some("p"), dt_summary("acme", "Ship it", "Ship it"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects[0].completed[0].text == "Ship it"
+    }
+}
+
+test "edit_only_is_in_progress_only" {
+    provide { std.sys.Host } {
+        let input = dt_edit_only_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.project == "beta"
+        assert p.completed.len() == 0
+        assert p.in_progress.len() == 1
+        assert p.in_progress[0].text == "In progress: Tweak styles"
+        assert p.in_progress[0].event_ids.len() == 3
+        assert p.in_progress[0].event_ids[0] == "evt_p3"
+        assert p.in_progress[0].event_ids[1] == "evt_w3"
+        assert p.in_progress[0].event_ids[2] == "evt_w4"
+        assert p.loose_ends.len() == 0
+    }
+}
+
+test "error_and_question_produce_blocked_and_open_bullets" {
+    provide { std.sys.Host } {
+        let input = dt_error_question_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 0
+        assert p.in_progress.len() == 1
+        assert p.in_progress[0].text == "In progress: Why does auth fail?"
+        assert p.in_progress[0].event_ids.len() == 2
+        assert p.in_progress[0].event_ids[0] == "evt_p4"
+        assert p.in_progress[0].event_ids[1] == "evt_w5"
+        assert !p.in_progress[0].text.starts_with("Blocked:")
+        assert p.loose_ends.len() == 2
+        assert p.loose_ends[0].text == "Blocked: permission denied"
+        assert p.loose_ends[0].event_ids.len() == 2
+        assert p.loose_ends[0].event_ids[0] == "evt_p4"
+        assert p.loose_ends[0].event_ids[1] == "evt_e1"
+        assert p.loose_ends[1].text == "Open: Why does auth fail?"
+        assert p.loose_ends[1].event_ids.len() == 1 && p.loose_ends[1].event_ids[0] == "evt_p4"
+    }
+}
+
+test "status_adds_in_progress_alongside_completed_commit" {
+    provide { std.sys.Host } {
+        let input = dt_status_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "Add feature — committed 1: wip: partial"
+        assert p.in_progress.len() == 1
+        assert p.in_progress[0].text == "Uncommitted changes in 2 files"
+        assert p.in_progress[0].event_ids.len() == 1 && p.in_progress[0].event_ids[0] == "evt_s1"
+    }
+}
+
+test "status_falls_back_to_title_without_payload_files" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p", "prompt", "Work", "2026-12-25T02:00:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_c", "git_commit", "feat: at least a commit", "2026-12-25T02:10:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_s", "git_status", "Uncommitted changes in 3 files", "2026-12-25T02:20:00Z", "{}", .Some("p")),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_1", .Some("p"), dt_summary("acme", "Work", "Committed 1: feat: at least a commit"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects[0].in_progress[0].text == "Uncommitted changes in 3 files"
+    }
+}
+
+test "unassigned_grouping_and_goal_fallback" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p", "prompt", "Fix build", "2026-12-25T02:00:00Z", "{}", .None),
+            dt_mk_event("evt_w", "file_write", "/tmp/x.rs", "2026-12-25T02:05:00Z", "{}", .None),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_1", .None, dt_summary("acme", "", ""))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 1
+        let p = report.projects[0]
+        assert p.project == "Unassigned"
+        assert p.completed.len() == 0
+        assert p.in_progress[0].text.starts_with("In progress: Fix build")
+    }
+}
+
+test "projects_order_completed_first_then_count_then_name" {
+    provide { std.sys.Host } {
+        let s_alpha = dt_summary_full("alpha", "Only notes", "Worked on alpha", ["stuck"], [])
+        let no_complete = recap.SessionInput {
+            session: dt_mk_session("ses_n1", .Some("p_none"), s_alpha)
+            events: [dt_mk_event("evt_n1", "prompt", "Only notes", "2026-12-25T02:00:00Z", "{}", .Some("p_none"))]
+        }
+        let no_complete2 = recap.SessionInput {
+            session: dt_mk_session("ses_n2", .Some("p_none"), dt_summary_full("alpha", "Only notes", "Worked on alpha", ["stuck"], []))
+            events: [dt_mk_event("evt_n1", "prompt", "Only notes", "2026-12-25T02:00:00Z", "{}", .Some("p_none"))]
+        }
+        let one_commit = dt_commit_session()
+        let two_commit_sessions = dt_commit_session()
+        two_commit_sessions.session.id = "ses_aaaa99990000"
+        let sessions: Vec<recap.SessionInput> = [no_complete, no_complete2, one_commit, two_commit_sessions]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 2
+        assert report.projects[0].project == "acme"
+        assert report.projects[1].project == "alpha"
+    }
+}
+
+test "projects_order_ties_put_unassigned_last" {
+    provide { std.sys.Host } {
+        let s1 = recap.SessionInput {
+            session: dt_mk_session("ses_1", .Some("p1"), dt_summary("zeta", "Do z", "Worked on zeta"))
+            events: dt_prompt_and_text_events("evt_1", "Do z", .Some("p1"))
+        }
+        let s2 = recap.SessionInput {
+            session: dt_mk_session("ses_2", .None, dt_summary("ignored", "Do a", "Worked on a"))
+            events: dt_prompt_and_text_events("evt_2", "Do a", .None)
+        }
+        let s3 = recap.SessionInput {
+            session: dt_mk_session("ses_3", .Some("p3"), dt_summary("alpha", "Do b", "Worked on b"))
+            events: dt_prompt_and_text_events("evt_3", "Do b", .Some("p3"))
+        }
+        let sessions: Vec<recap.SessionInput> = [s1, s2, s3]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 3
+        assert report.projects[0].project == "alpha"
+        assert report.projects[1].project == "zeta"
+        assert report.projects[2].project == "Unassigned"
+
+        let s4 = recap.SessionInput {
+            session: dt_mk_session("ses_4", .Some("p4"), dt_summary("beta", "Do c", "Worked on c"))
+            events: dt_prompt_and_text_events("evt_4", "Do c", .Some("p4"))
+        }
+        let s5 = recap.SessionInput {
+            session: dt_mk_session("ses_5", .Some("p5"), dt_summary("delta", "Do d", "Worked on d"))
+            events: dt_prompt_and_text_events("evt_5", "Do d", .Some("p5"))
+        }
+        let sessions2: Vec<recap.SessionInput> = [s4, s5]
+        let report2 = recap.build_daily_report("2026-12-25", "UTC", sessions2)
+        assert report2.projects.len() == 2
+    }
+}
+
+test "all_evidence_ids_exist_in_events" {
+    provide { std.sys.Host } {
+        let inputs: Vec<recap.SessionInput> = [
+            dt_commit_session(),
+            dt_assistant_session(),
+            dt_edit_only_session(),
+            dt_error_question_session(),
+            dt_status_session(),
+        ]
+        let all_events: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        for input in inputs {
+            for e in input.events {
+                all_events.insert(e.id.clone(), e.clone())
+            }
+        }
+        let report = recap.build_daily_report("2026-12-25", "UTC", inputs)
+        for p in report.projects {
+            for b in p.completed {
+                assert b.session_ids.len() > 0
+                for id in b.event_ids {
+                    assert all_events.contains(id)
+                }
+            }
+            for b in p.in_progress {
+                assert b.session_ids.len() > 0
+                for id in b.event_ids {
+                    assert all_events.contains(id)
+                }
+            }
+            for b in p.loose_ends {
+                assert b.session_ids.len() > 0
+                for id in b.event_ids {
+                    assert all_events.contains(id)
+                }
+            }
+        }
+        let raw = recap.render_raw(report, all_events, "UTC")
+        assert raw.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect")
+        assert raw.contains("  - [evt_e1] 05:05 tool_error: permission denied")
+    }
+}
+
+test "render_plain_structure" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [dt_commit_session(), dt_error_question_session()]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let md = recap.render_plain(report)
+        assert md == report.markdown
+        assert md.starts_with("# Recap — 2026-12-25 (UTC)\n")
+        let expected = "# Recap — 2026-12-25 (UTC)\n\n## acme\n\n### Completed\n- Fix the login bug — committed 1: fix: login redirect [aaaa1111]\n\n## beta\n\n### In progress\n- In progress: Why does auth fail? [dddd7777]\n\n### Loose ends\n- Blocked: permission denied [dddd7777]\n- Open: Why does auth fail? [dddd7777]\n"
+        assert md == expected
+        assert md.ends_with("\n")
+        let parts = md.split("## beta")
+        assert parts.len() == 2
+        let acme_block = parts[0]
+        assert !acme_block.contains("### In progress")
+        assert !acme_block.contains("### Loose ends")
+    }
+}
+
+test "render_plain_no_activity" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = []
+        let report = recap.build_daily_report("2026-12-25", "Asia/Jakarta", sessions)
+        assert report.projects.len() == 0
+        let md = recap.render_plain(report)
+        assert md == "# Recap — 2026-12-25 (Asia/Jakarta)\n\nNo activity recorded for this day.\n"
+        assert report.markdown == md
+    }
+}
+
+test "render_plain_empty_sections_are_no_activity" {
+    let report = recap.DailyReport {
+        date: "2026-12-25"
+        timezone: "UTC"
+        generated_at: "2026-12-25T00:00:00Z"
+        projects: [recap.ProjectReport { project: "acme", completed: [], in_progress: [], loose_ends: [] }]
+        markdown: ""
+    }
+    assert recap.render_plain(report) == "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+}
+
+test "render_plain_multiple_session_ids" {
+    let report = recap.DailyReport {
+        date: "2026-12-25"
+        timezone: "UTC"
+        generated_at: "2026-12-25T00:00:00Z"
+        projects: [recap.ProjectReport {
+            project: "acme"
+            completed: [recap.ReportBullet {
+                text: "Shared bullet"
+                session_ids: ["ses_aaaa11112222", "ses_bbbb33334444"]
+                event_ids: []
+            }]
+            in_progress: []
+            loose_ends: []
+        }]
+        markdown: ""
+    }
+    let md = recap.render_plain(report)
+    assert md.contains("- Shared bullet [aaaa1111] [bbbb3333]\n")
+}
+
+test "render_raw_converts_timezones" {
+    provide { std.sys.Host } {
+        let commit = dt_commit_session()
+        let events = dt_event_map(commit.events)
+        let sessions: Vec<recap.SessionInput> = [commit]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+
+        let raw_utc = recap.render_raw(report, events, "UTC")
+        assert raw_utc.contains("  - [evt_p1] 02:00 prompt: Fix the login bug\n")
+        assert raw_utc.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect\n")
+        assert !raw_utc.contains("evt_w1")
+
+        let raw_jkt = recap.render_raw(report, events, "Asia/Jakarta")
+        assert raw_jkt.contains("  - [evt_p1] 09:00 prompt: Fix the login bug\n")
+        assert raw_jkt.contains("  - [evt_c1] 09:30 git_commit: fix: login redirect\n")
+
+        let plain = recap.render_plain(report)
+        let first_bullet_line = ""
+        for line in plain.lines() {
+            if line.starts_with("- ") {
+                first_bullet_line = own_text(line)
+                break
+            }
+        }
+        assert raw_utc.contains(first_bullet_line)
+        assert raw_utc.ends_with("\n")
+
+        let empty: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        let raw_missing = recap.render_raw(report, empty, "Not/AZone")
+        assert !raw_missing.contains("  - [evt_")
+        assert raw_missing.contains(first_bullet_line)
+        assert raw_missing.ends_with("\n")
+    }
+}
+
+test "render_raw_skips_missing_and_handles_no_title" {
+    provide { std.sys.Host } {
+        let events: Map<str, recap.Event> = Map.new<str, recap.Event>()
+        events.insert("evt_p1", dt_mk_event("evt_p1", "prompt", "", "2026-12-25T02:00:00Z", "{}", .Some("proj_a")))
+        events.insert("evt_c1", dt_mk_event("evt_c1", "git_commit", "fix: login redirect", "2026-12-25T02:30:00Z", "{}", .Some("proj_a")))
+        let input = dt_commit_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let raw = recap.render_raw(report, events, "UTC")
+        assert raw.contains("  - [evt_p1] 02:00 prompt: (no title)\n")
+        assert raw.contains("  - [evt_c1] 02:30 git_commit: fix: login redirect\n")
+        assert !raw.contains("evt_w1")
+    }
+}
+
+test "bullet_text_is_redacted" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p", "prompt", "Use token=abcdefghijklmnop", "2026-12-25T02:00:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_t", "assistant_text", "done", "2026-12-25T02:01:00Z", "{}", .Some("p")),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_1", .Some("p"), dt_summary("acme", "Use token=abcdefghijklmnop", "done"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let text = report.projects[0].completed[0].text
+        assert !text.contains("abcdefghijklmnop")
+        assert text.contains("[REDACTED]")
+    }
+}
+
+test "trivial_sessions_are_skipped_entirely" {
+    provide { std.sys.Host } {
+        let error_only = recap.SessionInput {
+            session: dt_mk_session("ses_t1", .Some("p_t1"), dt_summary_full("ghost", "Run glob", "Worked on ghost", ["glob failed"], []))
+            events: [dt_mk_event("evt_t1", "tool_error", "glob failed", "2026-12-25T07:00:00Z", "{}", .Some("p_t1"))]
+        }
+        let reads_only = recap.SessionInput {
+            session: dt_mk_session("ses_t2", .Some("p_t2"), dt_summary("ghost2", "Read files", "Worked on ghost2"))
+            events: [dt_mk_event("evt_t2", "file_read", "/repo/a.rs", "2026-12-25T07:10:00Z", "{\"file_path\":\"/repo/a.rs\"}", .Some("p_t2"))]
+        }
+        let status_only = recap.SessionInput {
+            session: dt_mk_session("ses_t3", .Some("p_t3"), dt_summary("ghost3", "Check status", "Worked on ghost3"))
+            events: [dt_mk_event("evt_t3", "git_status", "Uncommitted changes in 1 file", "2026-12-25T07:20:00Z", "{\"files\":[\"a.rs\"]}", .Some("p_t3"))]
+        }
+        let sessions: Vec<recap.SessionInput> = [error_only, reads_only, status_only]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 0
+        assert report.markdown == "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+
+        let error_only2 = recap.SessionInput {
+            session: dt_mk_session("ses_t1", .Some("p_t1"), dt_summary_full("ghost", "Run glob", "Worked on ghost", ["glob failed"], []))
+            events: [dt_mk_event("evt_t1", "tool_error", "glob failed", "2026-12-25T07:00:00Z", "{}", .Some("p_t1"))]
+        }
+        let reads_only2 = recap.SessionInput {
+            session: dt_mk_session("ses_t2", .Some("p_t2"), dt_summary("ghost2", "Read files", "Worked on ghost2"))
+            events: [dt_mk_event("evt_t2", "file_read", "/repo/a.rs", "2026-12-25T07:10:00Z", "{\"file_path\":\"/repo/a.rs\"}", .Some("p_t2"))]
+        }
+        let status_only2 = recap.SessionInput {
+            session: dt_mk_session("ses_t3", .Some("p_t3"), dt_summary("ghost3", "Check status", "Worked on ghost3"))
+            events: [dt_mk_event("evt_t3", "git_status", "Uncommitted changes in 1 file", "2026-12-25T07:20:00Z", "{\"files\":[\"a.rs\"]}", .Some("p_t3"))]
+        }
+        let sessions2: Vec<recap.SessionInput> = [dt_commit_session(), error_only2, reads_only2, status_only2]
+        let report2 = recap.build_daily_report("2026-12-25", "UTC", sessions2)
+        assert report2.projects.len() == 1
+        assert report2.projects[0].project == "acme"
+    }
+}
+
+test "blocked_bullets_only_appear_in_loose_ends" {
+    provide { std.sys.Host } {
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_blk1", .Some("p_b"), dt_summary_full("beta", "Fix auth", "Worked on beta", ["permission denied"], []))
+            events: [
+                dt_mk_event("evt_pb", "prompt", "Fix auth", "2026-12-25T08:00:00Z", "{}", .Some("p_b")),
+                dt_mk_event("evt_eb", "tool_error", "permission denied", "2026-12-25T08:05:00Z", "{}", .Some("p_b")),
+            ]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 0
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 1
+        assert p.loose_ends[0].text == "Blocked: permission denied"
+        assert p.loose_ends[0].event_ids.len() == 2
+        assert p.loose_ends[0].event_ids[0] == "evt_pb"
+        assert p.loose_ends[0].event_ids[1] == "evt_eb"
+        assert std.text.count(report.markdown, "Blocked: permission denied") == 1
+        assert !report.markdown.contains("### In progress")
+    }
+}
+
+test "assistant_text_with_blocker_is_not_completed" {
+    provide { std.sys.Host } {
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_blk2", .Some("p_b"), dt_summary_full("beta", "Fix auth", "Done", ["tests failed"], []))
+            events: [
+                dt_mk_event("evt_pb2", "prompt", "Fix auth", "2026-12-25T08:00:00Z", "{}", .Some("p_b")),
+                dt_mk_event("evt_tb2", "assistant_text", "Done", "2026-12-25T08:02:00Z", "{}", .Some("p_b")),
+                dt_mk_event("evt_eb2", "tool_error", "tests failed", "2026-12-25T08:05:00Z", "{}", .Some("p_b")),
+            ]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 0
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 1
+        assert p.loose_ends[0].text == "Blocked: tests failed"
+        assert std.text.count(report.markdown, "Blocked: tests failed") == 1
+    }
+}
+
+test "commit_session_with_blocker_is_completed_and_loose_end" {
+    provide { std.sys.Host } {
+        let input = dt_commit_session()
+        input.events.push(dt_mk_event("evt_err_last", "tool_error", "push rejected", "2026-12-25T02:40:00Z", "{}", .Some("proj_a")))
+        let input = dt_set_blockers(input, ["push rejected"])
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "Fix the login bug — committed 1: fix: login redirect"
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 1
+        assert p.loose_ends[0].text == "Blocked: push rejected"
+    }
+}
+
+test "single_file_status_uses_singular" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p_s", "prompt", "Work", "2026-12-25T02:00:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_c_s", "git_commit", "feat: base", "2026-12-25T02:10:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_s_s", "git_status", "Uncommitted changes in 1 file", "2026-12-25T02:20:00Z", "{\"files\":[\"a.rs\"]}", .Some("p")),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_1", .Some("p"), dt_summary("acme", "Work", "Committed 1: feat: base"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects[0].in_progress[0].text == "Uncommitted changes in 1 file"
+    }
+}
+
+test "completed_outcome_truncates_at_word_boundary" {
+    provide { std.sys.Host } {
+        let outcome = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega one two three four five six seven eight nine ten"
+        let events: Vec<recap.Event> = [
+            dt_mk_event("evt_p_w", "prompt", "Fix", "2026-12-25T02:00:00Z", "{}", .Some("p")),
+            dt_mk_event("evt_t_w", "assistant_text", outcome, "2026-12-25T02:01:00Z", "{}", .Some("p")),
+        ]
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_w", .Some("p"), dt_summary("acme", "Fix", outcome))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let text = report.projects[0].completed[0].text
+        assert std.text.char_count(text) <= 200
+        assert text.ends_with("…")
+        let trimmed = own_text(text[..text.len() - 3])
+        let parts = trimmed.split(" ")
+        let last_word = parts[parts.len() - 1]
+        assert dt_has_word(outcome.split(" "), last_word)
+    }
+}
+
+test "activity_only_session_produces_completed_bullets" {
+    provide { std.sys.Host } {
+        let input = dt_activity_only_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 1
+        let p = report.projects[0]
+        assert p.completed.len() == 2
+        assert p.completed[0].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_g1"
+        assert p.completed[0].session_ids.len() == 1 && p.completed[0].session_ids[0] == "ses_act1"
+        assert p.completed[1].text == "GitLab: accepted MR !7: Add billing retry"
+        assert p.completed[1].event_ids.len() == 1 && p.completed[1].event_ids[0] == "evt_g2"
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 0
+        assert report.markdown.contains("- GitLab: pushed to royhananwar/ledgerly:main [act1")
+    }
+}
+
+test "identical_activity_bullets_are_collapsed" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = []
+        for i in 0..4 {
+            events.push(dt_mk_event("evt_dup$i", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T09:0$i:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")))
+        }
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_dup", .Some("p_ledgerly"), dt_summary("ledgerly", "pushed to royhananwar/ledgerly:main", "4 tool activity items"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_dup0"
+    }
+}
+
+test "activity_bullets_cap_at_five" {
+    provide { std.sys.Host } {
+        let events: Vec<recap.Event> = []
+        for i in 0..7 {
+            let title = "opened issue #$i: Fix thing $i"
+            events.push(dt_mk_event("evt_cap$i", "gitlab_issue", title, "2026-12-25T10:0$i:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p_ledgerly")))
+        }
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_cap", .Some("p_ledgerly"), dt_summary("ledgerly", "opened issue #0: Fix thing 0", "7 tool activity items"))
+            events: events
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 5
+        assert p.completed[0].text == "GitLab: opened issue #0: Fix thing 0"
+        assert p.completed[4].text == "GitLab: opened issue #4: Fix thing 4"
+        assert p.in_progress.len() == 0
+    }
+}
+
+test "mixed_session_commit_bullet_then_activity_bullets" {
+    provide { std.sys.Host } {
+        let input = dt_commit_session()
+        input.events.push(dt_mk_event("evt_g_mix", "gitlab_push", "pushed to royhananwar/ledgerly:main", "2026-12-25T02:40:00Z", "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("proj_a")))
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 2
+        assert p.completed[0].text == "Fix the login bug — committed 1: fix: login redirect"
+        assert p.completed[0].event_ids.len() == 2
+        assert p.completed[0].event_ids[0] == "evt_p1"
+        assert p.completed[0].event_ids[1] == "evt_c1"
+        assert p.completed[1].text == "GitLab: pushed to royhananwar/ledgerly:main"
+        assert p.completed[1].event_ids.len() == 1 && p.completed[1].event_ids[0] == "evt_g_mix"
+        assert p.in_progress.len() == 0
+    }
+}
+
+test "jira_activity_uses_jira_label" {
+    provide { std.sys.Host } {
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_jira", .Some("p_ledgerly"), dt_empty_summary())
+            events: [dt_mk_event("evt_j1", "jira_issue", "moved LED-12 to In Progress", "2026-12-25T11:00:00Z", "{}", .Some("p_ledgerly"))]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "Jira: moved LED-12 to In Progress"
+        assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_j1"
+        assert p.in_progress.len() == 0
+    }
+}
+
+test "activity_title_is_redacted_truncated_and_has_fallback" {
+    provide { std.sys.Host } {
+        let long = "pushed to royhananwar/ledgerly: ${std.text.repeat("word ", 60)}"
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_long", .Some("p_le"), dt_summary("ledgerly", "", ""))
+            events: [
+                dt_mk_event("evt_l1", "gitlab_push", long, "2026-12-25T11:00:00Z", "{}", .Some("p_le")),
+                dt_mk_event("evt_l2", "gitlab_other", "use token=abcdefghijklmnop", "2026-12-25T11:05:00Z", "{}", .Some("p_le")),
+                dt_mk_event("evt_l3", "gitlab_push", "", "2026-12-25T11:10:00Z", "{}", .Some("p_le")),
+            ]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 3
+        assert std.text.char_count(p.completed[0].text) <= 180
+        assert p.completed[0].text.ends_with("…")
+        assert p.completed[1].text == "GitLab: use token=[REDACTED]"
+        assert p.completed[2].text == "GitLab: GitLab activity"
+    }
+}
+
+test "failed_glob_tool_error_only_session_remains_trivial" {
+    provide { std.sys.Host } {
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_glob", .Some("p_glob"), dt_summary_full("ghost", "glob", "Worked on ghost", ["glob failed"], []))
+            events: [dt_mk_event("evt_glob", "tool_error", "glob failed", "2026-12-25T12:00:00Z", "{}", .Some("p_glob"))]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 0
+        assert report.markdown == "# Recap — 2026-12-25 (UTC)\n\nNo activity recorded for this day.\n"
+    }
+}
+
+test "unassigned_only_renders_flat_without_subheadings" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [dt_unassigned_completed(), dt_unassigned_edit_only(), dt_unassigned_blocked()]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let md = recap.render_plain(report)
+        assert md == report.markdown
+        assert md.contains("\n## Unassigned\n- ")
+        assert !md.contains("###")
+        let parts = md.split("## Unassigned\n")
+        assert parts.len() == 2
+        let unassigned = parts[1]
+        let lines: Vec<str> = []
+        for l in unassigned.lines() {
+            if l.starts_with("- ") { lines.push(own_text(l)) }
+        }
+        assert lines.len() == 3
+        assert lines[0].starts_with("- Do alpha — Done alpha")
+        assert lines[1] == "- In progress: Do beta [ubbb2222]"
+        assert lines[2].starts_with("- Blocked: stuck")
+    }
+}
+
+test "mixed_report_keeps_subheadings_outside_unassigned" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [dt_commit_session(), dt_unassigned_completed()]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let md = recap.render_plain(report)
+        assert md == report.markdown
+        let parts = md.split("## Unassigned\n")
+        assert parts.len() == 2
+        let before_unassigned = parts[0]
+        let unassigned = parts[1]
+        assert before_unassigned.contains("### Completed\n")
+        assert before_unassigned.contains("- Fix the login bug — committed 1: fix: login redirect")
+        assert unassigned.starts_with("- Do alpha — Done alpha")
+        assert !unassigned.contains("###")
+    }
+}
+
+test "render_raw_unassigned_is_flat_with_evidence" {
+    provide { std.sys.Host } {
+        let session = dt_unassigned_completed()
+        let events_map = dt_event_map(session.events)
+        let sessions: Vec<recap.SessionInput> = [session]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let raw = recap.render_raw(report, events_map, "UTC")
+        assert raw.contains("\n## Unassigned\n- Do alpha — Done alpha [uaaa1111]\n")
+        assert !raw.contains("###")
+        assert raw.contains("  - [evt_u1] 02:00 prompt: Do alpha\n")
+        assert raw.contains("  - [evt_u2] 02:10 assistant_text: Done alpha\n")
+
+        let commit = dt_commit_session()
+        let mixed_map = dt_event_map(commit.events)
+        mixed_map.insert("evt_u1", dt_mk_event("evt_u1", "prompt", "Do alpha", "2026-12-25T02:00:00Z", "{}", .None))
+        mixed_map.insert("evt_u2", dt_mk_event("evt_u2", "assistant_text", "Done alpha", "2026-12-25T02:10:00Z", "{}", .None))
+        let mixed_sessions: Vec<recap.SessionInput> = [commit, dt_unassigned_completed()]
+        let mixed = recap.build_daily_report("2026-12-25", "UTC", mixed_sessions)
+        let mixed_raw = recap.render_raw(mixed, mixed_map, "UTC")
+        let parts = mixed_raw.split("## Unassigned\n")
+        assert parts.len() == 2
+        assert parts[0].contains("### Completed\n")
+        assert !parts[1].contains("###")
+        assert parts[1].contains("  - [evt_u2] 02:10 assistant_text: Done alpha\n")
+    }
+}
+
+test "duplicate_goals_in_project_get_time_ranges_on_completed_bullets" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_dup1", .Some("p_a"), "acme", "Fix auth", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_commit_events("d1", .Some("p_a"))),
+            dt_session_with_goal("ses_dup2", .Some("p_a"), "acme", "Fix auth", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_commit_events("d2", .Some("p_a"))),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.project == "acme"
+        assert p.completed.len() == 2
+        assert p.completed[0].text == "Fix auth (06:27–07:15) — committed 1: feat: done"
+        assert p.completed[1].text == "Fix auth (08:00–08:45) — committed 1: feat: done"
+        assert report.markdown.contains("Fix auth (06:27–07:15) — committed 1")
+        assert report.markdown.contains("Fix auth (08:00–08:45) — committed 1")
+    }
+}
+
+test "duplicate_goals_match_trimmed_case_insensitive_and_apply_to_assistant_bullets" {
+    provide { std.sys.Host } {
+        let first = dt_session_with_goal("ses_case1", .Some("p_a"), "acme", "  Fix Auth  ", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_assistant_events("a1"))
+        let first = dt_set_outcome(first, "Shipped it")
+        let second = dt_session_with_goal("ses_case2", .Some("p_a"), "acme", "fix auth", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_assistant_events("a2"))
+        let second = dt_set_outcome(second, "Shipped it")
+        let sessions: Vec<recap.SessionInput> = [first, second]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 2
+        assert p.completed[0].text == "Fix Auth (06:27–07:15) — Shipped it"
+        assert p.completed[1].text == "fix auth (08:00–08:45) — Shipped it"
+    }
+}
+
+test "duplicate_goals_apply_to_in_progress_edit_bullets" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_edit1", .Some("p_b"), "beta", "Tweak styles", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_edit_events("e1", .Some("p_b"))),
+            dt_session_with_goal("ses_edit2", .Some("p_b"), "beta", "Tweak styles", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_edit_events("e2", .Some("p_b"))),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.in_progress.len() == 2
+        assert p.in_progress[0].text == "In progress: Tweak styles (06:27–07:15)"
+        assert p.in_progress[1].text == "In progress: Tweak styles (08:00–08:45)"
+    }
+}
+
+test "duplicate_goal_suffix_uses_report_timezone" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_tz1", .Some("p_a"), "acme", "Fix auth", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_commit_events("tz1", .Some("p_a"))),
+            dt_session_with_goal("ses_tz2", .Some("p_a"), "acme", "Fix auth", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_commit_events("tz2", .Some("p_a"))),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "Asia/Jakarta", sessions)
+        let p = report.projects[0]
+        assert p.completed[0].text == "Fix auth (13:27–14:15) — committed 1: feat: done"
+        assert p.completed[1].text == "Fix auth (15:00–15:45) — committed 1: feat: done"
+    }
+}
+
+test "unique_goals_stay_unchanged" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_uniq1", .Some("p_a"), "acme", "Fix auth", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_commit_events("u1", .Some("p_a"))),
+            dt_session_with_goal("ses_uniq2", .Some("p_a"), "acme", "Refactor parser", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_commit_events("u2", .Some("p_a"))),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed[0].text == "Fix auth — committed 1: feat: done"
+        assert p.completed[1].text == "Refactor parser — committed 1: feat: done"
+    }
+}
+
+test "duplicate_goals_in_unassigned_project_get_time_ranges" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_un1", .None, "ignored", "Fix auth", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_commit_events("un1", .None)),
+            dt_session_with_goal("ses_un2", .None, "ignored", "Fix auth", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_commit_events("un2", .None)),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.project == "Unassigned"
+        assert p.completed[0].text == "Fix auth (06:27–07:15) — committed 1: feat: done"
+        assert p.completed[1].text == "Fix auth (08:00–08:45) — committed 1: feat: done"
+    }
+}
+
+test "same_goal_in_different_projects_is_not_suffixed" {
+    provide { std.sys.Host } {
+        let sessions: Vec<recap.SessionInput> = [
+            dt_session_with_goal("ses_proj1", .Some("p_a"), "acme", "Fix auth", "2026-12-25T06:27:00Z", "2026-12-25T07:15:00Z", dt_commit_events("pr1", .Some("p_a"))),
+            dt_session_with_goal("ses_proj2", .Some("p_b"), "beta", "Fix auth", "2026-12-25T08:00:00Z", "2026-12-25T08:45:00Z", dt_commit_events("pr2", .Some("p_b"))),
+        ]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        assert report.projects.len() == 2
+        for p in report.projects {
+            assert p.completed[0].text == "Fix auth — committed 1: feat: done"
+        }
+    }
+}
+
+test "blocked_session_with_gitlab_activity_shows_both" {
+    provide { std.sys.Host } {
+        let input = recap.SessionInput {
+            session: dt_mk_session("ses_blk_gitlab", .Some("p_bg"), dt_summary_full("beta", "Fix auth", "Worked on beta", ["push rejected"], []))
+            events: [
+                dt_mk_event("evt_bg_p", "prompt", "Fix auth", "2026-12-25T08:00:00Z", "{}", .Some("p_bg")),
+                dt_mk_event("evt_bg_g", "gitlab_mr", "opened MR !9: Fix auth retry", "2026-12-25T08:02:00Z", "{\"project_path\":\"royhananwar/beta\"}", .Some("p_bg")),
+                dt_mk_event("evt_bg_e", "tool_error", "push rejected", "2026-12-25T08:05:00Z", "{}", .Some("p_bg")),
+            ]
+        }
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let p = report.projects[0]
+        assert p.completed.len() == 1
+        assert p.completed[0].text == "GitLab: opened MR !9: Fix auth retry"
+        assert p.completed[0].event_ids.len() == 1 && p.completed[0].event_ids[0] == "evt_bg_g"
+        assert p.in_progress.len() == 0
+        assert p.loose_ends.len() == 1
+        assert p.loose_ends[0].text == "Blocked: push rejected"
+    }
+}
+
+test "render_json_omits_generated_at_and_matches_field_order" {
+    provide { std.sys.Host } {
+        let input = dt_commit_session()
+        let sessions: Vec<recap.SessionInput> = [input]
+        let report = recap.build_daily_report("2026-12-25", "UTC", sessions)
+        let json = recap.render_json(report)
+        let expected = "{\"date\":\"2026-12-25\",\"timezone\":\"UTC\",\"projects\":[{\"project\":\"acme\",\"completed\":[{\"text\":\"Fix the login bug — committed 1: fix: login redirect\",\"session_ids\":[\"ses_aaaa11112222\"],\"event_ids\":[\"evt_p1\",\"evt_c1\"]}],\"in_progress\":[],\"loose_ends\":[]}],\"markdown\":\"# Recap — 2026-12-25 (UTC)\\n\\n## acme\\n\\n### Completed\\n- Fix the login bug — committed 1: fix: login redirect [aaaa1111]\\n\"}"
+        assert json == expected
+        assert !json.contains("generated_at")
+    }
+}

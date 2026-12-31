@@ -1,0 +1,587 @@
+namespace recap
+
+// Deterministic summarizer: rule-based session summaries, no network calls.
+
+priv fn redact_secrets_safe(text: str) -> str {
+    let needs_escape = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x80 || b == 0x01 { needs_escape = true; break }
+    }
+    if !needs_escape {
+        return recap.redact_secrets(text)
+    }
+    let enc = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 0x01 {
+            std.text.push_char(mut enc, std.text.Char(0x01))
+            std.text.push_char(mut enc, std.text.Char(0x01))
+        } else if b >= 0x80 {
+            std.text.push_char(mut enc, std.text.Char(0x01))
+            std.text.push_char(mut enc, std.text.Char(0x10 + (b >> 4).to_u32()))
+            std.text.push_char(mut enc, std.text.Char(0x10 + (b & 0x0F).to_u32()))
+        } else {
+            std.text.push_char(mut enc, std.text.Char(b.to_u32()))
+        }
+    }
+    let red = recap.redact_secrets(enc)
+    let outb = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < red.len() {
+        let b = red.byte(i)
+        if b == 0x01 && i + 1 < red.len() {
+            let c = red.byte(i + 1)
+            if c == 0x01 {
+                outb.push_byte(1)
+                i += 2
+                continue
+            } else if i + 2 < red.len() && c >= 0x10 && c <= 0x1F {
+                let d = red.byte(i + 2)
+                let hi = (c - 0x10) << 4
+                let lo = d - 0x10
+                outb.push_byte(hi | lo)
+                i += 3
+                continue
+            }
+        }
+        outb.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(outb.view_of())
+}
+
+priv fn payload_value(e: Event) -> std.json.Value {
+    std.json.Value.parse(e.payload_json) ?? std.json.Value.Null
+}
+
+priv fn event_payload_str(e: Event, key: str) -> Option<str> {
+    let v = payload_value(e)
+    if v.get_view(key) is .Some(field) {
+        return field.as_str()
+    }
+    .None
+}
+
+priv fn event_payload_bool(e: Event, key: str) -> bool {
+    let v = payload_value(e)
+    if v.get_view(key) is .Some(field) {
+        return field.as_bool() ?? false
+    }
+    false
+}
+
+priv fn event_payload_array_len(e: Event, key: str) -> Option<u64> {
+    let v = payload_value(e)
+    let .Some(field) = v.get_view(key) else { return .None }
+    if field.is_array() { .Some(field.len()) } else { .None }
+}
+
+priv fn vec_has(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+/// First non-empty line of `s`, trimmed.
+priv fn first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return own_text(t) }
+    }
+    ""
+}
+
+/// Single-line, redacted, truncated text.
+priv fn clean(s: str, max: u64) -> str {
+    let line = recap.one_line(redact_secrets_safe(s))
+    recap.truncate_chars(line, max)
+}
+
+/// Single-line, redacted, word-boundary-truncated text.
+priv fn clean_words(s: str, max: u64) -> str {
+    let line = recap.one_line(redact_secrets_safe(s))
+    truncate_words(line, max)
+}
+
+priv fn trim_word_punct(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let c = s.byte(end - 1)
+        let is_trim = c == ';' || c == ',' || c == '.' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if !is_trim { break }
+        end -= 1
+    }
+    if end == s.len() { own_text(s) } else { own_text(s[..end]) }
+}
+
+/// Truncate to at most `max` characters without cutting a word in half.
+/// Prefers cutting back to the last whitespace (and trimming trailing
+/// punctuation) before appending `…`; falls back to char truncation when the
+/// text has no whitespace within the limit.
+pub fn truncate_words(s: str, max: u64) -> str {
+    if max == 0 {
+        return ""
+    }
+    let count = std.text.char_count(s)
+    if count <= max {
+        return own_text(s)
+    }
+    let head = ""
+    let n: u64 = 0
+    let last_ws: Option<u64> = .None
+    for c in s.chars() {
+        if n >= max - 1 { break }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            last_ws = .Some(head.len())
+        }
+        std.text.push_char(mut head, c)
+        n += 1
+    }
+    if last_ws is .Some(idx) {
+        let cut = trim_word_punct(head[..idx])
+        if cut.len() > 0 {
+            let out = ""
+            out.push(cut)
+            out.push("…")
+            return out
+        }
+    }
+    head.push("…")
+    head
+}
+
+/// True when the event comes from a subagent transcript/session.
+pub fn is_subagent_event(e: Event) -> bool {
+    event_payload_bool(e, "is_subagent")
+}
+
+/// True for tool-activity events from external work-tool collectors
+/// (GitLab today, Jira in the future).
+pub fn is_tool_activity(e: Event) -> bool {
+    e.kind.starts_with("gitlab_") || e.kind.starts_with("jira_")
+}
+
+/// True when the session has no commits, file writes, git-status snapshots or
+/// external tool activity — i.e. it was discussion, questions, research,
+/// reading and commands only. Such sessions are still real work: asks, plans
+/// and decisions.
+pub fn is_discussion_only(events: Vec<Event>) -> bool {
+    for e in events {
+        let k = e.kind
+        if k == "git_commit" || k == "file_write" || k == "git_status" || is_tool_activity(e) {
+            return false
+        }
+    }
+    true
+}
+
+/// First non-empty `session_title` payload string across events, cleaned.
+pub fn session_title(events: Vec<Event>) -> Option<str> {
+    for e in events {
+        if event_payload_str(e, "session_title") is .Some(s) {
+            let c = clean(s, 160)
+            if c.len() > 0 { return .Some(c) }
+        }
+    }
+    .None
+}
+
+priv fn title_of(e: Event) -> Option<str> {
+    if e.title is .Some(t) {
+        let trimmed = t.trim()
+        if trimmed.len() > 0 { return .Some(own_text(trimmed)) }
+    }
+    .None
+}
+
+priv fn prompt_text(e: Event) -> Option<str> {
+    if title_of(e) is .Some(t) { return .Some(t) }
+    if event_payload_str(e, "text") is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.len() > 0 { return .Some(own_text(trimmed)) }
+    }
+    .None
+}
+
+priv fn assistant_text(e: Event) -> Option<str> {
+    if title_of(e) is .Some(t) { return .Some(t) }
+    if event_payload_str(e, "text") is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.len() > 0 { return .Some(own_text(trimmed)) }
+    }
+    .None
+}
+
+/// File path from a file event's payload, falling back to its title.
+priv fn event_file(e: Event) -> Option<str> {
+    if event_payload_str(e, "file_path") is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.len() > 0 { return .Some(own_text(trimmed)) }
+    }
+    title_of(e)
+}
+
+priv fn base_name(path: str) -> str {
+    let b = recap.basename(path)
+    if b.len() == 0 { own_text(path) } else { b }
+}
+
+/// Event kinds that indicate productive work followed a tool error.
+priv fn is_success_work_kind(kind: str) -> bool {
+    kind == "file_write" || kind == "file_read" || kind == "command"
+        || kind == "tool_call" || kind == "git_commit" || kind == "assistant_text"
+}
+
+/// Unique file paths contributed by `indices`, preserving first-seen order.
+priv fn unique_files(events: Vec<Event>, indices: Vec<u64>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for idx in indices {
+        if event_file(events[idx]) is .Some(f) {
+            if !vec_has(seen, f) {
+                seen.push(f.clone())
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+priv fn ids_contain(ids: Vec<str>, id: str) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+priv fn push_unique_id(mut seen: Vec<str>, mut out: Vec<str>, id: str) {
+    if ids_contain(seen, id) { return }
+    seen.push(id.clone())
+    out.push(id.clone())
+}
+
+pub fn summarize_session_rule(session: Session, events: Vec<Event>, project_name: str) -> SessionSummary {
+    let _ = session
+
+    let prompts: Vec<u64> = []
+    let top_prompts: Vec<u64> = []
+    let commits: Vec<u64> = []
+    let writes: Vec<u64> = []
+    let reads: Vec<u64> = []
+    let commands: Vec<u64> = []
+    let texts: Vec<u64> = []
+    for i in 0..events.len() {
+        let k = events[i].kind
+        if k == "prompt" {
+            prompts.push(i)
+            if !is_subagent_event(events[i]) { top_prompts.push(i) }
+        } else if k == "git_commit" {
+            commits.push(i)
+        } else if k == "file_write" {
+            writes.push(i)
+        } else if k == "file_read" {
+            reads.push(i)
+        } else if k == "command" {
+            commands.push(i)
+        } else if k == "assistant_text" {
+            texts.push(i)
+        }
+    }
+
+    let discussion_only = is_discussion_only(events)
+    let first_prompt_goal: Option<str> = .None
+    for idx in top_prompts {
+        if prompt_text(events[idx]) is .Some(p) {
+            let c = clean(first_line(p), 160)
+            if c.len() > 0 {
+                first_prompt_goal = .Some(c)
+                break
+            }
+        }
+    }
+
+    // Goal: for discussion-only sessions the user's first ask wins over the
+    // (often stale or generated) session title; otherwise the session title
+    // wins, else the first top-level prompt, else the first commit subject,
+    // else the first edited file, else the first tool-activity title, else
+    // generic.
+    let goal = if discussion_only && first_prompt_goal is .Some(_) {
+        first_prompt_goal ?? ""
+    } else if session_title(events) is .Some(title) {
+        title
+    } else if first_prompt_goal is .Some(p) {
+        p
+    } else {
+        let commit_subject: Option<str> = .None
+        for idx in commits {
+            if title_of(events[idx]) is .Some(c) {
+                commit_subject = .Some(clean(c, 160))
+                break
+            }
+        }
+        if commit_subject is .Some(c) {
+            c
+        } else if writes.len() > 0 {
+            let w = writes[0]
+            let name = if event_file(events[w]) is .Some(p) {
+                let bn = base_name(p)
+                if bn.len() > 0 { bn } else { "file".clone() }
+            } else {
+                "file".clone()
+            }
+            clean("Edit $name", 160)
+        } else {
+            let activity_title: Option<str> = .None
+            for i in 0..events.len() {
+                if is_tool_activity(events[i]) {
+                    if title_of(events[i]) is .Some(t) {
+                        activity_title = .Some(t)
+                        break
+                    }
+                }
+            }
+            if activity_title is .Some(t) {
+                clean(first_line(t), 160)
+            } else {
+                "Work on ${events.len()} events"
+            }
+        }
+    }
+
+    // Outcome: commits > assistant text > edits > generic.
+    let outcome = if commits.len() > 0 {
+        let subjects: Vec<str> = []
+        for idx in commits {
+            if title_of(events[idx]) is .Some(t) {
+                let s = clean_words(first_line(t), 120)
+                if s.len() > 0 { subjects.push(s) }
+            }
+        }
+        let raw = if subjects.len() == 0 {
+            "Committed ${commits.len()}"
+        } else {
+            let joined = std.text.join(subjects, "; ")
+            "Committed ${commits.len()}: $joined"
+        }
+        let line = recap.one_line(redact_secrets_safe(raw))
+        truncate_words(line, 160)
+    } else {
+        let last_text: Option<str> = .None
+        for idx in texts {
+            if assistant_text(events[idx]) is .Some(t) {
+                last_text = .Some(t)
+            }
+        }
+        if last_text is .Some(t) {
+            clean_words(first_line(t), 160)
+        } else if writes.len() > 0 {
+            let files = unique_files(events, writes)
+            let n = if files.len() == 0 { writes.len() } else { files.len() }
+            let names: Vec<str> = []
+            let limit = if files.len() < 3 { files.len() } else { 3 }
+            for i in 0..limit {
+                names.push(base_name(files[i]))
+            }
+            let raw = if names.len() == 0 {
+                "Modified $n files"
+            } else {
+                let joined = std.text.join(names, ", ")
+                "Modified $n files: $joined"
+            }
+            let line = recap.one_line(redact_secrets_safe(raw))
+            truncate_words(line, 160)
+        } else {
+            let activity: u64 = 0
+            for i in 0..events.len() {
+                if is_tool_activity(events[i]) { activity += 1 }
+            }
+            if activity > 0 {
+                let suffix = if activity == 1 { "" } else { "s" }
+                "${activity} tool activity item$suffix"
+            } else {
+                "Worked on ${redact_secrets_safe(project_name)}"
+            }
+        }
+    }
+
+    // Discussion-only sessions often end with the user's final word or
+    // decision (e.g. "let's go with X", "use config instead") after the
+    // assistant's reply; capture it in the outcome.
+    let top_prompt_count: u64 = 0
+    for i in 0..events.len() {
+        if events[i].kind == "prompt" && !is_subagent_event(events[i]) {
+            top_prompt_count += 1
+        }
+    }
+    let has_reply = false
+    for i in 0..events.len() {
+        if events[i].kind == "assistant_text" { has_reply = true; break }
+    }
+    let has_reply_or_followup = has_reply || top_prompt_count >= 2
+    let outcome = if discussion_only && has_reply_or_followup && events.len() > 0 && events[events.len() - 1].kind == "prompt" && !is_subagent_event(events[events.len() - 1]) {
+        let last_idx = events.len() - 1
+        let user = if prompt_text(events[last_idx]) is .Some(t) {
+            clean(first_line(t), 120)
+        } else {
+            ""
+        }
+        if user.len() > 0 {
+            truncate_words("$outcome — user: $user", 240)
+        } else {
+            outcome
+        }
+    } else {
+        outcome
+    }
+
+    // Files touched: writes first, then reads; unique full paths, capped at 20.
+    let all_file_indices: Vec<u64> = []
+    for idx in writes { all_file_indices.push(idx) }
+    for idx in reads { all_file_indices.push(idx) }
+    let seen_files: Vec<str> = []
+    let files_touched: Vec<str> = []
+    for idx in all_file_indices {
+        if event_file(events[idx]) is .Some(f) {
+            let f = redact_secrets_safe(f)
+            if !vec_has(seen_files, f) {
+                seen_files.push(f.clone())
+                files_touched.push(f)
+                if files_touched.len() >= 20 { break }
+            }
+        }
+    }
+
+    // Commands: unique, redacted, truncated to 100 chars, capped at 10.
+    let seen_cmds: Vec<str> = []
+    let commands_run: Vec<str> = []
+    for idx in commands {
+        let raw: Option<str> = if event_payload_str(events[idx], "command") is .Some(s) {
+            let trimmed = s.trim()
+            if trimmed.len() > 0 { .Some(own_text(trimmed)) } else { title_of(events[idx]) }
+        } else {
+            title_of(events[idx])
+        }
+        if raw is .Some(c) {
+            let line = recap.one_line(c)
+            let red = redact_secrets_safe(line)
+            let c2 = recap.truncate_chars(red, 100)
+            if c2.len() > 0 && !vec_has(seen_cmds, c2) {
+                seen_cmds.push(c2.clone())
+                commands_run.push(c2)
+                if commands_run.len() >= 10 { break }
+            }
+        }
+    }
+
+    // Open questions: top-level prompts containing '?' that were never followed
+    // by an assistant reply in the same session.
+    let seen_q: Vec<str> = []
+    let open_questions: Vec<str> = []
+    for idx in 0..events.len() {
+        if events[idx].kind != "prompt" || is_subagent_event(events[idx]) { continue }
+        let answered = false
+        let j = idx + 1
+        while j < events.len() {
+            if events[j].kind == "assistant_text" && !is_subagent_event(events[j]) {
+                answered = true
+                break
+            }
+            j += 1
+        }
+        if answered { continue }
+        let text = prompt_text(events[idx])
+        let is_question = if text is .Some(t) { t.contains("?") } else { false }
+        if !is_question {
+            if event_payload_str(events[idx], "text") is .Some(t2) {
+                is_question = t2.contains("?")
+            }
+        }
+        if is_question {
+            if text is .Some(t) {
+                let q = clean(first_line(t), 120)
+                if q.len() > 0 && !vec_has(seen_q, q) {
+                    seen_q.push(q.clone())
+                    open_questions.push(q)
+                    if open_questions.len() >= 3 { break }
+                }
+            }
+        }
+    }
+
+    // Blockers: first lines of top-level tool_error events that were NOT
+    // recovered — an error followed later by successful work is a retry, not
+    // a blocker. Errors that end the session remain blockers.
+    let seen_b: Vec<str> = []
+    let blockers: Vec<str> = []
+    for idx in 0..events.len() {
+        if events[idx].kind != "tool_error" || is_subagent_event(events[idx]) { continue }
+        let recovered = false
+        let j = idx + 1
+        while j < events.len() {
+            if is_success_work_kind(events[j].kind) {
+                recovered = true
+                break
+            }
+            j += 1
+        }
+        if recovered { continue }
+        let raw: Option<str> = if title_of(events[idx]) is .Some(t) {
+            .Some(t)
+        } else if event_payload_str(events[idx], "error") is .Some(s) {
+            let trimmed = s.trim()
+            if trimmed.len() > 0 { .Some(own_text(trimmed)) } else { .None }
+        } else {
+            .None
+        }
+        if raw is .Some(t) {
+            let b = clean(first_line(t), 120)
+            if b.len() > 0 && !vec_has(seen_b, b) {
+                seen_b.push(b.clone())
+                blockers.push(b)
+                if blockers.len() >= 3 { break }
+            }
+        }
+    }
+
+    // No evidence means no confidence, not full confidence.
+    let confidence: f64 = 0.0
+    if events.len() > 0 {
+        let assigned: u64 = 0
+        for i in 0..events.len() {
+            if events[i].project_id is .Some(_) { assigned += 1 }
+        }
+        confidence = assigned.to_f64() / events.len().to_f64()
+    }
+
+    SessionSummary {
+        goal: goal
+        outcome: outcome
+        project: redact_secrets_safe(project_name)
+        files_touched: files_touched
+        commands_run: commands_run
+        open_questions: open_questions
+        blockers: blockers
+        confidence: confidence
+    }
+}
+
+/// Deterministic provider entry point (port of DeterministicSummarizer::summarize_session).
+pub fn deterministic_summarize_session(cfg: Config, input: SessionInput) -> SessionSummary {
+    let _ = cfg
+    let project = if input.session.summary is .Some(s) {
+        let p = s.project.trim()
+        if p.len() > 0 { own_text(p) } else { "Unassigned".clone() }
+    } else {
+        "Unassigned".clone()
+    }
+    summarize_session_rule(input.session, input.events, project)
+}
+
+/// Deterministic provider entry point (port of DeterministicSummarizer::summarize_report).
+pub fn deterministic_report(cfg: Config, input: ReportInput) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let _ = cfg
+    let report = build_daily_report(input.date, input.timezone, input.sessions)
+    report.markdown
+}
