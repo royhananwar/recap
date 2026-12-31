@@ -1,18 +1,25 @@
-# Recap — build, test and install shortcuts.
+# Recap — build, test and install shortcuts (Blood toolchain).
 
 INSTALL_DIR ?= $(HOME)/.local/bin
 UNINSTALL_ARGS ?=
+BLOOD ?= $(HOME)/.blood/bin/blood
+XCODE_CLANG ?= /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+BLOOD_CC ?= $(XCODE_CLANG)
+export BLOOD_CC
 
-.PHONY: build test check install uninstall
+.PHONY: build test check lint install uninstall
 
 build:
-	cargo build --release
+	$(BLOOD) build recap.main -o target/recap
 
 test:
-	cargo test
+	$(BLOOD) test
 
 check:
-	cargo check
+	$(BLOOD) check
+
+lint:
+	$(BLOOD) lint
 
 install:
 	./install.sh --prefix "$(INSTALL_DIR)"

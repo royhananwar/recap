@@ -59,32 +59,33 @@ if [ -z "$INSTALL_DIR" ]; then
   exit 2
 fi
 
-if [ "$(uname -s)" != "Darwin" ]; then
-  echo "error: recap supports macOS in Phase 1 (detected $(uname -s))" >&2
+BLOOD_BIN="${BLOOD_BIN:-$(command -v blood 2>/dev/null || true)}"
+if [ -z "$BLOOD_BIN" ] && [ -x "$HOME/.blood/bin/blood" ]; then
+  BLOOD_BIN="$HOME/.blood/bin/blood"
+fi
+if [ -z "$BLOOD_BIN" ]; then
+  echo "error: Blood toolchain not found. Install it: curl -fsSL https://blood-lang.org/install.sh | sh" >&2
   exit 1
 fi
 
-missing=""
-command -v cargo >/dev/null 2>&1 || missing="$missing cargo"
-command -v rustc >/dev/null 2>&1 || missing="$missing rustc"
-command -v git   >/dev/null 2>&1 || missing="$missing git"
-if [ -n "$missing" ]; then
-  echo "error: missing required tools:$missing" >&2
-  echo "Install Rust from https://rustup.rs and make sure git is available." >&2
-  exit 1
+# Blood 0.0.28 needs Clang 17+ to link large functions (bsqlite, http, regex);
+# Apple clang 16 from CommandLineTools emits an undefined `_inline-asm` symbol.
+if [ -z "${BLOOD_CC:-}" ]; then
+  XCODE_CLANG="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+  if [ -x "$XCODE_CLANG" ]; then
+    export BLOOD_CC="$XCODE_CLANG"
+  else
+    echo "warning: Xcode clang 17 not found; set BLOOD_CC to a Clang 17+ if the build fails to link" >&2
+  fi
 fi
 
-echo "Building recap (release)..."
+echo "Building recap (Blood 0.0.28)..."
 (
   cd "$REPO_DIR"
-  if [ -f Cargo.lock ]; then
-    cargo build --release --locked
-  else
-    cargo build --release
-  fi
+  "$BLOOD_BIN" build recap.main -o "$REPO_DIR/target/recap"
 )
 
-BIN_SRC="$REPO_DIR/target/release/recap"
+BIN_SRC="$REPO_DIR/target/recap"
 if [ ! -x "$BIN_SRC" ]; then
   echo "error: build finished but $BIN_SRC was not found" >&2
   exit 1
@@ -94,7 +95,7 @@ mkdir -p "$INSTALL_DIR"
 install -m 0755 "$BIN_SRC" "$INSTALL_DIR/recap"
 BIN_DEST="$INSTALL_DIR/recap"
 
-echo "Installed: $BIN_DEST ($("$BIN_DEST" --version))"
+echo "Installed: $BIN_DEST ($("$BIN_DEST" --version 2>/dev/null || echo "recap"))"
 
 # Warn when another `recap` earlier on PATH would shadow this install.
 case ":$PATH:" in
