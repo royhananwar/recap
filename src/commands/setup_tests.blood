@@ -44,6 +44,74 @@ test "setup_patch_section creates a missing section and is idempotent" {
     assert twice == once
 }
 
+test "setup_parse_scan_roots_input splits trims and dedupes" {
+    assert recap.setup_parse_scan_roots_input("").len() == 0
+    let a = recap.setup_parse_scan_roots_input("~/code, ~/projects ,, ~/code")
+    assert a.len() == 2
+    assert a[0] == "~/code"
+    assert a[1] == "~/projects"
+    let b = recap.setup_parse_scan_roots_input("  /srv/repos  ")
+    assert b.len() == 1
+    assert b[0] == "/srv/repos"
+}
+
+test "setup_patch_section handles a header with a trailing comment" {
+    let text = "[collectors.git] # my git settings\nenabled = true\nscan_roots = [\"~/Code\"]\n\n[general]\ntimezone = \"UTC\"\n"
+    let upd: Vec<(str, str)> = [("enabled", "false")]
+    let out = recap.setup_patch_section_text(text, "collectors.git", upd)
+    assert out.contains("[collectors.git] # my git settings\nenabled = false\nscan_roots = [\"~/Code\"]\n")
+    assert out.contains("[general]\ntimezone = \"UTC\"\n")
+    assert !out.contains("[collectors.git]\nenabled")
+}
+
+test "setup_patch_section updates dotted keys in a parent table" {
+    let text = "[collectors]\ngit.enabled = true\ngit.scan_roots = [\"~/Code\"]\n# keep\n\n[general]\ntimezone = \"UTC\"\n"
+    let upd: Vec<(str, str)> = [("enabled", "false"), ("scan_roots", "[\"~/work\"]")]
+    let out = recap.setup_patch_section_text(text, "collectors.git", upd)
+    assert out.contains("[collectors]\ngit.enabled = false\ngit.scan_roots = [\"~/work\"]\n# keep\n\n[general]\n")
+    assert !out.contains("[collectors.git]")
+    // Missing keys are inserted as `git.<key>` inside the parent table.
+    let upd2: Vec<(str, str)> = [("enabled", "false"), ("host", "\"github.com\"")]
+    let text2 = "[collectors]\ngit.enabled = true\n\n[general]\ntimezone = \"UTC\"\n"
+    let out2 = recap.setup_patch_section_text(text2, "collectors.git", upd2)
+    assert out2.contains("[collectors]\ngit.enabled = false\ngit.host = \"github.com\"\n\n[general]\n")
+}
+
+test "setup_patch_section updates root-level dotted keys before the first table" {
+    let text = "collectors.git.enabled = true\ncollectors.git.scan_roots = [\"~/Code\"]\n# keep\n\n[general]\ntimezone = \"UTC\"\n"
+    let upd: Vec<(str, str)> = [("enabled", "false"), ("scan_roots", "[\"~/work\"]")]
+    let out = recap.setup_patch_section_text(text, "collectors.git", upd)
+    assert out.contains("collectors.git.enabled = false\ncollectors.git.scan_roots = [\"~/work\"]\n# keep\n\n[general]\n")
+    assert !out.contains("[collectors.git]")
+    let upd2: Vec<(str, str)> = [("enabled", "false"), ("host", "\"github.com\"")]
+    let text2 = "collectors.git.enabled = true\n\n[general]\ntimezone = \"UTC\"\n"
+    let out2 = recap.setup_patch_section_text(text2, "collectors.git", upd2)
+    assert out2.contains("collectors.git.enabled = false\ncollectors.git.host = \"github.com\"\n\n[general]\n")
+}
+
+test "setup_patch_file refuses an inline-table layout without corrupting the file" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.r#test.TempDir.with_prefix("setup-inline")?
+    defer tmp.close_quiet()
+    let root = tmp.path()
+    let patch = std.sys.EnvPatch.new()
+        .set("HOME", root.clone())?
+        .set("RECAP_CONFIG_DIR", root.clone())?
+        .unset("XDG_CONFIG_HOME")
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let cfg_path = std.path.join(root.clone(), "config.toml")
+        let original = "collectors = { git = { enabled = true } }\n\n[general]\ntimezone = \"UTC\"\n"
+        std.sys.write_text(cfg_path.clone(), original)?
+        let upd: Vec<(str, str)> = [("enabled", "false")]
+        let failed = try { recap.setup_patch_file(cfg_path.clone(), "collectors.git", upd)?; false } catch {
+            AppError { message } => message.contains("cannot update config")
+        }
+        assert failed
+        assert std.sys.Fs.read_text(cfg_path.clone())? == original
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -51,7 +119,7 @@ test "setup_patch_section creates a missing section and is idempotent" {
 test "cli parses setup flags" {
     let cli = recap.parse([
         "setup", "--yes", "--github", "--no-gitlab", "--llm", "--reindex", "14",
-        "--no-reindex", "--endpoint", "http://127.0.0.1:9/v1", "--model", "m", "--key-stdin",
+        "--endpoint", "http://127.0.0.1:9/v1", "--model", "m", "--key-stdin",
     ])?
     match cli.command {
         .Some(.Setup(o)) => {
@@ -60,13 +128,46 @@ test "cli parses setup flags" {
             assert o.gitlab == Option.Some(false)
             assert o.llm == Option.Some(true)
             assert o.reindex_days == Option.Some(14u64)
-            assert o.no_reindex
+            assert o.no_reindex == false
             assert o.endpoint == Option.Some("http://127.0.0.1:9/v1")
             assert o.model == Option.Some("m")
             assert o.key_stdin
         }
         _ => assert false
     }
+}
+
+test "cli setup paired flags: last one wins" {
+    let a = recap.parse([
+        "setup", "--llm", "--no-llm", "--no-reindex", "--reindex", "7", "--github", "--no-github",
+    ])?
+    match a.command {
+        .Some(.Setup(o)) => {
+            assert o.llm == Option.Some(false)
+            assert o.no_reindex == false
+            assert o.reindex_days == Option.Some(7u64)
+            assert o.github == Option.Some(false)
+        }
+        _ => assert false
+    }
+    let b = recap.parse([
+        "setup", "--no-llm", "--llm", "--reindex", "3", "--no-reindex", "--no-github", "--github", "--gitlab", "--no-gitlab",
+    ])?
+    match b.command {
+        .Some(.Setup(o)) => {
+            assert o.llm == Option.Some(true)
+            assert o.no_reindex
+            assert o.reindex_days == Option.None
+            assert o.github == Option.Some(true)
+            assert o.gitlab == Option.Some(false)
+        }
+        _ => assert false
+    }
+}
+
+test "cli setup rejects stray positional arguments" {
+    let r = try { recap.parse(["setup", "extra"])?; false } catch { CliError { .. } => true }
+    assert r
 }
 
 test "cli setup --no-llm disables the LLM step" {

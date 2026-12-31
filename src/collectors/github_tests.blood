@@ -20,7 +20,10 @@ if [ -f "$fix/error_mode" ]; then
   exit 1
 fi
 case "$endpoint" in
-  user/events*)
+  user)
+    echo '{"login":"octocat"}'
+    ;;
+  users/octocat/events*)
     page=""
     case "$endpoint" in
       *"&page=1"*|*"?page=1"*) page=1 ;;
@@ -394,7 +397,7 @@ test "paginates across two pages and stops at a short page" {
         let calls = gh_test_calls(env)?
         let event_calls = Vec.new<str>()
         for c in calls {
-            if c.contains("user/events?") { event_calls.push(c.clone()) }
+            if c.contains("users/octocat/events?") { event_calls.push(c.clone()) }
         }
         assert event_calls.len() == 2
         assert (event_calls.get_cloned(0) ?? "").contains("page=1")
@@ -429,8 +432,10 @@ test "stops pagination on an empty page" {
         assert outcome.warnings.len() == 0
         assert outcome.cursor is .None
         let calls = gh_test_calls(env)?
-        assert calls.len() == 1
-        assert (calls.get_cloned(0) ?? "").contains("page=1")
+        assert calls.len() == 2
+        assert (calls.get_cloned(0) ?? "") == "api user"
+        assert (calls.get_cloned(1) ?? "").contains("users/octocat/events?")
+        assert (calls.get_cloned(1) ?? "").contains("page=1")
     }
 }
 
@@ -580,8 +585,9 @@ test "trace lines report endpoints, counts and timings" {
         let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.on())?
         assert outcome.events.len() == 2
         let text = std.sys.Stdio.Capture.stderr_text()?
-        assert text.contains("gh: gh api user/events?per_page=100&page=1\n")
-        assert text.contains("gh: user/events?per_page=100&page=1 → ")
+        assert text.contains("gh: gh api user\n")
+        assert text.contains("gh: gh api users/octocat/events?per_page=100&page=1\n")
+        assert text.contains("gh: users/octocat/events?per_page=100&page=1 → ")
         assert text.contains(" byte(s) (")
         assert text.contains("gh: gh api repos/acme/app\n")
         assert text.contains("gh: repos/acme/app → ")
@@ -604,8 +610,8 @@ test "host flag is passed only when configured" {
         mut_cfg.host = .Some("github.example.com")
         let _ = collect_github(mut_cfg, gh_test_req()?, Trace.off())?
         let calls = gh_test_calls(env)?
-        assert calls.len() == 1
-        let c0 = calls.get_cloned(0) ?? ""
+        assert calls.len() == 2
+        let c0 = calls.get_cloned(1) ?? ""
         let tokens = c0.split(" ")
         assert (tokens.get_cloned(0) ?? "") == "api"
         let host_idx: u64 = 0
@@ -619,15 +625,16 @@ test "host flag is passed only when configured" {
             host_idx += 1
         }
         assert found_host
-        assert c0.contains("user/events?per_page=100&page=1")
+        assert c0.contains("users/octocat/events?per_page=100&page=1")
 
         // Clear log and run without host.
         std.sys.write_text(env.log_path, "")?
         let cfg_none = gh_test_cfg(env)
         let _ = collect_github(cfg_none, gh_test_req()?, Trace.off())?
         let calls_none = gh_test_calls(env)?
-        assert calls_none.len() == 1
+        assert calls_none.len() == 2
         assert !(calls_none.get_cloned(0) ?? "").contains("--hostname")
+        assert !(calls_none.get_cloned(1) ?? "").contains("--hostname")
 
         // Whitespace-only host is treated as unset.
         std.sys.write_text(env.log_path, "")?
@@ -635,8 +642,9 @@ test "host flag is passed only when configured" {
         mut_cfg_blank.host = .Some("   ")
         let _ = collect_github(mut_cfg_blank, gh_test_req()?, Trace.off())?
         let calls_blank = gh_test_calls(env)?
-        assert calls_blank.len() == 1
+        assert calls_blank.len() == 2
         assert !(calls_blank.get_cloned(0) ?? "").contains("--hostname")
+        assert !(calls_blank.get_cloned(1) ?? "").contains("--hostname")
     }
 }
 

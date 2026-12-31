@@ -68,7 +68,7 @@ priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys
         return (recap.read_visible_line(prompt)?, "")
     }
     let text = read_piped_text()
-    (first_line_secret(text), rest_after_first_secret(text))
+    (first_line_secret(text.clone()), rest_after_first_secret(text.clone()))
 }
 
 /// Echoed line prompt for non-secret answers (endpoint URL, model id, setup

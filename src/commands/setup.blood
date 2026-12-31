@@ -32,6 +32,20 @@ priv fn setup_confirm(prompt: str, default_yes: bool) -> bool needs { std.sys.St
     }
 }
 
+/// Split comma-separated folder input from the setup prompt into trimmed,
+/// non-empty paths (order preserved, duplicates removed).
+pub fn setup_parse_scan_roots_input(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.len() == 0 { continue }
+        let dup = false
+        for o in out.clone() { if o == t { dup = true } }
+        if !dup { out.push(t.clone()) }
+    }
+    out
+}
+
 /// True in a real terminal (or when a test forces it via RECAP_SETUP_INTERACTIVE=1).
 pub fn setup_is_interactive() -> bool needs { std.sys.Stdio, std.sys.Env } {
     if std.sys.Env.var("RECAP_SETUP_INTERACTIVE") is .Some(v) {
@@ -40,105 +54,11 @@ pub fn setup_is_interactive() -> bool needs { std.sys.Stdio, std.sys.Env } {
     std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
 }
 
-priv fn setup_is_key_line(trimmed: str, key: str) -> bool {
-    if !trimmed.starts_with(key) { return false }
-    let rest = trimmed[key.len()..].trim_start()
-    rest.starts_with("=")
-}
-
 /// Patch `key = value` lines inside `[section]` of TOML text, preserving every
-/// other line byte-for-byte. Values are raw TOML literals. Creates the section
-/// at the end of the file when absent.
+/// other line byte-for-byte. Values are raw TOML literals. See the generic
+/// patcher in config.blood for the supported table layouts.
 pub fn setup_patch_section_text(text: str, section: str, updates: Vec<(str, str)>) -> str {
-    let header_want = "[${section}]"
-    let lines = text.lines()
-    let header_idx: Option<u64> = .None
-    for i in 0..lines.len() {
-        if lines[i].trim() == header_want { header_idx = .Some(i); break }
-    }
-    if header_idx is .None {
-        let out = own_text(text)
-        if out.len() > 0 {
-            if !out.ends_with("\n") { out.push("\n") }
-            out.push("\n")
-        }
-        out.push("$header_want\n")
-        for i in 0..updates.len() {
-            out.push("${updates[i].0} = ${updates[i].1}\n")
-        }
-        return out
-    }
-    let header = header_idx ?? 0u64
-    let had_trailing_newline = text.ends_with("\n")
-    let section_end: u64 = if header + 1 < lines.len() {
-        let found: Option<u64> = .None
-        let j = header + 1
-        while j < lines.len() {
-            if lines[j].trim_start().starts_with("[") { found = .Some(j); break }
-            j += 1
-        }
-        found ?? lines.len()
-    } else {
-        lines.len()
-    }
-
-    let replaced = Vec.filled<bool>(updates.len(), false)
-    let processed: Vec<str> = []
-    for i in 0..lines.len() {
-        if i > header && i < section_end {
-            let trimmed = lines[i].trim_start()
-            let match_idx: Option<u64> = .None
-            for u in 0..updates.len() {
-                if setup_is_key_line(trimmed, updates[u].0) { match_idx = .Some(u); break }
-            }
-            if match_idx is .Some(u) {
-                processed.push("${updates[u].0} = ${updates[u].1}")
-                replaced[u] = true
-                continue
-            }
-        }
-        processed.push(own_text(lines[i]))
-    }
-
-    let missing: Vec<(str, str)> = []
-    for u in 0..updates.len() {
-        if !replaced[u] { missing.push(updates[u].clone()) }
-    }
-    if missing.len() == 0 {
-        let full = own_text(std.text.join(processed, "\n"))
-        if had_trailing_newline { full.push("\n") }
-        return full
-    }
-
-    // Insert after the section's last non-blank line, or right after the header.
-    let insert_at: u64 = if section_end > header + 1 {
-        let found: Option<u64> = .None
-        let k = section_end
-        while k > header + 1 {
-            let idx = k - 1
-            if lines[idx].trim().len() > 0 { found = .Some(idx + 1); break }
-            k -= 1
-        }
-        found ?? header + 1
-    } else {
-        header + 1
-    }
-
-    let out_lines: Vec<str> = []
-    let inserted = false
-    for i in 0..processed.len() {
-        if i == insert_at {
-            for m in missing { out_lines.push("${m.0} = ${m.1}") }
-            inserted = true
-        }
-        out_lines.push(processed[i].clone())
-    }
-    if !inserted {
-        for m in missing { out_lines.push("${m.0} = ${m.1}") }
-    }
-    let full = own_text(std.text.join(out_lines, "\n"))
-    if had_trailing_newline { full.push("\n") }
-    full
+    patch_toml_section_text(text, section, updates)
 }
 
 priv fn setup_chmod(path: str, mode: str) needs { std.sys.Process } {
@@ -170,11 +90,19 @@ pub fn setup_patch_file(
         e => fail AppError { message: "failed to create config directory $parent: $e" }
     }
     if !existed || patched != text {
+        // Never write a config that no longer parses (e.g. an unsupported
+        // inline-table layout).
+        let checked = parse_toml(patched.clone()) catch {
+            e => fail AppError { message: "cannot update config at $path automatically (${e.message}); edit the section manually" }
+        }
+        checked.validate() catch {
+            e => fail AppError { message: "cannot update config at $path automatically (${e.message}); edit the section manually" }
+        }
         std.sys.write_text(path, patched) catch {
             e => fail AppError { message: "failed to write config at $path: $e" }
         }
-        setup_chmod(path, "600")
     }
+    setup_chmod(path, "600")
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +209,8 @@ pub fn setup_run(
 
     // 2. Git scan roots.
     let roots = recap.setup_detect_scan_roots(cfg.clone())
+    let selected_roots: Vec<str> = []
+    let roots_decided = false
     if roots.len() > 0 {
         let use_roots = if interactive {
             let list = recap.join_with(roots.clone(), ", ")
@@ -289,11 +219,50 @@ pub fn setup_run(
             true
         }
         if use_roots {
-            let arr = recap.toml_str_array(roots.clone())
-            let upd: Vec<(str, str)> = [("scan_roots".clone(), arr.clone())]
-            recap.setup_patch_file(cfg_path.clone(), "collectors.git", upd)?
-            recap.out("Git: scanning ${recap.join_with(roots.clone(), ", ")}\n")?
+            for r in roots { selected_roots.push(r.clone()) }
+            roots_decided = true
+        } else {
+            // User declined the detected folders: ask which ones to scan instead.
+            let raw = recap.read_visible_line("Which folder(s) should Recap scan for git history? (comma-separated, empty to skip): ")?
+            let typed = recap.setup_parse_scan_roots_input(raw)
+            let bad: Vec<str> = []
+            for p in typed {
+                if recap.setup_dir_exists(recap.expand_tilde(p.clone())) {
+                    selected_roots.push(p.clone())
+                } else {
+                    bad.push(p.clone())
+                }
+            }
+            for b in bad.clone() {
+                recap.out("Not a folder, skipping: $b\n")?
+            }
+            roots_decided = true
         }
+    } else if interactive {
+        let raw = recap.read_visible_line("No common project folders found. Which folder(s) should Recap scan for git history? (comma-separated, empty to skip): ")?
+        let typed = recap.setup_parse_scan_roots_input(raw)
+        let bad: Vec<str> = []
+        for p in typed {
+            if recap.setup_dir_exists(recap.expand_tilde(p.clone())) {
+                selected_roots.push(p.clone())
+            } else {
+                bad.push(p.clone())
+            }
+        }
+        for b in bad.clone() {
+            recap.out("Not a folder, skipping: $b\n")?
+        }
+        roots_decided = true
+    }
+    if roots_decided {
+        let arr = recap.toml_str_array(selected_roots.clone())
+        let upd: Vec<(str, str)> = [("scan_roots".clone(), arr.clone())]
+        recap.setup_patch_file(cfg_path.clone(), "collectors.git", upd)?
+    }
+    if selected_roots.len() > 0 {
+        recap.out("Git: scanning ${recap.join_with(selected_roots.clone(), ", ")}\n")?
+    } else if roots_decided {
+        recap.out("Git: no folders selected — skipping git history (set [collectors.git] scan_roots in config.toml later)\n")?
     } else {
         recap.out("Git: no common project folders found (set [collectors.git] scan_roots in config.toml later)\n")?
     }
@@ -305,8 +274,10 @@ pub fn setup_run(
     let gl_ok = recap.setup_cli_authed(gl_bin.clone())
     let mut_gh: bool = false
     let gh_choice: Option<bool> = opts.github.clone()
+    let gh_forced_on = gh_choice is .Some(true)
+    let gh_forced_off = gh_choice is .Some(false)
     if gh_choice is .Some(b) {
-        mut_gh = b
+        mut_gh = b && gh_ok
     } else if gh_ok {
         mut_gh = if interactive {
             recap.setup_confirm("Include GitHub activity via `gh` (network calls)?", true)?
@@ -314,19 +285,25 @@ pub fn setup_run(
             opts.yes
         }
     }
-    if !gh_ok && opts.github is .None {
+    if !gh_ok && gh_forced_on {
+        recap.err_line("GitHub requested but `gh auth status` failed — leaving it disabled (run `gh auth login`, then re-run setup)")
+    } else if !gh_ok && !gh_forced_off {
         recap.out("GitHub: skipped (run `gh auth login` to enable it later)\n")?
     }
     let gh_upd: Vec<(str, str)> = [("enabled".clone(), recap.cmd_bool_str(mut_gh))]
     recap.setup_patch_file(cfg_path.clone(), "collectors.github", gh_upd)?
-    if gh_ok || opts.github is .Some(_) {
+    if gh_ok || gh_forced_off {
         recap.out("GitHub: ${if mut_gh { "enabled" } else { "off" }}\n")?
+    } else if gh_forced_on {
+        recap.out("GitHub: off (not logged in)\n")?
     }
 
     let mut_gl: bool = false
     let gl_choice: Option<bool> = opts.gitlab.clone()
+    let gl_forced_on = gl_choice is .Some(true)
+    let gl_forced_off = gl_choice is .Some(false)
     if gl_choice is .Some(b) {
-        mut_gl = b
+        mut_gl = b && gl_ok
     } else if gl_ok {
         mut_gl = if interactive {
             recap.setup_confirm("Include GitLab activity via `glab` (network calls)?", true)?
@@ -334,13 +311,17 @@ pub fn setup_run(
             opts.yes
         }
     }
-    if !gl_ok && opts.gitlab is .None {
+    if !gl_ok && gl_forced_on {
+        recap.err_line("GitLab requested but `glab auth status` failed — leaving it disabled (run `glab auth login`, then re-run setup)")
+    } else if !gl_ok && !gl_forced_off {
         recap.out("GitLab: skipped (run `glab auth login` to enable it later)\n")?
     }
     let gl_upd: Vec<(str, str)> = [("enabled".clone(), recap.cmd_bool_str(mut_gl))]
     recap.setup_patch_file(cfg_path.clone(), "collectors.gitlab", gl_upd)?
-    if gl_ok || opts.gitlab is .Some(_) {
+    if gl_ok || gl_forced_off {
         recap.out("GitLab: ${if mut_gl { "enabled" } else { "off" }}\n")?
+    } else if gl_forced_on {
+        recap.out("GitLab: off (not logged in)\n")?
     }
 
     // 4. Optional LLM: same endpoint -> key -> model flow as `recap llm connect`.
@@ -377,8 +358,11 @@ pub fn setup_run(
     }
     recap.out("\n")?
 
-    // Reload the patched config.
+    // Reload the patched config. An LLM connected by an earlier run stays
+    // active even when this run did not reconnect it.
     let cfg2 = recap.setup_reload_config(cfg_path.clone())?
+    let llm_connected = recap.provider_uses_llm(cfg2.clone(), false)
+    let llm_active = mut_llm || (llm_connected && recap.resolve_api_key(cfg2.clone()) is .Some(_))
 
     // 5. Backfill the last N days (deterministic; no LLM calls).
     let today = recap.today_local(cfg2.clone())?
@@ -418,7 +402,7 @@ pub fn setup_run(
                 raw: false
                 json: false
                 project: .None
-                no_llm: !mut_llm
+                no_llm: !llm_active
                 since: .None
                 until: .None
                 verbose: false
@@ -430,8 +414,13 @@ pub fn setup_run(
             }
         }
         .None => {
-            recap.out("No activity found in the last $lookback day(s) yet.\n")?
-            recap.out("Use your coding tools or commit something, then run `recap today`.\n")?
+            if opts.no_reindex {
+                recap.out("Backfill skipped (--no-reindex).\n")?
+                recap.out("Run `recap today` or `recap reindex` to collect your history.\n")?
+            } else {
+                recap.out("No activity found in the last $lookback day(s) yet.\n")?
+                recap.out("Use your coding tools or commit something, then run `recap today`.\n")?
+            }
         }
     }
 
@@ -442,10 +431,11 @@ pub fn setup_run(
     for store in stores.clone() {
         if store.found { mut_sources.push(store.title.clone()) }
     }
-    if cfg2.collectors.git.enabled { mut_sources.push("Git".clone()) }
+    let exists_roots = cfg2.git_scan_roots() catch { _ => Vec.new<str>() }
+    if cfg2.collectors.git.enabled && exists_roots.len() > 0 { mut_sources.push("Git".clone()) }
     if mut_gh { mut_sources.push("GitHub".clone()) }
     if mut_gl { mut_sources.push("GitLab".clone()) }
-    if mut_llm { mut_sources.push("LLM recaps".clone()) }
+    if llm_active { mut_sources.push("LLM recaps".clone()) }
     recap.out("\nSetup complete.\n")?
     recap.out("  config:  $cfg_path\n")?
     recap.out("  data:    ${recap.db_path()}\n")?

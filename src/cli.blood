@@ -1,6 +1,6 @@
 namespace recap
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 pub struct CliError {
     pub message: str
@@ -234,7 +234,7 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
             break
         }
         if arg == "--raw" { raw = true; i += 1; continue }
-        if arg == "--no-llm" { no_llm = true; i += 1; continue }
+        if arg == "--no-llm" { no_llm = true; setup_llm = .Some(false); i += 1; continue }
         if arg == "--json" { json = true; i += 1; continue }
         if arg == "-v" || arg == "--verbose" { verbose = true; i += 1; continue }
         if arg == "--key-stdin" { key_stdin = true; i += 1; continue }
@@ -243,19 +243,19 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
         if arg == "--no-github" { setup_github = .Some(false); i += 1; continue }
         if arg == "--gitlab" { setup_gitlab = .Some(true); i += 1; continue }
         if arg == "--no-gitlab" { setup_gitlab = .Some(false); i += 1; continue }
-        if arg == "--llm" { setup_llm = .Some(true); i += 1; continue }
-        if arg == "--no-reindex" { setup_no_reindex = true; i += 1; continue }
+        if arg == "--llm" { setup_llm = .Some(true); no_llm = false; i += 1; continue }
+        if arg == "--no-reindex" { setup_no_reindex = true; setup_reindex = .None; i += 1; continue }
         if arg.starts_with("--reindex=") {
             let raw_n = arg["--reindex=".len()..].clone()
             let n = std.num.parse_u64(raw_n) catch { _ => 0u64 }
             if n == 0 { fail CliError { message: "invalid --reindex value '$raw_n' (expected a number of days)" } }
-            setup_reindex = .Some(n); i += 1; continue
+            setup_reindex = .Some(n); setup_no_reindex = false; i += 1; continue
         }
         if arg == "--reindex" {
             let (v, ni) = take_value(pre, i, "--reindex")?
             let n = std.num.parse_u64(v.clone()) catch { _ => 0u64 }
             if n == 0 { fail CliError { message: "invalid --reindex value '$v' (expected a number of days)" } }
-            setup_reindex = .Some(n); i = ni + 1; continue
+            setup_reindex = .Some(n); setup_no_reindex = false; i = ni + 1; continue
         }
         if arg.starts_with("--project=") {
             project = .Some(arg["--project=".len()..].clone())
@@ -335,12 +335,12 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
     let command: Option<Command> = .None
     if sub is .Some(name) {
         if name == "setup" {
-            let llm_choice: Option<bool> = if no_llm {
-                .Some(false)
-            } else if setup_llm is .Some(b) {
-                .Some(match setup_llm { .Some(x) => x, .None => true })
-            } else {
-                .None
+            if pos.len() > 0 {
+                fail CliError { message: "unexpected argument '${pos[0]}' for 'setup'" }
+            }
+            let llm_choice: Option<bool> = match setup_llm {
+                .Some(b) => .Some(b)
+                .None => .None
             }
             command = .Some(.Setup(SetupOptions {
                 yes: setup_yes

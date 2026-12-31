@@ -513,7 +513,9 @@ pub fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env, std.sys.Process }
         std.sys.Fs.make_dir_all(dir)?
         config_chmod(dir, "700")
         let cfg = parse_toml(DEFAULT_CONFIG_TOML)?
-        std.sys.write_text(path, DEFAULT_CONFIG_TOML)?
+        let default_text = own_str(DEFAULT_CONFIG_TOML)
+        if !default_text.ends_with("\n") { default_text.push("\n") }
+        std.sys.write_text(path, default_text)?
         config_chmod(path, "600")
         LoadedConfig { config: cfg, path: path, created: true }
     }
@@ -734,66 +736,171 @@ pub fn Config.to_toml(c: Config) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Comment-preserving [summarizer] text patcher (used by `recap llm connect|disconnect`)
+// Comment-preserving TOML section patcher (used by `recap setup` and
+// `recap llm connect|disconnect`)
 // ---------------------------------------------------------------------------
 
-priv fn is_summarizer_key_line(trimmed: str, key: str) -> bool {
-    if !trimmed.starts_with(key) { return false }
-    let rest = trimmed[key.len()..].trim_start()
-    rest.starts_with("=")
+/// Table name of a `[section]` header line; trailing `# comment` is allowed.
+/// Returns None for array-of-tables headers (`[[...]]`) and non-headers.
+priv fn pt_header_name(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("[") || trimmed.starts_with("[[") { return .None }
+    let close = trimmed.find("]") ?? trimmed.len()
+    if close >= trimmed.len() { return .None }
+    let after = trimmed[close + 1..].trim()
+    if after.len() > 0 && !after.starts_with("#") { return .None }
+    .Some(own_str(trimmed[1..close].trim()))
 }
 
-/// Patch keys in the `[summarizer]` table of config TOML text at the line level,
-/// preserving every other line (comments, other sections) byte-for-byte.
-/// Creates the `[summarizer]` table at the end when absent. Values are TOML strings.
-pub fn patch_summarizer_text(text: str, updates: Vec<(str, str)>) -> str {
+/// Whether `trimmed` is a `key = ...` line (optionally prefixed, e.g. `git.enabled`).
+priv fn pt_key_line(trimmed: str, prefix: str, key: str) -> bool {
+    let full = if prefix.len() == 0 { own_str(key) } else { "${prefix}${key}" }
+    if !trimmed.starts_with(full) { return false }
+    trimmed[full.len()..].trim_start().starts_with("=")
+}
+
+/// Patch `key = value` lines in a TOML table, preserving every other line
+/// byte-for-byte. Values are raw TOML literals (caller quotes strings).
+///
+/// Supported layouts, in order: a `[section]` table (header may carry a
+/// trailing comment); a parent table with dotted keys (`[collectors]` +
+/// `git.enabled = true`); root-level dotted keys (`collectors.git.enabled = true`).
+/// Otherwise a new `[section]` table is appended at the end of the file.
+/// Inline tables (`collectors = { ... }`) are not rewritten; callers should
+/// validate the result before writing.
+pub fn patch_toml_section_text(text: str, section: str, updates: Vec<(str, str)>) -> str {
     let lines = text.lines()
-    let header_idx: Option<u64> = .None
-    for i in 0..lines.len() {
-        if lines[i].trim() == "[summarizer]" { header_idx = .Some(i); break }
+    let n = lines.len()
+    let tables = Vec.new<Option<str>>()
+    let cur: Option<str> = .None
+    for i in 0..n {
+        let h = pt_header_name(lines[i].trim_start())
+        if h is .Some(name) { cur = .Some(name) }
+        tables.push(cur.clone())
     }
-    if header_idx is .None {
+
+    // 1. Canonical `[section]` table.
+    let header_idx: Option<u64> = .None
+    let header_end: u64 = n
+    for i in 0..n {
+        let h = pt_header_name(lines[i].trim_start())
+        if h is .Some(name) && name == section {
+            header_idx = .Some(i)
+            let j = i + 1
+            while j < n {
+                if pt_header_name(lines[j].trim_start()) is .Some(_) { break }
+                j += 1
+            }
+            header_end = j
+            break
+        }
+    }
+
+    // Parent table for two-level sections (`collectors.git` -> `collectors` + `git`).
+    let mut_parent = ""
+    let mut_child = ""
+    let has_parent = section.contains(".")
+    if has_parent {
+        let dot = section.find(".") ?? 0
+        mut_parent = own_str(section[0..dot])
+        mut_child = own_str(section[dot + 1..])
+    }
+    let parent_header: Option<u64> = .None
+    let parent_end: u64 = n
+    if has_parent && header_idx is .None {
+        for i in 0..n {
+            let h = pt_header_name(lines[i].trim_start())
+            if h is .Some(name) && name == mut_parent {
+                let j = i + 1
+                while j < n {
+                    if pt_header_name(lines[j].trim_start()) is .Some(_) { break }
+                    j += 1
+                }
+                // Only treat it as a target when it holds at least one child key.
+                let hit = false
+                let k = i + 1
+                while k < j {
+                    let trimmed = lines[k].trim_start()
+                    for u in 0..updates.len() {
+                        if pt_key_line(trimmed, "${mut_child}.", updates[u].0) { hit = true }
+                    }
+                    k += 1
+                }
+                if hit {
+                    parent_header = .Some(i)
+                    parent_end = j
+                    break
+                }
+            }
+        }
+    }
+
+    // Root-level dotted keys: only lines before the first table header count.
+    let root_hit = false
+    if header_idx is .None && parent_header is .None {
+        let i = 0u64
+        while i < n {
+            if tables[i] is .Some(_) { break }
+            let trimmed = lines[i].trim_start()
+            for u in 0..updates.len() {
+                if pt_key_line(trimmed, "${section}.", updates[u].0) { root_hit = true }
+            }
+            i += 1
+        }
+    }
+
+    let mut_style = "new"
+    if header_idx is .Some(_) {
+        mut_style = "header"
+    } else if parent_header is .Some(_) {
+        mut_style = "parent"
+    } else if root_hit {
+        mut_style = "root"
+    }
+
+    if mut_style == "new" {
         let out = own_text(text)
         if out.len() > 0 {
             if !out.ends_with("\n") { out.push("\n") }
-            out.push("\n")
+            if !out.ends_with("\n\n") { out.push("\n") }
         }
-        out.push("[summarizer]\n")
-        for i in 0..updates.len() {
-            out.push("${updates[i].0} = ${toml_quote(updates[i].1)}\n")
+        out.push("[${section}]\n")
+        for u in 0..updates.len() {
+            out.push("${updates[u].0} = ${updates[u].1}\n")
         }
         return out
-    }
-    let header = header_idx ?? 0u64
-    let had_trailing_newline = text.ends_with("\n")
-    let section_end: u64 = if header + 1 < lines.len() {
-        let found: Option<u64> = .None
-        let j = header + 1
-        while j < lines.len() {
-            if lines[j].trim_start().starts_with("[") { found = .Some(j); break }
-            j += 1
-        }
-        found ?? lines.len()
-    } else {
-        lines.len()
     }
 
     let replaced = Vec.filled<bool>(updates.len(), false)
     let processed: Vec<str> = []
-    for i in 0..lines.len() {
-        if i > header && i < section_end {
-            let trimmed = lines[i].trim_start()
-            let match_idx: Option<u64> = .None
-            for u in 0..updates.len() {
-                if is_summarizer_key_line(trimmed, updates[u].0) { match_idx = .Some(u); break }
+    for i in 0..n {
+        let trimmed = lines[i].trim_start()
+        let mut_hit = false
+        for u in 0..updates.len() {
+            let key = updates[u].0
+            let val = updates[u].1
+            if mut_style == "header" {
+                if i > (header_idx ?? 0u64) && i < header_end && pt_key_line(trimmed, "", key) {
+                    processed.push("${key} = ${val}")
+                    replaced[u] = true
+                    mut_hit = true
+                }
+            } else if mut_style == "parent" {
+                let ph = parent_header ?? 0u64
+                if i > ph && i < parent_end && pt_key_line(trimmed, "${mut_child}.", key) {
+                    processed.push("${mut_child}.${key} = ${val}")
+                    replaced[u] = true
+                    mut_hit = true
+                }
+            } else if mut_style == "root" {
+                if tables[i] is .None && pt_key_line(trimmed, "${section}.", key) {
+                    processed.push("${section}.${key} = ${val}")
+                    replaced[u] = true
+                    mut_hit = true
+                }
             }
-            if match_idx is .Some(u) {
-                processed.push("${updates[u].0} = ${toml_quote(updates[u].1)}")
-                replaced[u] = true
-                continue
-            }
+            if mut_hit { break }
         }
-        processed.push(own_text(lines[i]))
+        if !mut_hit { processed.push(own_text(lines[i])) }
     }
 
     let missing: Vec<(str, str)> = []
@@ -801,40 +908,77 @@ pub fn patch_summarizer_text(text: str, updates: Vec<(str, str)>) -> str {
         if !replaced[u] { missing.push(updates[u].clone()) }
     }
     if missing.len() == 0 {
-        let out = std.text.join(processed, "\n")
-        let full = own_text(out)
-        if had_trailing_newline { full.push("\n") }
+        let full = own_text(std.text.join(processed, "\n"))
+        if !full.ends_with("\n") { full.push("\n") }
         return full
     }
 
-    // Insert after the section's last non-blank line, or right after the header.
-    let insert_at: u64 = if section_end > header + 1 {
+    // Where to insert missing keys, and how to name them.
+    let insert_at: u64 = 0u64
+    let insert_prefix = ""
+    if mut_style == "header" {
+        let h = header_idx ?? 0u64
         let found: Option<u64> = .None
-        let k = section_end
-        while k > header + 1 {
+        let k = header_end
+        while k > h + 1 {
             let idx = k - 1
             if lines[idx].trim().len() > 0 { found = .Some(idx + 1); break }
             k -= 1
         }
-        found ?? header + 1
+        insert_at = found ?? (h + 1)
+    } else if mut_style == "parent" {
+        let ph = parent_header ?? 0u64
+        let found: Option<u64> = .None
+        let k = parent_end
+        while k > ph + 1 {
+            let idx = k - 1
+            if lines[idx].trim().len() > 0 { found = .Some(idx + 1); break }
+            k -= 1
+        }
+        insert_at = found ?? (ph + 1)
+        insert_prefix = "${mut_child}."
     } else {
-        header + 1
+        // Root dotted keys: append after the last root-level non-blank line,
+        // i.e. before the first table header.
+        let first_header = n
+        let h = 0u64
+        while h < n {
+            if tables[h] is .Some(_) { first_header = h; break }
+            h += 1
+        }
+        let found: Option<u64> = .None
+        let k = first_header
+        while k > 0 {
+            let idx = k - 1
+            if lines[idx].trim().len() > 0 { found = .Some(idx + 1); break }
+            k -= 1
+        }
+        insert_at = found ?? 0u64
+        insert_prefix = "${section}."
     }
 
     let out_lines: Vec<str> = []
     let inserted = false
     for i in 0..processed.len() {
         if i == insert_at {
-            for m in missing { out_lines.push("${m.0} = ${toml_quote(m.1)}") }
+            for m in missing { out_lines.push("${insert_prefix}${m.0} = ${m.1}") }
             inserted = true
         }
         out_lines.push(processed[i].clone())
     }
     if !inserted {
-        for m in missing { out_lines.push("${m.0} = ${toml_quote(m.1)}") }
+        for m in missing { out_lines.push("${insert_prefix}${m.0} = ${m.1}") }
     }
-    let out = std.text.join(out_lines, "\n")
-    let full = own_text(out)
-    if had_trailing_newline { full.push("\n") }
+    let full = own_text(std.text.join(out_lines, "\n"))
+    if !full.ends_with("\n") { full.push("\n") }
     full
+}
+
+/// Patch keys in the `[summarizer]` table (values are TOML-quoted strings).
+pub fn patch_summarizer_text(text: str, updates: Vec<(str, str)>) -> str {
+    let raw = Vec.new<(str, str)>()
+    for u in updates {
+        raw.push((u.0.clone(), toml_quote(u.1.clone())))
+    }
+    patch_toml_section_text(text, "summarizer", raw)
 }

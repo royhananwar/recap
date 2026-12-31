@@ -2,7 +2,8 @@ namespace recap
 
 // GitHub activity collector via the `gh` CLI.
 //
-// Calls `gh api user/events?...` for the authenticated user's events feed,
+// Resolves the authenticated login with `gh api user`, then calls
+// `gh api users/<login>/events?...` for that user's events feed,
 // resolves distinct repositories once each via `gh api repos/<full_name>`
 // on at most 4 workers, and normalizes GitHub events into `github_*` events.
 
@@ -218,8 +219,19 @@ priv fn gh_fetch_events(cfg: GithubConfig, tr: Trace) -> Vec<std.json.Value>
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { CollectorError } {
     let items = Vec.new<std.json.Value>()
+    // GitHub has no `user/events` endpoint; resolve the login first and use
+    // `users/<login>/events`.
+    let user = gh_run(cfg.clone(), "user", tr)?
+    let login = match gh_str_value(user.get_view("login")) {
+        .Some(l) => l,
+        .None => fail CollectorError { message: "github: 'gh api user' returned no login" }
+    }
+    let trimmed_login = login.trim()
+    if trimmed_login.len() == 0 {
+        fail CollectorError { message: "github: 'gh api user' returned an empty login" }
+    }
     for page in 1..=GH_MAX_PAGES {
-        let endpoint = "user/events?per_page=${GH_PER_PAGE}&page=${page}"
+        let endpoint = "users/${trimmed_login}/events?per_page=${GH_PER_PAGE}&page=${page}"
         let value = gh_run(cfg, endpoint, tr)?
         if !value.is_array() {
             fail CollectorError { message: "github: events response for page ${page} is not a JSON array" }
