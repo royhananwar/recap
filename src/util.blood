@@ -579,3 +579,34 @@ pub fn slugify(s: str) -> str {
     }
     out
 }
+
+/// Resolve the real on-disk spelling of an absolute path (case and symlinks)
+/// using directory listings, so paths compare equal on case-insensitive
+/// filesystems (macOS APFS). Falls back to the normalized input when a
+/// component cannot be listed (non-existent paths in tests).
+pub fn real_case_path(p: str) -> str needs { std.sys.Fs } {
+    let resolved = std.path.resolve(p) ?? own_text(p)
+    let norm = std.path.normalize(resolved)
+    if !norm.starts_with("/") { return own_text(norm) }
+    let parts = norm.split("/")
+    let cur = "/"
+    for seg in parts {
+        if seg.len() == 0 { continue }
+        let entries = try { std.sys.Fs.list(cur)? } catch { _ => return own_text(norm) }
+        let found = ""
+        for e in entries {
+            if std.text.eq_ignore_ascii_case(e.name, seg) {
+                found = e.name.clone()
+                break
+            }
+        }
+        if found.len() == 0 { return own_text(norm) }
+        if cur == "/" { cur = "/$found" } else { cur = "$cur/$found" }
+    }
+    cur
+}
+
+/// Canonical path (symlinks + real case) for project roots.
+pub fn canon_fs_path(p: str) -> str needs { std.sys.Fs } {
+    real_case_path(normalize_path(p))
+}

@@ -119,3 +119,20 @@ test "clean_title redacts and truncates" {
     assert t.contains("[REDACTED]")
     assert recap.clean_title("hello world", 5) == "hell…"
 }
+
+test "canon_fs_path resolves the real on-disk case" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("RecapCase")?
+        defer tmp.close_quiet()
+        let real = tmp.path()
+        let lower = std.text.ascii_lower_str(real.clone())
+        let real_canon = recap.canon_fs_path(real.clone())
+        assert real_canon == real
+        // On a case-insensitive filesystem the lowercased spelling exists and
+        // canonicalizes to the same real path.
+        if std.sys.Fs.exists(lower.clone()) ?? false {
+            assert recap.canon_fs_path(lower) == real_canon
+        }
+        assert recap.canon_fs_path("/definitely/not/a/real/path") == "/definitely/not/a/real/path"
+    }
+}

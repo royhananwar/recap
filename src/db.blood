@@ -330,22 +330,12 @@ pub fn db_find_project_by_root(root: str) -> Option<Project> needs { sql.Db, std
     if exact is .Some(r) {
         return .Some(project_from_row(r))
     }
-    let want_res = try std.path.resolve(root)
-    let want = match want_res {
-        .Ok(w) => w,
-        .Err(_) => return .None,
-    }
+    let want = recap.canon_fs_path(root)
     let projects = db_list_projects()?
     for p in projects {
         if p.root_path is .Some(existing) {
-            let c_res = try std.path.resolve(existing)
-            match c_res {
-                .Ok(c) => {
-                    if c == want {
-                        return .Some(p.clone())
-                    }
-                }
-                .Err(_) => {}
+            if recap.canon_fs_path(existing) == want {
+                return .Some(p.clone())
             }
         }
     }

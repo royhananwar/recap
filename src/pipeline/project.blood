@@ -58,8 +58,7 @@ priv fn proj_payload_str(payload: std.json.Value, key: str) -> Option<str> {
 }
 
 priv fn canon_path(p: str) -> str needs { std.sys.Fs } {
-    let resolved = std.path.resolve(p) ?? own_text(p)
-    normalize_path(resolved)
+    recap.canon_fs_path(p)
 }
 
 priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -332,7 +331,7 @@ fails { sql.Error } {
     for root_raw in repo_roots {
         // Linked worktrees collapse into the main repository's project.
         let canonical = canonical_repo_root(root_raw) ?? own_text(root_raw)
-        let root = normalize_path(canonical)
+        let root = recap.canon_fs_path(canonical)
         // Tool-managed repos under dotfiles (e.g. ~/.nvm, ~/.config/...) are
         // never work projects, even though they are real git repositories.
         if is_noise_dir(root, home, tmp_dir) {
