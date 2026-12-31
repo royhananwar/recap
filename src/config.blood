@@ -1,0 +1,594 @@
+namespace recap
+
+pub const DEFAULT_OPENCODE_ENDPOINT: str = "https://opencode.ai/inference/go/openai/v1"
+pub const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+pub const DEFAULT_CONFIG_TOML: str = """
+# Recap configuration
+# Location: ~/.config/recap/config.toml
+
+[general]
+# IANA timezone name. Omit to use the system timezone.
+# timezone = "Asia/Jakarta"
+session_gap_minutes = 25
+merge_same_project_minutes = 10
+chrome_lookback_days = 14
+
+[collectors.claude_code]
+enabled = true
+# path = "~/.claude/projects"
+
+[collectors.opencode]
+enabled = true
+# path = "~/.local/share/opencode/opencode.db"
+
+[collectors.gitlab]
+# GitLab activity via the glab CLI (uses your existing glab login; opt-in network access).
+enabled = false
+# host = "gitlab.com"     # omit to use glab's default host
+# binary = "glab"
+
+[collectors.github]
+# GitHub activity via the gh CLI (uses your existing gh login; opt-in network access).
+enabled = false
+# host = "github.com"     # omit to use gh's default host
+# binary = "gh"
+
+[collectors.chrome]
+# Work-only Chrome collection is deferred. Settings are kept for forward compatibility.
+enabled = true
+profile = "Default"
+work_only = true
+work_domains = ["github.com", "mail.google.com", "docs.google.com"]
+exclude_domains = ["localhost", "127.0.0.1"]
+work_hours_only = false
+
+[collectors.git]
+enabled = true
+scan_roots = ["~/Code", "~/Projects"]
+
+[collectors.copilot]
+# GitHub Copilot CLI (~/.copilot/session-state)
+enabled = true
+
+[collectors.copilot_chat]
+# VS Code Copilot Chat (chatSessions JSON)
+enabled = true
+
+[collectors.cursor]
+enabled = true
+
+[collectors.windsurf]
+enabled = true
+
+[collectors.claude_desktop]
+enabled = true
+
+[collectors.codex]
+enabled = true
+
+[collectors.gemini]
+enabled = true
+
+[collectors.aider]
+enabled = true
+
+[collectors.cline]
+# Cline + Roo Code + Kilo Code
+enabled = true
+
+[collectors.continue]
+enabled = true
+
+[collectors.amp]
+enabled = true
+
+[collectors.zed]
+enabled = true
+
+[summarizer]
+# deterministic | disabled | opencode-go | local (any OpenAI-compatible endpoint)
+provider = "deterministic"
+# OpenCode Go is the default preset; `recap llm connect` sets endpoint/model for you.
+endpoint = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+fallback = "deterministic"
+# api_key_env = "OPENCODE_API_KEY"
+"""
+
+pub struct ConfigError {
+    pub message: str
+}
+
+pub fn own_text(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+priv fn opt_override(v: Option<str>, base: Option<str>) -> Option<str> {
+    let .Some(x) = v else { return base.clone() }
+    .Some(x.clone())
+}
+
+@derive(Show, Eq)
+pub struct GeneralConfig {
+    pub timezone: Option<str>
+    pub session_gap_minutes: u64
+    pub merge_same_project_minutes: u64
+    pub chrome_lookback_days: u64
+}
+
+@derive(Show, Eq)
+pub struct ClaudeCodeConfig {
+    pub enabled: bool
+    pub path: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct OpencodeConfig {
+    pub enabled: bool
+    pub path: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct GitlabConfig {
+    pub enabled: bool
+    pub binary: str
+    pub host: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct GithubConfig {
+    pub enabled: bool
+    pub binary: str
+    pub host: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct AgentConfig {
+    pub enabled: bool
+    pub path: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct ChromeConfig {
+    pub enabled: bool
+    pub profile: str
+    pub work_only: bool
+    pub work_domains: Vec<str>
+    pub exclude_domains: Vec<str>
+    pub work_hours_only: bool
+}
+
+@derive(Show, Eq)
+pub struct GitConfig {
+    pub enabled: bool
+    pub scan_roots: Vec<str>
+}
+
+@derive(Show, Eq)
+pub struct CollectorsConfig {
+    pub claude_code: ClaudeCodeConfig
+    pub opencode: OpencodeConfig
+    pub gitlab: GitlabConfig
+    pub github: GithubConfig
+    pub chrome: ChromeConfig
+    pub git: GitConfig
+    pub copilot: AgentConfig
+    pub copilot_chat: AgentConfig
+    pub cursor: AgentConfig
+    pub windsurf: AgentConfig
+    pub claude_desktop: AgentConfig
+    pub codex: AgentConfig
+    pub gemini: AgentConfig
+    pub aider: AgentConfig
+    pub cline: AgentConfig
+    pub continue_ai: AgentConfig
+    pub amp: AgentConfig
+    pub zed: AgentConfig
+}
+
+@derive(Show, Eq)
+pub struct SummarizerConfig {
+    pub provider: str
+    pub endpoint: Option<str>
+    pub model: Option<str>
+    pub fallback: str
+    pub api_key_env: Option<str>
+}
+
+@derive(Show, Eq)
+pub struct Config {
+    pub general: GeneralConfig
+    pub collectors: CollectorsConfig
+    pub summarizer: SummarizerConfig
+}
+
+@derive(Show)
+pub struct LoadedConfig {
+    pub config: Config
+    pub path: str
+    pub created: bool
+}
+
+pub fn GeneralConfig.new() -> GeneralConfig {
+    GeneralConfig {
+        timezone: .None,
+        session_gap_minutes: 25,
+        merge_same_project_minutes: 10,
+        chrome_lookback_days: 14,
+    }
+}
+
+pub fn ClaudeCodeConfig.new() -> ClaudeCodeConfig {
+    ClaudeCodeConfig { enabled: true, path: .None }
+}
+
+pub fn OpencodeConfig.new() -> OpencodeConfig {
+    OpencodeConfig { enabled: true, path: .None }
+}
+
+pub fn GitlabConfig.new() -> GitlabConfig {
+    GitlabConfig { enabled: false, binary: "glab", host: .None }
+}
+
+pub fn GithubConfig.new() -> GithubConfig {
+    GithubConfig { enabled: false, binary: "gh", host: .None }
+}
+
+pub fn AgentConfig.new() -> AgentConfig {
+    AgentConfig { enabled: true, path: .None }
+}
+
+pub fn ChromeConfig.new() -> ChromeConfig {
+    ChromeConfig {
+        enabled: true,
+        profile: "Default",
+        work_only: true,
+        work_domains: ["github.com", "mail.google.com", "docs.google.com"],
+        exclude_domains: ["localhost", "127.0.0.1"],
+        work_hours_only: false,
+    }
+}
+
+pub fn GitConfig.new() -> GitConfig {
+    GitConfig { enabled: true, scan_roots: ["~/Code", "~/Projects"] }
+}
+
+pub fn CollectorsConfig.new() -> CollectorsConfig {
+    CollectorsConfig {
+        claude_code: ClaudeCodeConfig.new(),
+        opencode: OpencodeConfig.new(),
+        gitlab: GitlabConfig.new(),
+        github: GithubConfig.new(),
+        chrome: ChromeConfig.new(),
+        git: GitConfig.new(),
+        copilot: AgentConfig.new(),
+        copilot_chat: AgentConfig.new(),
+        cursor: AgentConfig.new(),
+        windsurf: AgentConfig.new(),
+        claude_desktop: AgentConfig.new(),
+        codex: AgentConfig.new(),
+        gemini: AgentConfig.new(),
+        aider: AgentConfig.new(),
+        cline: AgentConfig.new(),
+        continue_ai: AgentConfig.new(),
+        amp: AgentConfig.new(),
+        zed: AgentConfig.new(),
+    }
+}
+
+pub fn SummarizerConfig.new() -> SummarizerConfig {
+    SummarizerConfig {
+        provider: "deterministic",
+        endpoint: .Some(DEFAULT_OPENCODE_ENDPOINT),
+        model: .Some(DEFAULT_MODEL),
+        fallback: "deterministic",
+        api_key_env: .None,
+    }
+}
+
+pub fn Config.new() -> Config {
+    Config {
+        general: GeneralConfig.new(),
+        collectors: CollectorsConfig.new(),
+        summarizer: SummarizerConfig.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML parsing (partial configs fall back to defaults field by field)
+// ---------------------------------------------------------------------------
+
+priv fn tbl(v: toml.Value, key: str) -> Option<toml.Value> {
+    v.get_table(key)
+}
+
+priv fn str_opt(t: Option<toml.Value>, key: str) -> Option<str> {
+    let .Some(v) = t else { return .None }
+    let .Some(s) = v.get_str(key) else { return .None }
+    .Some(s.clone())
+}
+
+priv fn bool_or(t: Option<toml.Value>, key: str, fallback: bool) -> bool {
+    let .Some(v) = t else { return fallback }
+    v.get_bool(key) ?? fallback
+}
+
+priv fn u64_or(t: Option<toml.Value>, key: str, fallback: u64) -> u64 {
+    let .Some(v) = t else { return fallback }
+    let .Some(n) = v.get_int(key) else { return fallback }
+    if n < 0 { fallback } else { n.to_u64() }
+}
+
+priv fn str_list_or(t: Option<toml.Value>, key: str, fallback: Vec<str>) -> Vec<str> {
+    let .Some(v) = t else { return fallback.clone() }
+    let .Some(arr) = v.get_array(key) else { return fallback.clone() }
+    let out: Vec<str> = []
+    for item in arr {
+        if item is .Str(s) { out.push(s.clone()) }
+    }
+    if out.len() == 0 { fallback } else { out }
+}
+
+priv fn agent_from(t: Option<toml.Value>, base: AgentConfig) -> AgentConfig {
+    let .Some(v) = t else { return base.clone() }
+    let enabled = bool_or(.Some(v.clone()), "enabled", base.enabled)
+    let path = str_opt(.Some(v.clone()), "path")
+    AgentConfig { enabled: enabled, path: path }
+}
+
+/// Parse config TOML text, falling back to defaults for omitted fields.
+pub fn parse_toml(text: str) -> Config fails { ConfigError } {
+    let root = try { toml.parse(text)? } catch { e => fail ConfigError { message: "failed to parse config: $e" } }
+    let defaults = Config.new()
+
+    let g = tbl(root, "general")
+    let general = GeneralConfig {
+        timezone: str_opt(g, "timezone"),
+        session_gap_minutes: u64_or(g, "session_gap_minutes", defaults.general.session_gap_minutes),
+        merge_same_project_minutes: u64_or(g, "merge_same_project_minutes", defaults.general.merge_same_project_minutes),
+        chrome_lookback_days: u64_or(g, "chrome_lookback_days", defaults.general.chrome_lookback_days),
+    }
+
+    let c = tbl(root, "collectors")
+    let cc: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "claude_code") } else { .None }
+    let oc: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "opencode") } else { .None }
+    let gl: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "gitlab") } else { .None }
+    let gh: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "github") } else { .None }
+    let ch: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "chrome") } else { .None }
+    let gt: Option<toml.Value> = if c is .Some(cv) { tbl(cv, "git") } else { .None }
+
+    let d = CollectorsConfig.new()
+    let claude_code = ClaudeCodeConfig {
+        enabled: bool_or(cc, "enabled", d.claude_code.enabled),
+        path: str_opt(cc, "path"),
+    }
+    let opencode = OpencodeConfig {
+        enabled: bool_or(oc, "enabled", d.opencode.enabled),
+        path: str_opt(oc, "path"),
+    }
+    let gitlab = GitlabConfig {
+        enabled: bool_or(gl, "enabled", d.gitlab.enabled),
+        binary: str_opt(gl, "binary") ?? d.gitlab.binary,
+        host: str_opt(gl, "host"),
+    }
+    let github = GithubConfig {
+        enabled: bool_or(gh, "enabled", d.github.enabled),
+        binary: str_opt(gh, "binary") ?? d.github.binary,
+        host: str_opt(gh, "host"),
+    }
+    let chrome = ChromeConfig {
+        enabled: bool_or(ch, "enabled", d.chrome.enabled),
+        profile: str_opt(ch, "profile") ?? d.chrome.profile,
+        work_only: bool_or(ch, "work_only", d.chrome.work_only),
+        work_domains: str_list_or(ch, "work_domains", d.chrome.work_domains),
+        exclude_domains: str_list_or(ch, "exclude_domains", d.chrome.exclude_domains),
+        work_hours_only: bool_or(ch, "work_hours_only", d.chrome.work_hours_only),
+    }
+    let git = GitConfig {
+        enabled: bool_or(gt, "enabled", d.git.enabled),
+        scan_roots: str_list_or(gt, "scan_roots", d.git.scan_roots),
+    }
+
+    let collectors = CollectorsConfig {
+        claude_code: claude_code,
+        opencode: opencode,
+        gitlab: gitlab,
+        github: github,
+        chrome: chrome,
+        git: git,
+        copilot: agent_from(if c is .Some(cv) { tbl(cv, "copilot") } else { .None }, d.copilot),
+        copilot_chat: agent_from(if c is .Some(cv) { tbl(cv, "copilot_chat") } else { .None }, d.copilot_chat),
+        cursor: agent_from(if c is .Some(cv) { tbl(cv, "cursor") } else { .None }, d.cursor),
+        windsurf: agent_from(if c is .Some(cv) { tbl(cv, "windsurf") } else { .None }, d.windsurf),
+        claude_desktop: agent_from(if c is .Some(cv) { tbl(cv, "claude_desktop") } else { .None }, d.claude_desktop),
+        codex: agent_from(if c is .Some(cv) { tbl(cv, "codex") } else { .None }, d.codex),
+        gemini: agent_from(if c is .Some(cv) { tbl(cv, "gemini") } else { .None }, d.gemini),
+        aider: agent_from(if c is .Some(cv) { tbl(cv, "aider") } else { .None }, d.aider),
+        cline: agent_from(if c is .Some(cv) { tbl(cv, "cline") } else { .None }, d.cline),
+        continue_ai: agent_from(if c is .Some(cv) { tbl(cv, "continue") } else { .None }, d.continue_ai),
+        amp: agent_from(if c is .Some(cv) { tbl(cv, "amp") } else { .None }, d.amp),
+        zed: agent_from(if c is .Some(cv) { tbl(cv, "zed") } else { .None }, d.zed),
+    }
+
+    let s = tbl(root, "summarizer")
+    let summarizer = SummarizerConfig {
+        provider: str_opt(s, "provider") ?? defaults.summarizer.provider,
+        endpoint: opt_override(str_opt(s, "endpoint"), defaults.summarizer.endpoint),
+        model: opt_override(str_opt(s, "model"), defaults.summarizer.model),
+        fallback: str_opt(s, "fallback") ?? defaults.summarizer.fallback,
+        api_key_env: str_opt(s, "api_key_env"),
+    }
+
+    Config { general: general, collectors: collectors, summarizer: summarizer }
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+/// Copy a borrowed string into an owned `str`.
+priv fn own_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+/// Expand a leading `~` or `~/` to the user's home directory.
+pub fn expand_tilde(p: str) -> str needs { std.sys.Env } {
+    if p == "~" {
+        home_dir()
+    } else if p.starts_with("~/") {
+        std.path.join(home_dir(), own_str(p[2..]))
+    } else {
+        own_str(p)
+    }
+}
+
+/// Directory holding config.toml. Overridable with `RECAP_CONFIG_DIR`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var("RECAP_CONFIG_DIR") else {
+        return std.path.join(home_dir(), ".config/recap")
+    }
+    if dir.len() == 0 { std.path.join(home_dir(), ".config/recap") } else { dir.clone() }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "config.toml")
+}
+
+/// Directory holding recap.db. Overridable with `RECAP_DATA_DIR`.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var("RECAP_DATA_DIR") else {
+        return std.path.join(home_dir(), ".local/share/recap")
+    }
+    if dir.len() == 0 { std.path.join(home_dir(), ".local/share/recap") } else { dir.clone() }
+}
+
+pub fn db_path() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "recap.db")
+}
+
+/// Load configuration, creating a documented default file on first run.
+pub fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let path = config_path()
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        let cfg = parse_toml(text)?
+        cfg.validate()?
+        LoadedConfig { config: cfg, path: path, created: false }
+    } else {
+        let dir = config_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg = parse_toml(DEFAULT_CONFIG_TOML)?
+        std.sys.write_text(path, DEFAULT_CONFIG_TOML)?
+        LoadedConfig { config: cfg, path: path, created: true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation and resolution
+// ---------------------------------------------------------------------------
+
+priv fn valid_host_name(host: str) -> bool {
+    let h = host.trim()
+    if h.starts_with("-") { return false }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.general.session_gap_minutes == 0 {
+        fail ConfigError { message: "general.session_gap_minutes must be at least 1" }
+    }
+    if c.collectors.gitlab.host is .Some(host) {
+        if !valid_host_name(host) {
+            fail ConfigError { message: "collectors.gitlab.host must be a bare hostname such as \"gitlab.com\" (got '$host')" }
+        }
+    }
+    if c.collectors.github.host is .Some(host) {
+        if !valid_host_name(host) {
+            fail ConfigError { message: "collectors.github.host must be a bare hostname such as \"github.com\" (got '$host')" }
+        }
+    }
+}
+
+/// System IANA timezone: `TZ` when set, else the `/etc/localtime` symlink
+/// target (macOS/Linux), else UTC.
+pub fn system_timezone_name() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("TZ") is .Some(tz) {
+        let z = tz.trim()
+        if z.len() > 0 {
+            let stripped = if z.starts_with(":") { own_str(z[1..]) } else { own_str(z) }
+            if stripped.starts_with("/") {
+                if stripped.contains("zoneinfo/") {
+                    let idx = stripped.find("zoneinfo/") ?? 0
+                    return own_str(stripped[idx + 9..])
+                }
+            } else {
+                return own_str(stripped)
+            }
+        }
+    }
+    let out = try { std.sys.Process.run(std.sys.argv_command(["readlink", "/etc/localtime"]))? } catch { _ => return "UTC" }
+    let target = out.stdout.trim()
+    if target.contains("zoneinfo/") {
+        let idx = target.find("zoneinfo/") ?? 0
+        return own_str(target[idx + 9..])
+    }
+    "UTC"
+}
+
+/// Configured timezone name, falling back to the system timezone.
+pub fn Config.resolved_timezone_name(c: Config) -> str needs { std.sys.Env, std.sys.Process } {
+    if c.general.timezone is .Some(tz) {
+        if tz.trim().len() > 0 { return tz.trim().clone() }
+    }
+    system_timezone_name()
+}
+
+/// Resolved Claude Code projects directory.
+pub fn Config.claude_projects_dir(c: Config) -> str needs { std.sys.Env } {
+    if c.collectors.claude_code.path is .Some(p) { return expand_tilde(p) }
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(dir) {
+        if dir.len() > 0 { return std.path.join(dir, "projects") }
+    }
+    std.path.join(home_dir(), ".claude/projects")
+}
+
+/// Resolved OpenCode database path (first existing candidate).
+pub fn Config.opencode_db_path(c: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("OPENCODE_DB") is .Some(p) {
+        if p.len() > 0 { candidates.push(expand_tilde(p)) }
+    }
+    if c.collectors.opencode.path is .Some(p) { candidates.push(expand_tilde(p)) }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if xdg.len() > 0 { candidates.push(std.path.join(xdg, "opencode/opencode.db")) }
+    }
+    candidates.push(std.path.join(home_dir(), ".local/share/opencode/opencode.db"))
+    candidates.push(std.path.join(home_dir(), "Library/Application Support/opencode/opencode.db"))
+    candidates.push(std.path.join(home_dir(), "Library/Application Support/com.opencode.opencode/opencode.db"))
+    for p in candidates {
+        if std.sys.Fs.exists(p)? { return .Some(own_str(p)) }
+    }
+    .None
+}
+
+/// Resolved Git scan roots that exist as directories.
+pub fn Config.git_scan_roots(c: Config) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for p in c.collectors.git.scan_roots {
+        let expanded = expand_tilde(p)
+        if std.sys.Fs.exists(expanded)? { out.push(expanded) }
+    }
+    out
+}

@@ -1,0 +1,84 @@
+namespace recap
+
+test "default template parses and matches defaults" {
+    let from_template = recap.parse_toml(recap.DEFAULT_CONFIG_TOML)?
+    let defaults = recap.Config.new()
+    assert from_template == defaults
+    from_template.validate()?
+}
+
+test "partial config uses defaults" {
+    let cfg = recap.parse_toml("[general]\nsession_gap_minutes = 40\n")?
+    assert cfg.general.session_gap_minutes == 40
+    assert cfg.general.timezone is .None
+    assert cfg.collectors.claude_code.enabled
+    assert cfg.summarizer.provider == "deterministic"
+    assert !cfg.collectors.chrome.work_hours_only
+    assert !cfg.collectors.gitlab.enabled
+    assert cfg.collectors.gitlab.binary == "glab"
+    assert cfg.collectors.gitlab.host is .None
+    assert !cfg.collectors.github.enabled
+    assert cfg.collectors.github.binary == "gh"
+    assert cfg.collectors.github.host is .None
+    assert cfg.collectors.copilot.enabled
+    assert cfg.collectors.zed.enabled
+    assert cfg.collectors.continue_ai.enabled
+    assert cfg.summarizer.endpoint is .Some(v) && v == recap.DEFAULT_OPENCODE_ENDPOINT
+    assert cfg.summarizer.model is .Some(m) && m == recap.DEFAULT_MODEL
+}
+
+test "zero session gap is rejected" {
+    let cfg = recap.parse_toml("[general]\nsession_gap_minutes = 0\n")?
+    assert (try cfg.validate()) is .Err(_)
+}
+
+test "collector hosts must be bare hostnames" {
+    let ok = recap.parse_toml("[collectors.gitlab]\nhost = \"gitlab.com\"\n")?
+    assert (try ok.validate()) is .Ok(_)
+    let bad = recap.parse_toml("[collectors.gitlab]\nhost = \"--help\"\n")?
+    assert (try bad.validate()) is .Err(_)
+    let bad2 = recap.parse_toml("[collectors.gitlab]\nhost = \"gitlab.com --evil\"\n")?
+    assert (try bad2.validate()) is .Err(_)
+    let gok = recap.parse_toml("[collectors.github]\nhost = \"github.com\"\n")?
+    assert (try gok.validate()) is .Ok(_)
+    let gbad = recap.parse_toml("[collectors.github]\nhost = \"github.com --evil\"\n")?
+    assert (try gbad.validate()) is .Err(_)
+}
+
+test "all new agent collectors parse overrides" {
+    let cfg = recap.parse_toml("[collectors.cursor]\nenabled = false\npath = \"/tmp/cursor\"\n[collectors.github]\nenabled = true\nhost = \"ghe.example.com\"\nbinary = \"/opt/gh\"\n[collectors.continue]\nenabled = false\n")?
+    assert !cfg.collectors.cursor.enabled
+    assert cfg.collectors.cursor.path is .Some("/tmp/cursor")
+    assert cfg.collectors.github.enabled
+    assert cfg.collectors.github.host is .Some("ghe.example.com")
+    assert cfg.collectors.github.binary == "/opt/gh"
+    assert !cfg.collectors.continue_ai.enabled
+    assert cfg.collectors.copilot_chat.enabled
+}
+
+test "summarizer endpoint and model override the preset" {
+    let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+    assert cfg.summarizer.provider == "local"
+    assert cfg.summarizer.endpoint is .Some("https://api.example.com/v1")
+    assert cfg.summarizer.model is .Some("gpt-x")
+    assert cfg.summarizer.fallback == "deterministic"
+}
+
+test "timezone resolution prefers config and falls back to the system" {
+    provide { std.sys.Host } {
+        let defaults = recap.Config.new()
+        let tz = defaults.resolved_timezone_name()
+        assert tz.len() > 0
+        let cfg = recap.parse_toml("[general]\ntimezone = \"Asia/Jakarta\"\n")?
+        assert cfg.resolved_timezone_name() == "Asia/Jakarta"
+    }
+}
+
+test "expand_tilde expands a leading tilde" {
+    provide { std.sys.Host } {
+        let home = recap.home_dir()
+        assert recap.expand_tilde("~") == home
+        assert recap.expand_tilde("~/Code") == std.path.join(home, "Code")
+        assert recap.expand_tilde("/abs/path") == "/abs/path"
+    }
+}
