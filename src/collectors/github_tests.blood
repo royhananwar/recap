@@ -1,0 +1,686 @@
+namespace recap
+
+priv struct GhTestEnv {
+    shim: str
+    fixtures: str
+    log_path: str
+}
+
+priv fn gh_test_shim_script() -> str {
+    r#"#!/bin/sh
+dir=$(dirname "$0")
+root=$(dirname "$dir")
+fix="$root/fixtures"
+log="$root/calls.log"
+endpoint=""
+for arg in "$@"; do endpoint="$arg"; done
+printf '%s\n' "$*" >> "$log"
+if [ -f "$fix/error_mode" ]; then
+  echo "HTTP 401: Bad credentials" >&2
+  exit 1
+fi
+case "$endpoint" in
+  user/events*)
+    page=""
+    case "$endpoint" in
+      *"&page=1"*|*"?page=1"*) page=1 ;;
+      *"&page=2"*|*"?page=2"*) page=2 ;;
+      *"&page=3"*|*"?page=3"*) page=3 ;;
+      *"&page=4"*|*"?page=4"*) page=4 ;;
+      *"&page=5"*|*"?page=5"*) page=5 ;;
+    esac
+    f="$fix/events_p${page}.json"
+    if [ -f "$f" ]; then cat "$f"; else echo "api error: 401 Unauthorized" >&2; exit 1; fi
+    ;;
+  repos/*)
+    if [ -f "$fix/slow_repos" ]; then
+      touch "$fix/active_$$"
+      sleep 0.3
+      ls "$fix"/active_* 2>/dev/null | wc -l | tr -d ' ' >> "$fix/overlap.log"
+      rm -f "$fix/active_$$"
+    fi
+    full="${endpoint#repos/}"
+    safe=$(printf '%s' "$full" | tr '/' '_')
+    f="$fix/repo_${safe}.json"
+    if [ -f "$f" ]; then cat "$f"; else echo "404 Not Found" >&2; exit 1; fi
+    ;;
+  *)
+    echo "unexpected endpoint: $endpoint" >&2
+    exit 1
+    ;;
+esac
+"#
+}
+
+priv fn gh_test_make(root: str) -> GhTestEnv
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    let fixtures = std.path.join(root, "fixtures")
+    std.sys.Fs.create_dir(bin)?
+    std.sys.Fs.create_dir(fixtures)?
+    let shim = std.path.join(bin, "gh")
+    std.sys.write_text(shim, gh_test_shim_script())?
+    let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", shim.clone()]))?
+    let ok = match chmod.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    assert ok
+    GhTestEnv {
+        shim: shim
+        fixtures: fixtures
+        log_path: std.path.join(root, "calls.log")
+    }
+}
+
+priv fn gh_test_fixture(env: GhTestEnv, name: str, content: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(env.fixtures, name), content)?
+}
+
+priv fn gh_test_cfg(env: GhTestEnv) -> GithubConfig {
+    GithubConfig { enabled: true, binary: env.shim.clone(), host: Option.None }
+}
+
+priv fn gh_test_req() -> CollectRequest fails { std.Malformed } {
+    CollectRequest {
+        start: std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+        end: std.time.parse_rfc3339("2026-12-26T00:00:00Z")?
+    }
+}
+
+priv fn gh_test_calls(env: GhTestEnv) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(env.log_path)?
+    text.lines()
+}
+
+priv fn gh_test_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn gh_test_p_str(p: std.json.Value, key: str) -> str {
+    match p.get_view(key) {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn gh_test_p_u64(p: std.json.Value, key: str) -> u64 {
+    match p.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn gh_test_p_bool(p: std.json.Value, key: str) -> bool {
+    match p.get_view(key) {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn gh_test_p_has(p: std.json.Value, key: str) -> bool {
+    p.get_view(key).is_some()
+}
+
+priv fn gh_test_events_of_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+priv fn gh_test_repo_fixture(full_name: str, html_url: str) -> str {
+    "{\"full_name\":\"${full_name}\",\"html_url\":\"${html_url}\"}"
+}
+
+test "maps every event kind and filters the window" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghmaps")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "repo_acme_app.json", gh_test_repo_fixture("acme/app", "https://github.com/acme/app"))?
+        gh_test_fixture(env, "events_p1.json", r#"[
+          {"id":"1001","type":"PushEvent","created_at":"2026-12-25T09:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main","size":2,"head":"abc123",
+                      "commits":[{"sha":"111","message":"initial"},{"sha":"abc123","message":"feat: github collector"}]}},
+          {"id":"1002","type":"PullRequestEvent","created_at":"2026-12-25T09:05:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"opened","pull_request":{"number":7,"title":"Add github","html_url":"https://github.com/acme/app/pull/7","merged":false,"head":{"ref":"feat/gh"},"base":{"ref":"main"}}}},
+          {"id":"1003","type":"PullRequestEvent","created_at":"2026-12-25T09:10:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"closed","pull_request":{"number":8,"title":"Merge feature","html_url":"https://github.com/acme/app/pull/8","merged":true,"head":{"ref":"feat/x"},"base":{"ref":"main"}}}},
+          {"id":"1004","type":"PullRequestReviewEvent","created_at":"2026-12-25T09:15:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"created","review":{"state":"approved"},"pull_request":{"number":7,"title":"Add github","html_url":"https://github.com/acme/app/pull/7","merged":false,"head":{"ref":"feat/gh"},"base":{"ref":"main"}}}},
+          {"id":"1005","type":"IssuesEvent","created_at":"2026-12-25T09:20:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"opened","issue":{"number":12,"title":"Bug in report","html_url":"https://github.com/acme/app/issues/12"}}},
+          {"id":"1006","type":"IssueCommentEvent","created_at":"2026-12-25T09:25:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"created","comment":{"body":"Looks good","html_url":"https://github.com/acme/app/issues/12#issuecomment-1"},"issue":{"number":12,"title":"Bug in report","html_url":"https://github.com/acme/app/issues/12"}}},
+          {"id":"1007","type":"CreateEvent","created_at":"2026-12-25T09:30:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref_type":"branch","ref":"feature-x"}},
+          {"id":"1008","type":"DeleteEvent","created_at":"2026-12-25T09:35:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref_type":"branch","ref":"old-branch"}},
+          {"id":"1009","type":"ReleaseEvent","created_at":"2026-12-25T09:40:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"published","release":{"tag_name":"v1.2.3","name":"Release 1.2.3","html_url":"https://github.com/acme/app/releases/tag/v1.2.3"}}},
+          {"id":"1016","type":"WatchEvent","created_at":"2026-12-25T09:45:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"started"}},
+          {"id":"1010","type":"PushEvent","created_at":"2026-12-25T00:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/side","size":1,"commits":[{"sha":"999","message":"boundary"}]}},
+          {"id":"1011","type":"PushEvent","created_at":"2026-12-24T23:59:59Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main","size":1,"commits":[]}},
+          {"id":"1012","type":"PushEvent","created_at":"2026-12-26T00:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main","size":1,"commits":[]}},
+          {"type":"PushEvent","created_at":"2026-12-25T10:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main"}},
+          {"id":"1014","created_at":"2026-12-25T10:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main"}},
+          {"id":"1015","type":"PushEvent","repo":{"name":"acme/app"},
+           "payload":{"ref":"refs/heads/main"}}
+        ]"#)?
+
+        let req = gh_test_req()?
+        let outcome = collect_github(gh_test_cfg(env), req, Trace.off())?
+        let events = outcome.events
+        assert outcome.warnings.len() == 0
+        assert events.len() == 11
+        assert outcome.cursor is .Some("2026-12-25T09:45:00Z")
+
+        let times = Vec.new<str>()
+        for e in events {
+            assert e.source == "github"
+            assert e.ended_at is .None
+            assert e.project_id is .None
+            assert e.confidence == 0.0
+            assert e.id.starts_with("evt_")
+            assert e.id.len() == 20
+            assert e.created_at.len() > 0
+            assert e.title.is_some()
+            times.push(e.started_at.clone())
+        }
+        let prev_time = ""
+        for t in times {
+            assert t >= prev_time
+            prev_time = t.clone()
+        }
+        let first = events.get_cloned(0) ?? Event { id: "", source: "", kind: "", started_at: "", ended_at: .None, project_id: .None, title: .None, payload_json: "", confidence: 0.0, created_at: "" }
+        assert first.started_at == "2026-12-25T00:00:00Z"
+        assert first.title is .Some("pushed to acme/app:refs/heads/side - boundary")
+
+        let ids = Vec.new<str>()
+        for e in events { ids.push(e.id.clone()) }
+        ids.sort()
+        let prev_id = ""
+        for id in ids {
+            assert id != prev_id
+            prev_id = id.clone()
+        }
+
+        // Push
+        let pushes = gh_test_events_of_kind(events, "github_push")
+        assert pushes.len() == 2
+        let .Some(main_push) = pushes.get_cloned(1) else { assert false; return }
+        assert main_push.title is .Some("pushed to acme/app:refs/heads/main - feat: github collector")
+        let pp = gh_test_payload(main_push)
+        assert gh_test_p_str(pp, "action") == "pushed"
+        assert gh_test_p_str(pp, "repo") == "acme/app"
+        assert gh_test_p_str(pp, "project_path") == "acme/app"
+        assert gh_test_p_str(pp, "project_name") == "app"
+        assert gh_test_p_str(pp, "web_url") == "https://github.com/acme/app"
+        assert gh_test_p_str(pp, "ref") == "refs/heads/main"
+        assert gh_test_p_u64(pp, "size") == 2
+        assert gh_test_p_u64(pp, "commit_count") == 2
+        assert gh_test_p_str(pp, "commit_title") == "feat: github collector"
+        assert gh_test_p_str(pp, "commit_to") == "abc123"
+        assert gh_test_p_str(pp, "url") == "https://github.com/acme/app/commit/abc123"
+
+        // Pull requests (opened and merged)
+        let prs = gh_test_events_of_kind(events, "github_pr")
+        assert prs.len() == 2
+        let .Some(opened_pr) = prs.get_cloned(0) else { assert false; return }
+        assert opened_pr.title is .Some("opened PR #7: Add github")
+        let op = gh_test_payload(opened_pr)
+        assert gh_test_p_str(op, "action") == "opened"
+        assert gh_test_p_u64(op, "number") == 7
+        assert gh_test_p_str(op, "title") == "Add github"
+        assert gh_test_p_str(op, "html_url") == "https://github.com/acme/app/pull/7"
+        assert !gh_test_p_bool(op, "merged")
+        assert gh_test_p_str(op, "head_ref") == "feat/gh"
+        assert gh_test_p_str(op, "base_ref") == "main"
+        assert gh_test_p_str(op, "url") == "https://github.com/acme/app/pull/7"
+        let .Some(merged_pr) = prs.get_cloned(1) else { assert false; return }
+        assert merged_pr.title is .Some("merged PR #8: Merge feature")
+        let mp = gh_test_payload(merged_pr)
+        assert gh_test_p_str(mp, "action") == "merged"
+        assert gh_test_p_bool(mp, "merged")
+        assert gh_test_p_u64(mp, "number") == 8
+
+        // Review
+        let reviews = gh_test_events_of_kind(events, "github_pr_review")
+        assert reviews.len() == 1
+        let review = reviews.get_cloned(0) ?? opened_pr
+        assert review.title is .Some("created review on PR #7: Add github (approved)")
+        let rp = gh_test_payload(review)
+        assert gh_test_p_str(rp, "action") == "created"
+        assert gh_test_p_str(rp, "state") == "approved"
+        assert gh_test_p_u64(rp, "number") == 7
+        assert gh_test_p_str(rp, "project_path") == "acme/app"
+
+        // Issue
+        let issues = gh_test_events_of_kind(events, "github_issue")
+        assert issues.len() == 1
+        let issue = issues.get_cloned(0) ?? opened_pr
+        assert issue.title is .Some("opened issue #12: Bug in report")
+        let ip = gh_test_payload(issue)
+        assert gh_test_p_str(ip, "action") == "opened"
+        assert gh_test_p_u64(ip, "number") == 12
+        assert gh_test_p_str(ip, "title") == "Bug in report"
+        assert gh_test_p_str(ip, "html_url") == "https://github.com/acme/app/issues/12"
+        assert gh_test_p_str(ip, "url") == "https://github.com/acme/app/issues/12"
+
+        // Issue comment
+        let comments = gh_test_events_of_kind(events, "github_issue_comment")
+        assert comments.len() == 1
+        let comment = comments.get_cloned(0) ?? opened_pr
+        assert comment.title is .Some("created comment on issue #12: Bug in report")
+        let cp = gh_test_payload(comment)
+        assert gh_test_p_str(cp, "action") == "created"
+        assert gh_test_p_u64(cp, "number") == 12
+        assert gh_test_p_str(cp, "title") == "Bug in report"
+        assert gh_test_p_str(cp, "body") == "Looks good"
+        assert gh_test_p_str(cp, "html_url") == "https://github.com/acme/app/issues/12#issuecomment-1"
+        assert gh_test_p_str(cp, "url") == "https://github.com/acme/app/issues/12#issuecomment-1"
+
+        // Create / Delete
+        let creates = gh_test_events_of_kind(events, "github_create")
+        assert creates.len() == 1
+        let create = creates.get_cloned(0) ?? opened_pr
+        assert create.title is .Some("created branch feature-x")
+        let crp = gh_test_payload(create)
+        assert gh_test_p_str(crp, "action") == "created"
+        assert gh_test_p_str(crp, "ref_type") == "branch"
+        assert gh_test_p_str(crp, "ref") == "feature-x"
+        assert gh_test_p_str(crp, "url") == "https://github.com/acme/app"
+        let deletes = gh_test_events_of_kind(events, "github_delete")
+        assert deletes.len() == 1
+        let del = deletes.get_cloned(0) ?? opened_pr
+        assert del.title is .Some("deleted branch old-branch")
+        let dp = gh_test_payload(del)
+        assert gh_test_p_str(dp, "action") == "deleted"
+        assert gh_test_p_str(dp, "ref_type") == "branch"
+        assert gh_test_p_str(dp, "ref") == "old-branch"
+
+        // Release
+        let releases = gh_test_events_of_kind(events, "github_release")
+        assert releases.len() == 1
+        let release = releases.get_cloned(0) ?? opened_pr
+        assert release.title is .Some("published release v1.2.3: Release 1.2.3")
+        let rlp = gh_test_payload(release)
+        assert gh_test_p_str(rlp, "action") == "published"
+        assert gh_test_p_str(rlp, "tag_name") == "v1.2.3"
+        assert gh_test_p_str(rlp, "name") == "Release 1.2.3"
+        assert gh_test_p_str(rlp, "html_url") == "https://github.com/acme/app/releases/tag/v1.2.3"
+        assert gh_test_p_str(rlp, "url") == "https://github.com/acme/app/releases/tag/v1.2.3"
+
+        // Other
+        let others = gh_test_events_of_kind(events, "github_other")
+        assert others.len() == 1
+        let other = others.get_cloned(0) ?? opened_pr
+        assert other.title is .Some("Watch: started")
+        let otp = gh_test_payload(other)
+        assert gh_test_p_str(otp, "event_type") == "Watch"
+        assert gh_test_p_str(otp, "action") == "started"
+
+        // Deterministic rerun: same ids/payloads/titles/order.
+        let again = collect_github(gh_test_cfg(env), req, Trace.off())?
+        assert again.events.len() == events.len()
+        for i in 0..events.len() {
+            let .Some(a) = events.get_cloned(i) else { assert false; continue }
+            let .Some(b) = again.events.get_cloned(i) else { assert false; continue }
+            assert a.id == b.id
+            assert a.title == b.title
+            assert a.payload_json == b.payload_json
+            assert a.started_at == b.started_at
+        }
+    }
+}
+
+test "paginates across two pages and stops at a short page" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghpages")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "repo_acme_app.json", gh_test_repo_fixture("acme/app", "https://github.com/acme/app"))?
+
+        let page1 = "["
+        for i in 0..100u64 {
+            if i > 0 { page1.push(",") }
+            page1.push("{\"id\":\"p1-${i}\",\"type\":\"PushEvent\",\"created_at\":\"2026-12-25T10:00:00Z\",\"repo\":{\"name\":\"acme/app\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":1,\"commits\":[]}}")
+        }
+        page1.push("]")
+        gh_test_fixture(env, "events_p1.json", page1)?
+
+        let page2 = "["
+        for i in 0..3u64 {
+            if i > 0 { page2.push(",") }
+            page2.push("{\"id\":\"p2-${i}\",\"type\":\"PushEvent\",\"created_at\":\"2026-12-25T11:00:00Z\",\"repo\":{\"name\":\"acme/app\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":1,\"commits\":[]}}")
+        }
+        page2.push("]")
+        gh_test_fixture(env, "events_p2.json", page2)?
+
+        // Page 3 would be visible if requested.
+        let page3 = "["
+        for i in 0..500u64 {
+            if i > 0 { page3.push(",") }
+            page3.push("{\"id\":\"p3-${i}\",\"type\":\"PushEvent\",\"created_at\":\"2026-12-25T12:00:00Z\",\"repo\":{\"name\":\"acme/app\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":1,\"commits\":[]}}")
+        }
+        page3.push("]")
+        gh_test_fixture(env, "events_p3.json", page3)?
+
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert outcome.warnings.len() == 0
+        assert outcome.events.len() == 103
+        assert outcome.cursor is .Some("2026-12-25T11:00:00Z")
+
+        let calls = gh_test_calls(env)?
+        let event_calls = Vec.new<str>()
+        for c in calls {
+            if c.contains("user/events?") { event_calls.push(c.clone()) }
+        }
+        assert event_calls.len() == 2
+        assert (event_calls.get_cloned(0) ?? "").contains("page=1")
+        assert (event_calls.get_cloned(1) ?? "").contains("page=2")
+        for c in event_calls {
+            assert c.contains("per_page=100")
+        }
+        for c in calls {
+            assert !c.contains("page=3")
+        }
+        let repo_calls = vec_count_repo_calls(calls, "repos/acme/app")
+        assert repo_calls == 1
+    }
+}
+
+priv fn vec_count_repo_calls(calls: Vec<str>, needle: str) -> u64 {
+    let n: u64 = 0
+    for c in calls {
+        if c.contains(needle) { n += 1 }
+    }
+    n
+}
+
+test "stops pagination on an empty page" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("gh_empty")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "events_p1.json", "[]")?
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert outcome.events.len() == 0
+        assert outcome.warnings.len() == 0
+        assert outcome.cursor is .None
+        let calls = gh_test_calls(env)?
+        assert calls.len() == 1
+        assert (calls.get_cloned(0) ?? "").contains("page=1")
+    }
+}
+
+test "resolves each distinct repo once and uses repo urls" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghrepos")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "repo_acme_app.json", gh_test_repo_fixture("acme/app", "https://github.com/acme/app/"))?
+        gh_test_fixture(env, "repo_acme_other.json", gh_test_repo_fixture("acme/other", "https://github.com/acme/other"))?
+        gh_test_fixture(env, "events_p1.json", r#"[
+          {"id":"201","type":"IssuesEvent","created_at":"2026-12-25T09:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"opened","issue":{"number":3,"title":"First"}}},
+          {"id":"202","type":"PushEvent","created_at":"2026-12-25T09:05:00Z","repo":{"name":"acme/other"},
+           "payload":{"ref":"refs/heads/main","size":1,"head":"c0ffee","commits":[{"sha":"c0ffee","message":"fix"}]}},
+          {"id":"203","type":"IssuesEvent","created_at":"2026-12-25T09:10:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"closed","issue":{"number":4,"title":"Second"}}}
+        ]"#)?
+
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert outcome.warnings.len() == 0
+        assert outcome.events.len() == 3
+        let calls = gh_test_calls(env)?
+        assert vec_count_repo_calls(calls, "repos/acme/app") == 1
+        assert vec_count_repo_calls(calls, "repos/acme/other") == 1
+
+        let issues = gh_test_events_of_kind(outcome.events, "github_issue")
+        let .Some(first) = issues.get_cloned(0) else { assert false; return }
+        let p1 = gh_test_payload(first)
+        assert gh_test_p_str(p1, "project_path") == "acme/app"
+        assert gh_test_p_str(p1, "web_url") == "https://github.com/acme/app"
+        assert gh_test_p_str(p1, "url") == "https://github.com/acme/app/issues/3"
+        let .Some(second) = issues.get_cloned(1) else { assert false; return }
+        let p2 = gh_test_payload(second)
+        assert gh_test_p_str(p2, "url") == "https://github.com/acme/app/issues/4"
+
+        let pushes = gh_test_events_of_kind(outcome.events, "github_push")
+        let .Some(push) = pushes.get_cloned(0) else { assert false; return }
+        let pp = gh_test_payload(push)
+        assert gh_test_p_str(pp, "project_path") == "acme/other"
+        assert gh_test_p_str(pp, "web_url") == "https://github.com/acme/other"
+        assert gh_test_p_str(pp, "url") == "https://github.com/acme/other/commit/c0ffee"
+    }
+}
+
+test "unresolved repos fall back and warn in sorted order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghfallback")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "events_p1.json", r#"[
+          {"id":"301","type":"PushEvent","created_at":"2026-12-25T09:00:00Z","repo":{"name":"zeta/repo"},
+           "payload":{"ref":"refs/heads/main","size":1,"head":"aaa","commits":[{"sha":"aaa","message":"z"}]}},
+          {"id":"302","type":"PushEvent","created_at":"2026-12-25T09:05:00Z","repo":{"name":"zeta/repo"},
+           "payload":{"ref":"refs/heads/dev","size":1,"head":"bbb","commits":[{"sha":"bbb","message":"z2"}]}},
+          {"id":"303","type":"PushEvent","created_at":"2026-12-25T09:10:00Z","repo":{"name":"alpha/repo"},
+           "payload":{"ref":"refs/heads/main","size":1,"head":"ccc","commits":[{"sha":"ccc","message":"a"}]}}
+        ]"#)?
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert outcome.events.len() == 3
+        assert outcome.warnings.len() == 2
+        assert (outcome.warnings.get_cloned(0) ?? "") == "github: could not resolve repository alpha/repo"
+        assert (outcome.warnings.get_cloned(1) ?? "") == "github: could not resolve repository zeta/repo"
+        let calls = gh_test_calls(env)?
+        assert vec_count_repo_calls(calls, "repos/zeta/repo") == 1
+        assert vec_count_repo_calls(calls, "repos/alpha/repo") == 1
+        for e in outcome.events {
+            let p = gh_test_payload(e)
+            let path = gh_test_p_str(p, "project_path")
+            assert path == "alpha/repo" || path == "zeta/repo"
+            assert gh_test_p_str(p, "project_name") == "repo"
+            assert !gh_test_p_has(p, "web_url")
+            assert !gh_test_p_has(p, "url")
+            assert e.title is .Some(t) && t.starts_with("pushed to ")
+        }
+    }
+}
+
+test "resolves distinct repos concurrently with deterministic results" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghconc")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        let names = ["a/one", "b/two", "c/three", "d/four"]
+        let body = "["
+        for i in 0..4u64 {
+            let full = names[i]
+            if i > 0 { body.push(",") }
+            let safe = full.replace("/", "_")
+            gh_test_fixture(env, "repo_${safe}.json", gh_test_repo_fixture(full, "https://github.com/${full}"))?
+            body.push("{\"id\":\"40${i}\",\"type\":\"IssuesEvent\",\"created_at\":\"2026-12-25T09:0${i}:00Z\",\"repo\":{\"name\":\"${full}\"},\"payload\":{\"action\":\"opened\",\"issue\":{\"number\":${i},\"title\":\"Issue ${i}\"}}}")
+        }
+        body.push("]")
+        gh_test_fixture(env, "events_p1.json", body)?
+        gh_test_fixture(env, "slow_repos", "slow")?
+
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert outcome.warnings.len() == 0
+        assert outcome.events.len() == 4
+        for i in 0..4u64 {
+            let full = names[i]
+            let .Some(e) = outcome.events.get_cloned(i) else { assert false; return }
+            let p = gh_test_payload(e)
+            assert gh_test_p_str(p, "project_path") == full
+            assert gh_test_p_str(p, "web_url") == "https://github.com/${full}"
+            assert gh_test_p_str(p, "url") == "https://github.com/${full}/issues/${i}"
+        }
+        let calls = gh_test_calls(env)?
+        for full in names {
+            assert vec_count_repo_calls(calls, "repos/${full}") == 1
+        }
+        let overlap_text = std.sys.Fs.read_text(std.path.join(env.fixtures, "overlap.log"))?
+        let lines = overlap_text.lines()
+        assert lines.len() == 4
+        let saw_overlap = false
+        for line in lines {
+            let n = std.num.parse_u64(line.trim()) ?? 0u64
+            if n >= 2 { saw_overlap = true }
+        }
+        assert saw_overlap
+
+        let again = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())?
+        assert again.events.len() == 4
+        for i in 0..4u64 {
+            let .Some(a) = outcome.events.get_cloned(i) else { assert false; continue }
+            let .Some(b) = again.events.get_cloned(i) else { assert false; continue }
+            assert a.id == b.id
+            assert a.title == b.title
+            assert a.payload_json == b.payload_json
+        }
+    }
+}
+
+test "trace lines report endpoints, counts and timings" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+      provide { std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.with_prefix("ghtrace")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "repo_acme_app.json", gh_test_repo_fixture("acme/app", "https://github.com/acme/app"))?
+        gh_test_fixture(env, "events_p1.json", r#"[
+          {"id":"501","type":"IssuesEvent","created_at":"2026-12-25T09:00:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"opened","issue":{"number":1,"title":"One"}}},
+          {"id":"502","type":"IssuesEvent","created_at":"2026-12-25T09:05:00Z","repo":{"name":"acme/app"},
+           "payload":{"action":"closed","issue":{"number":1,"title":"One"}}}
+        ]"#)?
+        let outcome = collect_github(gh_test_cfg(env), gh_test_req()?, Trace.on())?
+        assert outcome.events.len() == 2
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("gh: gh api user/events?per_page=100&page=1\n")
+        assert text.contains("gh: user/events?per_page=100&page=1 → ")
+        assert text.contains(" byte(s) (")
+        assert text.contains("gh: gh api repos/acme/app\n")
+        assert text.contains("gh: repos/acme/app → ")
+        assert text.contains("gh: events: 2 item(s) fetched, 2 in window\n")
+        assert text.contains("gh: repos: 1 distinct repo(s), 1 resolved, 0 fallback\n")
+        assert text.contains("gh: collect: 2 event(s)\n")
+        assert !text.contains("  ")
+      }
+    }
+}
+
+test "host flag is passed only when configured" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghhost")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "events_p1.json", "[]")?
+
+        let mut_cfg = gh_test_cfg(env)
+        mut_cfg.host = .Some("github.example.com")
+        let _ = collect_github(mut_cfg, gh_test_req()?, Trace.off())?
+        let calls = gh_test_calls(env)?
+        assert calls.len() == 1
+        let c0 = calls.get_cloned(0) ?? ""
+        let tokens = c0.split(" ")
+        assert (tokens.get_cloned(0) ?? "") == "api"
+        let host_idx: u64 = 0
+        let found_host = false
+        for tok in tokens {
+            if tok == "--hostname" {
+                let host_value = tokens.get_cloned(host_idx + 1) ?? ""
+                assert host_value == "github.example.com"
+                found_host = true
+            }
+            host_idx += 1
+        }
+        assert found_host
+        assert c0.contains("user/events?per_page=100&page=1")
+
+        // Clear log and run without host.
+        std.sys.write_text(env.log_path, "")?
+        let cfg_none = gh_test_cfg(env)
+        let _ = collect_github(cfg_none, gh_test_req()?, Trace.off())?
+        let calls_none = gh_test_calls(env)?
+        assert calls_none.len() == 1
+        assert !(calls_none.get_cloned(0) ?? "").contains("--hostname")
+
+        // Whitespace-only host is treated as unset.
+        std.sys.write_text(env.log_path, "")?
+        let mut_cfg_blank = gh_test_cfg(env)
+        mut_cfg_blank.host = .Some("   ")
+        let _ = collect_github(mut_cfg_blank, gh_test_req()?, Trace.off())?
+        let calls_blank = gh_test_calls(env)?
+        assert calls_blank.len() == 1
+        assert !(calls_blank.get_cloned(0) ?? "").contains("--hostname")
+    }
+}
+
+test "non-zero exit returns an error with the stderr snippet" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("gherr")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+        gh_test_fixture(env, "error_mode", "1")?
+        let res = try collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("HTTP 401: Bad credentials")
+        assert err.message.contains("api' failed:")
+        assert err.message.starts_with("github: ")
+    }
+}
+
+test "missing binary returns an error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghmissing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-such-gh")
+        let cfg = GithubConfig { enabled: true, binary: missing, host: Option.None }
+        let res = try collect_github(cfg, gh_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("github: failed to run")
+        assert err.message.contains("no-such-gh")
+    }
+}
+
+test "malformed events responses are errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("ghbad")?
+        defer tmp.close_quiet()
+        let env = gh_test_make(tmp.path())?
+
+        gh_test_fixture(env, "events_p1.json", "{\"message\":\"401 Unauthorized\"}")?
+        let res1 = try collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())
+        let .Err(err1) = res1 else { assert false; return }
+        assert err1.message.contains("not a JSON array")
+
+        gh_test_fixture(env, "events_p1.json", "not json at all")?
+        let res2 = try collect_github(gh_test_cfg(env), gh_test_req()?, Trace.off())
+        let .Err(err2) = res2 else { assert false; return }
+        assert err2.message.contains("failed to parse JSON")
+    }
+}
