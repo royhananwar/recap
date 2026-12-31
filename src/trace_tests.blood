@@ -1,0 +1,37 @@
+namespace recap
+
+test "trace is off by default and prints nothing" {
+    provide { std.sys.Stdio.Capture } {
+        let t = recap.Trace.off()
+        assert !t.enabled
+        t.line("collect", "opencode: 3 event(s)")
+        t.timed("collect", "gitlab: 1 event(s)", 0.25)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "trace prints area: message lines when verbose is on" {
+    provide { std.sys.Stdio.Capture } {
+        let t = recap.Trace.on()
+        assert t.enabled
+        t.line("collect", "opencode: 3 event(s)")
+        assert std.sys.Stdio.Capture.stderr_text()? == "collect: opencode: 3 event(s)\n"
+    }
+}
+
+test "trace_timed formats seconds with two decimals" {
+    provide { std.sys.Stdio.Capture } {
+        let t = recap.Trace.on()
+        t.timed("collect", "gitlab: 1 event(s)", 0.25)
+        t.timed("glab", "projects/90700960 → 5835 byte(s)", 1.316)
+        assert std.sys.Stdio.Capture.stderr_text()? == "collect: gitlab: 1 event(s) (0.25s)\nglab: projects/90700960 → 5835 byte(s) (1.32s)\n"
+    }
+}
+
+test "trace never writes to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        let t = recap.Trace.on()
+        t.line("report", "daily 2026-12-26: 2 project(s), 9 bullet(s)")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
