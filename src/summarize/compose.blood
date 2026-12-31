@@ -1,0 +1,1661 @@
+/// LLM recap composition (daily, weekly, standup) ported from the Rust
+/// `summarize::llm` compose/digest/prompt/parse/repair/fallback pipeline.
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Prompts (verbatim from Rust src/summarize/llm.rs)
+// ---------------------------------------------------------------------------
+
+pub const CP_COMPOSE_SYSTEM_PROMPT: str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
+
+Write the recap as a teammate would say it in standup: for each project, 1 to 4 short bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE and SUMMARISE what was actually accomplished, what is still in progress and what is blocked. Group related commits, files and activity into themes instead of listing them one by one; you may mention a commit count, a key file, a command, an MR or issue when it helps. Use ONLY facts present in the input — never invent numbers, names, files, tickets or outcomes; keep names, numbers and ticket/MR IDs accurate. Mention every blocker and open question in a bullet. If a project's sessions are unrelated, one bullet per session or theme is fine.
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work: questions asked, research, plans and decisions. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — write a bullet that captures what was asked and concluded. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
+
+Reply with ONLY a JSON object: {"projects":[{"project":"<exact project name>","bullets":[{"text":"...","sessions":["<session id>", ...]}]}]} containing one entry for every input project, each bullet citing the session id(s) its facts came from (ids exactly as given in "session"). No markdown fences, no commentary."#;
+
+pub const CP_COMPOSE_REPAIR_PROMPT: str = r#"Your previous reply was not a valid recap JSON object of the shape {"projects":[{"project":"<name>","bullets":[{"text":"...","sessions":["<session id>"]}]}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
+pub const CP_WEEK_SYSTEM_PROMPT: str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
+
+For each project write the weekly outcome as 1 to 4 standup-style bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE the week's sessions: group related commits, files and activity into themes, mention counts, names, files, commits or ticket/MR IDs only when accurate, and never invent facts. Also set a short theme phrase per project. List recurring blockers (at most 4; only ones present in the facts; omit or [] if none) and next-week items (at most 5; "continue" for unfinished or in-progress work, "follow_up" for open questions). Bullets must cite the session id(s) their facts came from, using the ids exactly as given in "session".
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work: questions asked, research, plans and decisions. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — surface what was asked and concluded in the project's weekly outcomes or themes rather than letting them disappear. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
+
+Reply with ONLY a JSON object: {"projects":[{"project":"<exact name>","theme":"<short theme phrase, max 70 chars>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]} with one entry per input project. No markdown, no commentary."#;
+
+pub const CP_WEEK_REPAIR_PROMPT: str = r#"Your previous reply was not a valid weekly recap JSON object of the shape {"projects":[{"project":"<exact name>","theme":"<short theme phrase>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
+pub const CP_STANDUP_SYSTEM_PROMPT: str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
+
+For yesterday and today write 1 to 3 short standup-style bullets per project (each at most 140 characters, one line, plain text, no markdown) summarising what was done or is in progress, grouping related commits, files and activity into themes; omit a project's entry only if it had nothing meaningful. For blockers, mention each real blocker or open question (at most 5), phrased naturally, with the project it belongs to and the session ids it came from; if none, return an empty blockers array. Use ONLY the facts; never invent numbers, names, or ticket IDs; keep names and IDs accurate.
+
+Sessions with "discussion_only": true (no commits, file edits or tool activity) are still real work for yesterday and today: questions asked, research, plans and decisions count as standup content. Never drop them just because "commit_count" is 0 or "commits"/"files_touched" are empty — write a bullet that captures what was asked and concluded. When "prompts" or "last_reply" shows a decision or preference from the user (e.g. "let's go with X", "add config for Y", "skip Z"), include that decision explicitly in a bullet (e.g. "Decided to …", "Discussed … and chose …").
+
+Reply with ONLY a JSON object: {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Bullet/blocker citations must use session ids exactly as given in "session". No markdown, no commentary."#;
+
+pub const CP_STANDUP_REPAIR_PROMPT: str = r#"Your previous reply was not a valid standup JSON object of the shape {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[...],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Reply again with ONLY that JSON object, one entry per relevant project per day, bullets/blockers as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
+
+// ---------------------------------------------------------------------------
+// Limits (ported from Rust)
+// ---------------------------------------------------------------------------
+
+pub const CP_COMPOSE_MAX_SESSIONS_PER_PROJECT: u64 = 24
+pub const CP_COMPOSE_WEEK_MAX_SESSIONS_PER_PROJECT: u64 = 28
+pub const CP_COMPOSE_MAX_COMMITS: u64 = 12
+pub const CP_COMPOSE_MAX_BULLETS_PER_PROJECT: u64 = 6
+pub const CP_COMPOSE_MAX_WEEK_BLOCKERS: u64 = 5
+pub const CP_COMPOSE_MAX_NEXT_ITEMS: u64 = 6
+pub const CP_COMPOSE_MAX_STANDUP_BLOCKERS: u64 = 6
+pub const CP_DIGEST_MAX_PROMPTS: u64 = 4
+pub const CP_DIGEST_PROMPT_MAX_CHARS: u64 = 160
+pub const CP_DIGEST_LAST_REPLY_MAX_CHARS: u64 = 400
+pub const CP_GO_COMPOSE_MAX_TOKENS: u64 = 8000
+pub const CP_LOCAL_COMPOSE_MAX_TOKENS: u64 = 3000
+
+// ---------------------------------------------------------------------------
+// Digest JSON wire structs (mirror Rust build_digest / digest_projects_for)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct CpDailySession {
+    session: str
+    time: str
+    goal: str
+    outcome: str
+    commit_count: u64
+    commits: Vec<str>
+    files_touched: Vec<str>
+    commands_run: Vec<str>
+    activity: Vec<str>
+    blockers: Vec<str>
+    open_questions: Vec<str>
+    discussion_only: bool
+    prompts: Vec<str>
+    last_reply: str
+}
+
+@derive(std.Json)
+priv struct CpWeekSession {
+    date: str
+    session: str
+    time: str
+    goal: str
+    outcome: str
+    commit_count: u64
+    commits: Vec<str>
+    files_touched: Vec<str>
+    commands_run: Vec<str>
+    activity: Vec<str>
+    blockers: Vec<str>
+    open_questions: Vec<str>
+    discussion_only: bool
+    prompts: Vec<str>
+    last_reply: str
+}
+
+@derive(std.Json)
+priv struct CpDailyProject {
+    project: str
+    sessions: Vec<CpDailySession>
+}
+
+@derive(std.Json)
+priv struct CpDailyDigest {
+    date: str
+    timezone: str
+    projects: Vec<CpDailyProject>
+}
+
+@derive(std.Json)
+priv struct CpWeekProjectDigest {
+    project: str
+    sessions: Vec<CpWeekSession>
+}
+
+@derive(std.Json)
+priv struct CpWeekDigest {
+    range_start: str
+    range_end: str
+    timezone: str
+    projects: Vec<CpWeekProjectDigest>
+}
+
+@derive(std.Json)
+priv struct CpStandupDigestDay {
+    date: str
+    projects: Vec<CpWeekProjectDigest>
+}
+
+@derive(std.Json)
+priv struct CpStandupDigestBlocker {
+    project: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct CpStandupDigest {
+    date: str
+    timezone: str
+    yesterday: CpStandupDigestDay
+    today: CpStandupDigestDay
+    blockers: Vec<CpStandupDigestBlocker>
+}
+
+// Internal mappings preserving short/full session ids and evidence event ids.
+priv struct CpDigestSession {
+    short: str
+    full: str
+    evidence: Vec<str>
+}
+
+priv struct CpProjectDigest {
+    name: str
+    sessions: Vec<CpDigestSession>
+}
+
+priv struct CpStandupDigestMaps {
+    value_json: str
+    yesterday: Vec<CpProjectDigest>
+    today: Vec<CpProjectDigest>
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_has_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+priv fn cp_fact(s: str, max: u64) -> str {
+    let line = recap.one_line(recap.redact_secrets(s))
+    recap.truncate_chars(line, max)
+}
+
+priv fn cp_clean_text(s: str, max: u64) -> Option<str> {
+    let t = recap.one_line(recap.redact_secrets(s))
+    if t.len() == 0 || std.text.char_count(t) > max {
+        .None
+    } else {
+        .Some(t)
+    }
+}
+
+priv fn cp_default_summary() -> SessionSummary {
+    SessionSummary {
+        goal: ""
+        outcome: ""
+        project: ""
+        files_touched: []
+        commands_run: []
+        open_questions: []
+        blockers: []
+        confidence: 0.0
+    }
+}
+
+priv fn cp_input_summary(input: SessionInput) -> SessionSummary {
+    if input.session.summary is .Some(s) { s.clone() } else { cp_default_summary() }
+}
+
+priv fn cp_input_project(input: SessionInput) -> str {
+    if input.session.summary is .Some(s) {
+        let p = s.project.trim()
+        if p.len() > 0 { return own_text(p) }
+    }
+    "Unassigned".clone()
+}
+
+priv fn cp_input_local_date(ts: str, tz: time.TimeZone, fallback: str) -> str {
+    let .Some(t) = recap.parse_rfc3339(ts) else { return fallback.clone() }
+    let info = tz.offset_at_timestamp(t)
+    let local_ns = t.ns + info.offset_secs.to_i64() * 1_000_000_000i64
+    let dt = std.time.utc(std.time.Timestamp { ns: local_ns })
+    std.time.format_date(dt.date)
+}
+
+// ---------------------------------------------------------------------------
+// Digest builders (ported from Rust)
+// ---------------------------------------------------------------------------
+
+priv fn cp_evidence_event_ids(input: SessionInput) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in input.events {
+        let k = e.kind
+        let include = k == "git_commit" || k == "git_status" || k == "tool_error" || k == "assistant_text"
+            || recap.is_tool_activity(e)
+            || (k == "prompt" && !recap.is_subagent_event(e))
+        if include { out.push(e.id.clone()) }
+    }
+    out
+}
+
+priv fn cp_digest_prompts(events: Vec<Event>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let all: Vec<str> = []
+    for e in events {
+        if e.kind != "prompt" || recap.is_subagent_event(e) { continue }
+        let .Some(title) = e.title else { continue }
+        let text = cp_fact(title, CP_DIGEST_PROMPT_MAX_CHARS)
+        if text.len() > 0 && !cp_has_str(seen, text) {
+            seen.push(text.clone())
+            all.push(text)
+        }
+    }
+    if all.len() <= CP_DIGEST_MAX_PROMPTS {
+        return all
+    }
+    let keep_from = all.len() - (CP_DIGEST_MAX_PROMPTS - 1)
+    let capped: Vec<str> = []
+    capped.push(all[0].clone())
+    for i in keep_from..all.len() {
+        capped.push(all[i].clone())
+    }
+    capped
+}
+
+priv fn cp_digest_last_reply(events: Vec<Event>) -> str {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        let e = events[i]
+        if e.kind != "assistant_text" { continue }
+        if e.title is .Some(t) {
+            let fact = cp_fact(t, CP_DIGEST_LAST_REPLY_MAX_CHARS)
+            if fact.len() > 0 { return fact }
+        }
+    }
+    ""
+}
+
+priv fn cp_session_digest_base(input: SessionInput, tz: time.TimeZone) -> CpWeekSession {
+    let sum = cp_input_summary(input)
+    let events = input.events
+    let discussion_only = recap.is_discussion_only(events)
+    let prompts = cp_digest_prompts(events)
+    let last_reply = cp_digest_last_reply(events)
+
+    let commit_count: u64 = 0
+    let commits: Vec<str> = []
+    for e in events {
+        if e.kind != "git_commit" { continue }
+        commit_count += 1
+        if commits.len() >= CP_COMPOSE_MAX_COMMITS { continue }
+        if e.title is .Some(t) {
+            let fact = cp_fact(t, 90)
+            if fact.len() > 0 { commits.push(fact) }
+        }
+    }
+
+    let activity: Vec<str> = []
+    for e in events {
+        if activity.len() >= 8 { break }
+        if !recap.is_tool_activity(e) { continue }
+        if e.title is .Some(t) {
+            let fact = cp_fact(t, 110)
+            if fact.len() > 0 { activity.push(fact) }
+        }
+    }
+
+    let files: Vec<str> = []
+    for p in sum.files_touched {
+        if files.len() >= 10 { break }
+        let f = recap.basename(p)
+        if f.len() > 0 { files.push(f) }
+    }
+    let commands: Vec<str> = []
+    for c in sum.commands_run {
+        if commands.len() >= 5 { break }
+        let fact = cp_fact(c, 60)
+        if fact.len() > 0 { commands.push(fact) }
+    }
+    let blockers: Vec<str> = []
+    for b in sum.blockers {
+        if blockers.len() >= 3 { break }
+        let fact = cp_fact(b, 110)
+        if fact.len() > 0 { blockers.push(fact) }
+    }
+    let questions: Vec<str> = []
+    for q in sum.open_questions {
+        if questions.len() >= 3 { break }
+        let fact = cp_fact(q, 110)
+        if fact.len() > 0 { questions.push(fact) }
+    }
+
+    let st = recap.local_hhmm(input.session.started_at, tz)
+    let en = recap.local_hhmm(input.session.ended_at, tz)
+    CpWeekSession {
+        date: ""
+        session: recap.short_id(input.session.id)
+        time: "${st}–${en}"
+        goal: cp_fact(sum.goal, 120)
+        outcome: cp_fact(sum.outcome, 200)
+        commit_count: commit_count
+        commits: commits
+        files_touched: files
+        commands_run: commands
+        activity: activity
+        blockers: blockers
+        open_questions: questions
+        discussion_only: discussion_only
+        prompts: prompts
+        last_reply: last_reply
+    }
+}
+
+priv fn cp_session_digest_daily(input: SessionInput, tz: time.TimeZone) -> CpDailySession {
+    let d = cp_session_digest_base(input, tz)
+    CpDailySession {
+        session: d.session
+        time: d.time
+        goal: d.goal
+        outcome: d.outcome
+        commit_count: d.commit_count
+        commits: d.commits
+        files_touched: d.files_touched
+        commands_run: d.commands_run
+        activity: d.activity
+        blockers: d.blockers
+        open_questions: d.open_questions
+        discussion_only: d.discussion_only
+        prompts: d.prompts
+        last_reply: d.last_reply
+    }
+}
+
+priv fn cp_digest_session_map(input: SessionInput) -> CpDigestSession {
+    CpDigestSession {
+        short: recap.short_id(input.session.id)
+        full: input.session.id.clone()
+        evidence: cp_evidence_event_ids(input)
+    }
+}
+
+priv fn cp_build_daily_digest(
+    report: DailyReport,
+    inputs: Vec<SessionInput>,
+) -> (str, Vec<CpProjectDigest>) needs { std.sys.Fs } {
+    let tz = recap.parse_tz(report.timezone) ?? time.TimeZone.utc()
+    let projects_json: Vec<CpDailyProject> = []
+    let projects: Vec<CpProjectDigest> = []
+    for p in report.projects {
+        let ds: Vec<CpDigestSession> = []
+        let sessions_json: Vec<CpDailySession> = []
+        for input in inputs {
+            let name = ""
+            if input.session.summary is .Some(s) { name = own_text(s.project.trim()) }
+            if name.len() == 0 && input.session.project_id is .None {
+                name = "Unassigned".clone()
+            }
+            if !std.text.eq_ignore_ascii_case(name, p.project) { continue }
+            if ds.len() >= CP_COMPOSE_MAX_SESSIONS_PER_PROJECT { break }
+            ds.push(cp_digest_session_map(input))
+            sessions_json.push(cp_session_digest_daily(input, tz))
+        }
+        if ds.len() == 0 { continue }
+        projects_json.push(CpDailyProject {
+            project: p.project.clone()
+            sessions: sessions_json
+        })
+        projects.push(CpProjectDigest {
+            name: p.project.clone()
+            sessions: ds
+        })
+    }
+    let digest = CpDailyDigest {
+        date: report.date.clone()
+        timezone: report.timezone.clone()
+        projects: projects_json
+    }
+    (std.json.encode(digest), projects)
+}
+
+priv fn cp_digest_projects_for(
+    project_names: Vec<str>,
+    fallback_date: str,
+    tz: time.TimeZone,
+    inputs: Vec<SessionInput>,
+) -> (Vec<CpWeekProjectDigest>, Vec<CpProjectDigest>) {
+    let projects_json: Vec<CpWeekProjectDigest> = []
+    let projects: Vec<CpProjectDigest> = []
+    for name in project_names {
+        let matches: Vec<u64> = []
+        for i in 0..inputs.len() {
+            if std.text.eq_ignore_ascii_case(cp_input_project(inputs[i]), name) {
+                matches.push(i)
+            }
+        }
+        if matches.len() == 0 { continue }
+        let max_sessions = CP_COMPOSE_WEEK_MAX_SESSIONS_PER_PROJECT
+        let skip = if matches.len() > max_sessions { matches.len() - max_sessions } else { 0 }
+        let ds: Vec<CpDigestSession> = []
+        let sessions_json: Vec<CpWeekSession> = []
+        for mi in skip..matches.len() {
+            let input = inputs[matches[mi]]
+            ds.push(cp_digest_session_map(input))
+            let digest = cp_session_digest_base(input, tz)
+            digest.date = cp_input_local_date(input.session.started_at, tz, fallback_date)
+            sessions_json.push(digest)
+        }
+        if ds.len() == 0 { continue }
+        projects_json.push(CpWeekProjectDigest {
+            project: name.clone()
+            sessions: sessions_json
+        })
+        projects.push(CpProjectDigest {
+            name: name.clone()
+            sessions: ds
+        })
+    }
+    (projects_json, projects)
+}
+
+priv fn cp_build_week_digest(
+    week: WeekReport,
+    inputs: Vec<SessionInput>,
+) -> (str, Vec<CpProjectDigest>) needs { std.sys.Fs } {
+    let tz = recap.parse_tz(week.timezone) ?? time.TimeZone.utc()
+    let names: Vec<str> = []
+    for p in week.projects { names.push(p.project.clone()) }
+    let (projects_json, projects) = cp_digest_projects_for(names, week.range_end, tz, inputs)
+    let digest = CpWeekDigest {
+        range_start: week.range_start.clone()
+        range_end: week.range_end.clone()
+        timezone: week.timezone.clone()
+        projects: projects_json
+    }
+    (std.json.encode(digest), projects)
+}
+
+priv fn cp_build_standup_digest(
+    report: StandupReport,
+    yesterday_inputs: Vec<SessionInput>,
+    today_inputs: Vec<SessionInput>,
+) -> CpStandupDigestMaps needs { std.sys.Fs } {
+    let tz = recap.parse_tz(report.timezone) ?? time.TimeZone.utc()
+    let y_names: Vec<str> = []
+    for p in report.yesterday.projects { y_names.push(p.project.clone()) }
+    let t_names: Vec<str> = []
+    for p in report.today.projects { t_names.push(p.project.clone()) }
+    let (y_json, yesterday) = cp_digest_projects_for(
+        y_names,
+        report.yesterday.date,
+        tz,
+        yesterday_inputs,
+    )
+    let (t_json, today) = cp_digest_projects_for(
+        t_names,
+        report.today.date,
+        tz,
+        today_inputs,
+    )
+    let blockers_json: Vec<CpStandupDigestBlocker> = []
+    for b in report.blockers {
+        blockers_json.push(CpStandupDigestBlocker {
+            project: b.project.clone()
+            text: b.text.clone()
+        })
+    }
+    let digest = CpStandupDigest {
+        date: report.date.clone()
+        timezone: report.timezone.clone()
+        yesterday: CpStandupDigestDay {
+            date: report.yesterday.date.clone()
+            projects: y_json
+        }
+        today: CpStandupDigestDay {
+            date: report.today.date.clone()
+            projects: t_json
+        }
+        blockers: blockers_json
+    }
+    CpStandupDigestMaps {
+        value_json: std.json.encode(digest)
+        yesterday: yesterday
+        today: today
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply parsing
+// ---------------------------------------------------------------------------
+
+priv struct CpNarrationBullet {
+    text: str
+    sessions: Vec<str>
+}
+
+priv struct CpNarrationProject {
+    project: str
+    bullets: Vec<CpNarrationBullet>
+}
+
+priv struct CpWeekNarrationProject {
+    project: str
+    theme: Option<str>
+    bullets: Vec<CpNarrationBullet>
+}
+
+priv struct CpWeekNarration {
+    projects: Vec<CpWeekNarrationProject>
+    recurring_blockers: Option<Vec<str>>
+    next_week: Option<Vec<NextItem>>
+}
+
+priv struct CpStandupBlockerReply {
+    text: str
+    project: str
+    sessions: Vec<str>
+}
+
+priv struct CpStandupNarration {
+    yesterday: Vec<CpNarrationProject>
+    today: Vec<CpNarrationProject>
+    blockers: Option<Vec<CpStandupBlockerReply>>
+}
+
+priv fn cp_json_object_slice(content: str) -> Option<str> {
+    let trimmed = content.trim()
+    let unfenced = if trimmed.starts_with("```json") {
+        own_text(trimmed["```json".len()..])
+    } else if trimmed.starts_with("```JSON") {
+        own_text(trimmed["```JSON".len()..])
+    } else if trimmed.starts_with("```") {
+        own_text(trimmed["```".len()..])
+    } else {
+        own_text(trimmed)
+    }
+    let stripped = if unfenced.ends_with("```") {
+        own_text(unfenced[0..unfenced.len() - "```".len()])
+    } else {
+        unfenced
+    }
+    let start_opt: Option<u64> = .None
+    for i in 0..stripped.len() {
+        if stripped.byte(i) == '{' {
+            start_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = start_opt else { return .None }
+    let end_opt: Option<u64> = .None
+    let i = stripped.len()
+    while i > 0 {
+        i -= 1
+        if stripped.byte(i) == '}' {
+            end_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(end) = end_opt else { return .None }
+    if end < start { return .None }
+    .Some(own_text(stripped[start..end + 1]))
+}
+
+priv fn cp_json_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { return .Some(s.clone()) }
+    .None
+}
+
+priv fn cp_parse_narration_bullets(items: view std.json.Value) -> Vec<CpNarrationBullet> {
+    let out: Vec<CpNarrationBullet> = []
+    let limit = if items.len() < CP_COMPOSE_MAX_BULLETS_PER_PROJECT {
+        items.len()
+    } else {
+        CP_COMPOSE_MAX_BULLETS_PER_PROJECT
+    }
+    for i in 0..limit {
+        let .Some(item) = items.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let .Some(raw_text) = cp_json_str(item, "text") else { continue }
+        let .Some(text) = cp_clean_text(raw_text, 400) else { continue }
+        let sessions: Vec<str> = []
+        if item.get_view("sessions") is .Some(sv) && sv.is_array() {
+            for j in 0..sv.len() {
+                let .Some(entry) = sv.at_view(j) else { continue }
+                if entry.as_str() is .Some(s) {
+                    let t = s.trim()
+                    if t.len() > 0 { sessions.push(own_text(t)) }
+                }
+            }
+        }
+        out.push(CpNarrationBullet { text, sessions })
+    }
+    out
+}
+
+priv fn cp_parse_narration(content: str) -> Result<Vec<CpNarrationProject>, str> {
+    let .Some(body) = cp_json_object_slice(content) else {
+        return .Err("reply is not a JSON object")
+    }
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(b) => return .Err("reply is not a valid recap JSON object: ${std.json.Bad.format(b)}")
+    }
+    if !root.is_object() {
+        return .Err("reply is not a valid recap JSON object: expected object")
+    }
+    let .Some(projects_v) = root.get_view("projects") else {
+        return .Err("reply is not a valid recap JSON object: missing field `projects`")
+    }
+    if !projects_v.is_array() {
+        return .Err("reply is not a valid recap JSON object: `projects` is not an array")
+    }
+    let out: Vec<CpNarrationProject> = []
+    let total_bullets: u64 = 0
+    for pi in 0..projects_v.len() {
+        let .Some(pv) = projects_v.at_view(pi) else { continue }
+        if !pv.is_object() { continue }
+        let .Some(raw_name) = cp_json_str(pv, "project") else {
+            return .Err("reply is not a valid recap JSON object: missing field `project`")
+        }
+        let name = recap.one_line(recap.redact_secrets(raw_name))
+        if name.len() == 0 { continue }
+        let bullets: Vec<CpNarrationBullet> = []
+        if pv.get_view("bullets") is .Some(bv) && bv.is_array() {
+            bullets = cp_parse_narration_bullets(bv)
+        }
+        total_bullets += bullets.len()
+        if bullets.len() > 0 {
+            out.push(CpNarrationProject { project: name, bullets })
+        }
+    }
+    if out.len() == 0 || total_bullets == 0 {
+        return .Err("reply contained no usable recap bullets")
+    }
+    .Ok(out)
+}
+
+priv fn cp_parse_week_narration(content: str) -> Result<CpWeekNarration, str> {
+    let .Some(body) = cp_json_object_slice(content) else {
+        return .Err("reply is not a JSON object")
+    }
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(b) => return .Err("reply is not a valid weekly recap JSON object: ${std.json.Bad.format(b)}")
+    }
+    if !root.is_object() { return .Err("reply is not a JSON object") }
+    let .Some(projects_v) = root.get_view("projects") else {
+        return .Err("reply had no projects array")
+    }
+    if !projects_v.is_array() { return .Err("reply had no projects array") }
+    let projects: Vec<CpWeekNarrationProject> = []
+    let total_bullets: u64 = 0
+    for pi in 0..projects_v.len() {
+        let .Some(pv) = projects_v.at_view(pi) else { continue }
+        if !pv.is_object() { continue }
+        let .Some(raw_name) = cp_json_str(pv, "project") else { continue }
+        let name = recap.one_line(recap.redact_secrets(raw_name))
+        if name.len() == 0 { continue }
+        let theme: Option<str> = if cp_json_str(pv, "theme") is .Some(t) {
+            cp_clean_text(t, 120)
+        } else {
+            .None
+        }
+        let bullets: Vec<CpNarrationBullet> = if pv.get_view("bullets") is .Some(bv) && bv.is_array() {
+            cp_parse_narration_bullets(bv)
+        } else {
+            []
+        }
+        total_bullets += bullets.len()
+        if theme.is_none() && bullets.len() == 0 { continue }
+        projects.push(CpWeekNarrationProject {
+            project: name
+            theme: theme
+            bullets: bullets
+        })
+    }
+    if projects.len() == 0 || total_bullets == 0 {
+        return .Err("reply contained no usable weekly recap bullets")
+    }
+    let recurring_blockers: Option<Vec<str>> = if root.get_view("recurring_blockers") is .Some(rv) && rv.is_array() {
+        let list: Vec<str> = []
+        let limit = if rv.len() < CP_COMPOSE_MAX_WEEK_BLOCKERS {
+            rv.len()
+        } else {
+            CP_COMPOSE_MAX_WEEK_BLOCKERS
+        }
+        for i in 0..limit {
+            let .Some(item) = rv.at_view(i) else { continue }
+            if item.as_str() is .Some(s) {
+                if cp_clean_text(s, 160) is .Some(t) { list.push(t) }
+            }
+        }
+        .Some(list)
+    } else {
+        .None
+    }
+    let next_week: Option<Vec<NextItem>> = if root.get_view("next_week") is .Some(nv) && nv.is_array() {
+        let list: Vec<NextItem> = []
+        let limit = if nv.len() < CP_COMPOSE_MAX_NEXT_ITEMS {
+            nv.len()
+        } else {
+            CP_COMPOSE_MAX_NEXT_ITEMS
+        }
+        for i in 0..limit {
+            let .Some(item) = nv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let .Some(raw_text) = cp_json_str(item, "text") else { continue }
+            let .Some(text) = cp_clean_text(raw_text, 160) else { continue }
+            let kind = "continue"
+            if cp_json_str(item, "kind") is .Some(k) && k == "follow_up" {
+                kind = "follow_up"
+            }
+            list.push(NextItem { text: text, kind: own_text(kind) })
+        }
+        .Some(list)
+    } else {
+        .None
+    }
+    .Ok(CpWeekNarration {
+        projects: projects
+        recurring_blockers: recurring_blockers
+        next_week: next_week
+    })
+}
+
+priv fn cp_parse_standup_section(root: view std.json.Value, key: str) -> Result<Vec<CpNarrationProject>, str> {
+    let .Some(v) = root.get_view(key) else { return .Ok([]) }
+    if v.is_null() { return .Ok([]) }
+    if !v.is_array() { return .Err("\"$key\" was not an array") }
+    let out: Vec<CpNarrationProject> = []
+    for i in 0..v.len() {
+        let .Some(pv) = v.at_view(i) else { continue }
+        if !pv.is_object() { continue }
+        let .Some(raw_name) = cp_json_str(pv, "project") else { continue }
+        let name = recap.one_line(recap.redact_secrets(raw_name))
+        if name.len() == 0 { continue }
+        let bullets: Vec<CpNarrationBullet> = if pv.get_view("bullets") is .Some(bv) && bv.is_array() {
+            cp_parse_narration_bullets(bv)
+        } else {
+            []
+        }
+        if bullets.len() == 0 { continue }
+        out.push(CpNarrationProject { project: name, bullets: bullets })
+    }
+    .Ok(out)
+}
+
+priv fn cp_parse_standup_narration(content: str) -> Result<CpStandupNarration, str> {
+    let .Some(body) = cp_json_object_slice(content) else {
+        return .Err("reply is not a JSON object")
+    }
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(b) => return .Err("reply is not a valid standup JSON object: ${std.json.Bad.format(b)}")
+    }
+    if !root.is_object() { return .Err("reply is not a JSON object") }
+    let yesterday = cp_parse_standup_section(root, "yesterday")?
+    let today = cp_parse_standup_section(root, "today")?
+    let blockers: Option<Vec<CpStandupBlockerReply>> = if root.get_view("blockers") is .Some(bv) && bv.is_array() {
+        let out: Vec<CpStandupBlockerReply> = []
+        let limit = if bv.len() < CP_COMPOSE_MAX_STANDUP_BLOCKERS {
+            bv.len()
+        } else {
+            CP_COMPOSE_MAX_STANDUP_BLOCKERS
+        }
+        for i in 0..limit {
+            let .Some(item) = bv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let .Some(raw_text) = cp_json_str(item, "text") else { continue }
+            let .Some(text) = cp_clean_text(raw_text, 160) else { continue }
+            let project = if cp_json_str(item, "project") is .Some(p) {
+                recap.one_line(recap.redact_secrets(p))
+            } else {
+                ""
+            }
+            let sessions: Vec<str> = []
+            if item.get_view("sessions") is .Some(sv) && sv.is_array() {
+                for j in 0..sv.len() {
+                    let .Some(entry) = sv.at_view(j) else { continue }
+                    if entry.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if t.len() > 0 { sessions.push(own_text(t)) }
+                    }
+                }
+            }
+            out.push(CpStandupBlockerReply { text: text, project: project, sessions: sessions })
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    if yesterday.len() == 0 && today.len() == 0 && blockers.is_none() {
+        return .Err("reply contained no usable standup recap")
+    }
+    .Ok(CpStandupNarration {
+        yesterday: yesterday
+        today: today
+        blockers: blockers
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Citation validation (cited session ids must exist in the project's digest)
+// ---------------------------------------------------------------------------
+
+priv fn cp_digest_projects_has(projects: Vec<CpProjectDigest>, name: str) -> bool {
+    for p in projects {
+        if std.text.eq_ignore_ascii_case(p.name, name) { return true }
+    }
+    false
+}
+
+priv fn cp_find_digest_project(projects: Vec<CpProjectDigest>, name: str) -> Option<u64> {
+    for i in 0..projects.len() {
+        if std.text.eq_ignore_ascii_case(projects[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cp_validate_bullet_citations(
+    project: str,
+    bullets: Vec<CpNarrationBullet>,
+    sessions: Vec<CpDigestSession>,
+) -> Result<(), str> {
+    for b in bullets {
+        if b.sessions.len() == 0 {
+            return .Err("bullet for project '$project' is missing session citations")
+        }
+        for cited in b.sessions {
+            let ok = false
+            for ds in sessions {
+                if ds.short == cited { ok = true; break }
+            }
+            if !ok {
+                return .Err("bullet for project '$project' cites unknown session id '$cited'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cp_validate_daily_citations(
+    narration: Vec<CpNarrationProject>,
+    projects: Vec<CpProjectDigest>,
+) -> Result<(), str> {
+    for n in narration {
+        let .Some(pi) = cp_find_digest_project(projects, n.project) else { continue }
+        cp_validate_bullet_citations(n.project, n.bullets, projects[pi].sessions)?
+    }
+    .Ok(())
+}
+
+priv fn cp_validate_week_citations(
+    narration: CpWeekNarration,
+    projects: Vec<CpProjectDigest>,
+) -> Result<(), str> {
+    for n in narration.projects {
+        let .Some(pi) = cp_find_digest_project(projects, n.project) else { continue }
+        cp_validate_bullet_citations(n.project, n.bullets, projects[pi].sessions)?
+    }
+    .Ok(())
+}
+
+priv fn cp_validate_standup_blockers(
+    blockers: Vec<CpStandupBlockerReply>,
+    digest: CpStandupDigestMaps,
+) -> Result<(), str> {
+    let all_sessions: Vec<CpDigestSession> = []
+    for p in digest.yesterday { for ds in p.sessions { all_sessions.push(ds.clone()) } }
+    for p in digest.today { for ds in p.sessions { all_sessions.push(ds.clone()) } }
+    for b in blockers {
+        let pool: Vec<CpDigestSession> = []
+        for p in digest.yesterday {
+            if std.text.eq_ignore_ascii_case(p.name, b.project) {
+                for ds in p.sessions { pool.push(ds.clone()) }
+            }
+        }
+        for p in digest.today {
+            if std.text.eq_ignore_ascii_case(p.name, b.project) {
+                for ds in p.sessions { pool.push(ds.clone()) }
+            }
+        }
+        let candidates = if pool.len() == 0 { all_sessions.clone() } else { pool }
+        if b.sessions.len() == 0 {
+            return .Err("blocker for '${b.project}' is missing session citations")
+        }
+        for cited in b.sessions {
+            let ok = false
+            for ds in candidates {
+                if ds.short == cited { ok = true; break }
+            }
+            if !ok {
+                return .Err("blocker for '${b.project}' cites unknown session id '$cited'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cp_validate_standup_citations(
+    narration: CpStandupNarration,
+    digest: CpStandupDigestMaps,
+) -> Result<(), str> {
+    for n in narration.yesterday {
+        let .Some(pi) = cp_find_digest_project(digest.yesterday, n.project) else { continue }
+        cp_validate_bullet_citations(n.project, n.bullets, digest.yesterday[pi].sessions)?
+    }
+    for n in narration.today {
+        let .Some(pi) = cp_find_digest_project(digest.today, n.project) else { continue }
+        cp_validate_bullet_citations(n.project, n.bullets, digest.today[pi].sessions)?
+    }
+    if narration.blockers is .Some(list) {
+        cp_validate_standup_blockers(list, digest)?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Resolve citations to report bullets (Rust resolve_cited_bullets)
+// ---------------------------------------------------------------------------
+
+priv fn cp_resolve_cited_bullets(
+    bullets: Vec<CpNarrationBullet>,
+    sessions: Vec<CpDigestSession>,
+) -> Vec<ReportBullet> {
+    let out: Vec<ReportBullet> = []
+    for b in bullets {
+        let refs: Vec<CpDigestSession> = []
+        let refs_full: Vec<str> = []
+        for cited in b.sessions {
+            for ds in sessions {
+                if ds.short == cited {
+                    if !cp_has_str(refs_full, ds.full) {
+                        refs_full.push(ds.full.clone())
+                        refs.push(ds.clone())
+                    }
+                    break
+                }
+            }
+        }
+        let chosen: Vec<CpDigestSession> = if refs.len() == 0 { sessions.clone() } else { refs }
+        let session_ids: Vec<str> = []
+        let event_ids: Vec<str> = []
+        for ds in chosen {
+            if !cp_has_str(session_ids, ds.full) { session_ids.push(ds.full.clone()) }
+            for ev in ds.evidence {
+                if !cp_has_str(event_ids, ev) { event_ids.push(ev.clone()) }
+            }
+        }
+        let text = recap.truncate_words(b.text, 180)
+        out.push(ReportBullet {
+            text: text
+            session_ids: session_ids
+            event_ids: event_ids
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Apply narration to reports
+// ---------------------------------------------------------------------------
+
+priv fn cp_apply_daily_narration(
+    report: DailyReport,
+    projects: Vec<CpProjectDigest>,
+    narration: Vec<CpNarrationProject>,
+) -> (DailyReport, u64, u64) {
+    let updated = report.clone()
+    let projects_out: Vec<ProjectReport> = []
+    let rewritten: u64 = 0
+    let bullet_total: u64 = 0
+    for p in report.projects {
+        let .Some(dpi) = cp_find_digest_project(projects, p.project) else {
+            projects_out.push(p.clone())
+            continue
+        }
+        let narr_idx: Option<u64> = .None
+        for i in 0..narration.len() {
+            if std.text.eq_ignore_ascii_case(narration[i].project, p.project) {
+                narr_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ni) = narr_idx else {
+            projects_out.push(p.clone())
+            continue
+        }
+        let bullets_out = cp_resolve_cited_bullets(narration[ni].bullets, projects[dpi].sessions)
+        if bullets_out.len() == 0 {
+            projects_out.push(p.clone())
+            continue
+        }
+        bullet_total += bullets_out.len()
+        rewritten += 1
+        projects_out.push(ProjectReport {
+            project: p.project.clone()
+            completed: bullets_out
+            in_progress: []
+            loose_ends: []
+        })
+    }
+    updated.projects = projects_out
+    (updated, rewritten, bullet_total)
+}
+
+priv fn cp_apply_week_narration(
+    week: WeekReport,
+    digest_projects: Vec<CpProjectDigest>,
+    narration: CpWeekNarration,
+) -> (WeekReport, u64, u64) {
+    let updated = week.clone()
+    let projects_out: Vec<WeekProject> = []
+    let themes: Vec<str> = []
+    let rewritten: u64 = 0
+    let bullet_total: u64 = 0
+    for idx in 0..week.projects.len() {
+        let p = week.projects[idx]
+        let narr_idx: Option<u64> = .None
+        for i in 0..narration.projects.len() {
+            if std.text.eq_ignore_ascii_case(narration.projects[i].project, p.project) {
+                narr_idx = .Some(i)
+                break
+            }
+        }
+        let touched = false
+        let theme_line = if narr_idx is .Some(ni) && narration.projects[ni].theme is .Some(theme) {
+            touched = true
+            "${p.project}: $theme"
+        } else if idx < week.themes.len() {
+            week.themes[idx].clone()
+        } else {
+            "${p.project}: ${p.sessions} session(s), ${p.commits} commit(s) across ${p.days} day(s)"
+        }
+        themes.push(theme_line)
+        let p2 = p.clone()
+        if narr_idx is .Some(ni) {
+            let n = narration.projects[ni]
+            if n.bullets.len() > 0 {
+                if cp_find_digest_project(digest_projects, p.project) is .Some(dpi) {
+                    let bullets_out = cp_resolve_cited_bullets(n.bullets, digest_projects[dpi].sessions)
+                    if bullets_out.len() > 0 {
+                        bullet_total += bullets_out.len()
+                        p2.outcomes = bullets_out
+                        touched = true
+                    }
+                }
+            }
+        }
+        if touched { rewritten += 1 }
+        projects_out.push(p2)
+    }
+    updated.projects = projects_out
+    updated.themes = themes
+
+    if narration.recurring_blockers is .Some(list) && list.len() > 0 {
+        let blockers: Vec<RecurringBlocker> = []
+        for text in list {
+            let days: u64 = 1
+            for b in week.recurring_blockers {
+                if std.text.eq_ignore_ascii_case(b.text, text) {
+                    days = b.days
+                    break
+                }
+            }
+            blockers.push(RecurringBlocker { text: text.clone(), days: days })
+        }
+        updated.recurring_blockers = blockers
+    }
+    if narration.next_week is .Some(list) && list.len() > 0 {
+        updated.next_week = list.clone()
+    }
+    (updated, rewritten, bullet_total)
+}
+
+priv fn cp_apply_standup_section(
+    section: DaySection,
+    digest_projects: Vec<CpProjectDigest>,
+    narrations: Vec<CpNarrationProject>,
+) -> (DaySection, u64, u64) {
+    let projects_out: Vec<ProjectReport> = []
+    let rewritten: u64 = 0
+    let bullet_total: u64 = 0
+    for p in section.projects {
+        let narr_idx: Option<u64> = .None
+        for i in 0..narrations.len() {
+            if std.text.eq_ignore_ascii_case(narrations[i].project, p.project) {
+                narr_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ni) = narr_idx else {
+            projects_out.push(p.clone())
+            continue
+        }
+        let .Some(dpi) = cp_find_digest_project(digest_projects, p.project) else {
+            projects_out.push(p.clone())
+            continue
+        }
+        if narrations[ni].bullets.len() == 0 || digest_projects[dpi].sessions.len() == 0 {
+            projects_out.push(p.clone())
+            continue
+        }
+        let bullets_out = cp_resolve_cited_bullets(narrations[ni].bullets, digest_projects[dpi].sessions)
+        if bullets_out.len() == 0 {
+            projects_out.push(p.clone())
+            continue
+        }
+        bullet_total += bullets_out.len()
+        rewritten += 1
+        projects_out.push(ProjectReport {
+            project: p.project.clone()
+            completed: bullets_out
+            in_progress: []
+            loose_ends: []
+        })
+    }
+    let updated = section.clone()
+    updated.projects = projects_out
+    (updated, rewritten, bullet_total)
+}
+
+priv fn cp_apply_standup_narration(
+    report: StandupReport,
+    digest: CpStandupDigestMaps,
+    narration: CpStandupNarration,
+) -> (StandupReport, u64, u64, bool) {
+    let updated = report.clone()
+    let (y_day, y_rewritten, y_bullets) = cp_apply_standup_section(
+        report.yesterday,
+        digest.yesterday,
+        narration.yesterday,
+    )
+    let (t_day, t_rewritten, t_bullets) = cp_apply_standup_section(
+        report.today,
+        digest.today,
+        narration.today,
+    )
+    updated.yesterday = y_day
+    updated.today = t_day
+
+    let blockers_rewritten = false
+    if narration.blockers is .Some(list) {
+        blockers_rewritten = true
+        let project_names: Vec<str> = []
+        for p in updated.yesterday.projects {
+            if !cp_has_str_ci(project_names, p.project) { project_names.push(p.project.clone()) }
+        }
+        for p in updated.today.projects {
+            if !cp_has_str_ci(project_names, p.project) { project_names.push(p.project.clone()) }
+        }
+        let all_sessions: Vec<CpDigestSession> = []
+        for p in digest.yesterday { for ds in p.sessions { all_sessions.push(ds.clone()) } }
+        for p in digest.today { for ds in p.sessions { all_sessions.push(ds.clone()) } }
+        let out: Vec<BlockerItem> = []
+        let limit = if list.len() < CP_COMPOSE_MAX_STANDUP_BLOCKERS {
+            list.len()
+        } else {
+            CP_COMPOSE_MAX_STANDUP_BLOCKERS
+        }
+        for bi in 0..limit {
+            let b = list[bi]
+            let project = "Unassigned".clone()
+            for n in project_names {
+                if std.text.eq_ignore_ascii_case(n, b.project) {
+                    project = n.clone()
+                    break
+                }
+            }
+            let candidates: Vec<CpDigestSession> = []
+            for p in digest.yesterday {
+                if std.text.eq_ignore_ascii_case(p.name, project) {
+                    for ds in p.sessions { candidates.push(ds.clone()) }
+                }
+            }
+            for p in digest.today {
+                if std.text.eq_ignore_ascii_case(p.name, project) {
+                    for ds in p.sessions { candidates.push(ds.clone()) }
+                }
+            }
+            let lookup_pool = if candidates.len() == 0 { all_sessions.clone() } else { candidates.clone() }
+            let refs: Vec<CpDigestSession> = []
+            let refs_full: Vec<str> = []
+            for cited in b.sessions {
+                for ds in lookup_pool {
+                    if ds.short == cited {
+                        if !cp_has_str(refs_full, ds.full) {
+                            refs_full.push(ds.full.clone())
+                            refs.push(ds.clone())
+                        }
+                        break
+                    }
+                }
+            }
+            let chosen: Vec<CpDigestSession> = if refs.len() == 0 && candidates.len() > 0 {
+                candidates.clone()
+            } else {
+                refs
+            }
+            let session_ids: Vec<str> = []
+            let event_ids: Vec<str> = []
+            for ds in chosen {
+                if !cp_has_str(session_ids, ds.full) { session_ids.push(ds.full.clone()) }
+                for ev in ds.evidence {
+                    if !cp_has_str(event_ids, ev) { event_ids.push(ev.clone()) }
+                }
+            }
+            out.push(BlockerItem {
+                project: project
+                text: b.text.clone()
+                session_ids: session_ids
+                event_ids: event_ids
+            })
+        }
+        updated.blockers = out
+    }
+    (updated, y_rewritten + t_rewritten, y_bullets + t_bullets, blockers_rewritten)
+}
+
+priv fn cp_has_str_ci(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if std.text.eq_ignore_ascii_case(x, s) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Chat helper + trace/warning helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_provider_is_llm(provider: ProviderConfig) -> bool {
+    let p = std.text.ascii_lower_str(provider.provider.trim())
+    p == "opencode-go" || p == "local" || p == "openai-compatible"
+}
+
+priv fn cp_compose_max_tokens(provider: ProviderConfig) -> u64 {
+    if provider.provider == "opencode-go" {
+        CP_GO_COMPOSE_MAX_TOKENS
+    } else {
+        CP_LOCAL_COMPOSE_MAX_TOKENS
+    }
+}
+
+priv fn cp_missing_config_reason(provider: ProviderConfig, api_key: Option<str>) -> Option<str> {
+    if provider.provider == "opencode-go" {
+        if api_key.is_none() {
+            return .Some("no API key configured (run `recap llm connect`)")
+        }
+        .None
+    } else if provider.endpoint.trim().len() == 0 {
+        .Some("no endpoint configured for the local summarizer")
+    } else {
+        .None
+    }
+}
+
+priv fn cp_vintro(provider: ProviderConfig, tr: Trace) needs { std.sys.Stdio } {
+    let reasoning = if provider.provider == "opencode-go" { " · reasoning off" } else { "" }
+    tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${provider.endpoint}$reasoning")
+}
+
+priv fn cp_warn(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("warning: llm: $msg — using deterministic text")
+}
+
+priv fn cp_elapsed_secs(timer: std.time.Timer) -> f64 needs { std.sys.Clock } {
+    timer.elapsed_ms().to_f64() / 1000.0
+}
+
+priv fn cp_fmt_secs(secs: f64) -> str {
+    std.text.fmt_f64_fixed(secs, 2)
+}
+
+priv fn cp_chat_with_budget(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+    messages: Vec<ChatMessageIn>,
+    max_tokens: u64,
+    tr: Trace,
+) -> Result<ChatResult, str> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    match recap.chat(provider, api_key, messages, max_tokens) {
+        .Ok(res) => {
+            if res.usage is .Some(u) {
+                tr.line("llm", "tokens: ${recap.format_token_usage(u)}")
+            }
+            .Ok(res)
+        }
+        .Err(e) => .Err(recap.api_error_message(e, provider.endpoint))
+    }
+}
+
+priv fn cp_compose_messages(system: str, digest_json: str) -> Vec<ChatMessageIn> {
+    let msgs = Vec.new<ChatMessageIn>()
+    msgs.push(ChatMessageIn { role: "system", content: system.clone() })
+    msgs.push(ChatMessageIn { role: "user", content: digest_json.clone() })
+    msgs
+}
+
+priv fn cp_repair_messages(
+    system: str,
+    digest_json: str,
+    repair_prompt: str,
+    previous_reply: str,
+) -> Vec<ChatMessageIn> {
+    let msgs = cp_compose_messages(system, digest_json)
+    msgs.push(ChatMessageIn {
+        role: "assistant"
+        content: recap.truncate_chars(previous_reply, 4000)
+    })
+    msgs.push(ChatMessageIn { role: "user", content: repair_prompt.clone() })
+    msgs
+}
+
+priv fn cp_api_key(cfg: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match recap.resolve_api_key(cfg) {
+        .Some(k) => .Some(k.key.clone())
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// Compose the human-language daily recap in one model call. Rewrites project
+/// bullets and markdown on success; returns the deterministic report unchanged
+/// on any failure (never fails the command).
+pub fn compose_daily(
+    cfg: Config,
+    provider: ProviderConfig,
+    report: DailyReport,
+    inputs: Vec<SessionInput>,
+    tr: Trace,
+) -> DailyReport needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !cp_provider_is_llm(provider) { return report.clone() }
+    let (digest_json, projects) = cp_build_daily_digest(report, inputs)
+    if projects.len() == 0 { return report.clone() }
+
+    cp_vintro(provider, tr)
+    let session_total: u64 = 0
+    for p in projects { session_total += p.sessions.len() }
+    tr.line("llm", "compose: ${projects.len()} project(s), $session_total session(s) of facts for the daily recap")
+
+    let api_key = cp_api_key(cfg)
+    if cp_missing_config_reason(provider, api_key) is .Some(reason) {
+        cp_warn(reason)
+        tr.line("llm", "compose skipped: $reason → deterministic report")
+        return report.clone()
+    }
+
+    let timer = std.time.Timer.start()
+    let budget = cp_compose_max_tokens(provider)
+    let messages = cp_compose_messages(CP_COMPOSE_SYSTEM_PROMPT, digest_json)
+    let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)
+    let reply = match reply_res {
+        .Ok(r) => r.content.clone()
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose request failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            return report.clone()
+        }
+    }
+
+    let repaired = false
+    let parsed: Result<Vec<CpNarrationProject>, str> = match cp_parse_narration(reply) {
+        .Ok(n) => match cp_validate_daily_citations(n, projects) {
+            .Ok(_) => .Ok(n)
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    let parsed2: Result<Vec<CpNarrationProject>, str> = match parsed {
+        .Ok(n) => .Ok(n)
+        .Err(_) => {
+            repaired = true
+            tr.line("llm", "compose reply was not the expected recap JSON → repair retry")
+            let repair = cp_repair_messages(
+                CP_COMPOSE_SYSTEM_PROMPT,
+                digest_json,
+                CP_COMPOSE_REPAIR_PROMPT,
+                reply,
+            )
+            match cp_chat_with_budget(provider, api_key, repair, budget, tr) {
+                .Ok(r2) => match cp_parse_narration(r2.content) {
+                    .Ok(n) => match cp_validate_daily_citations(n, projects) {
+                        .Ok(_) => .Ok(n)
+                        .Err(_) => .Err("invalid JSON reply after retry")
+                    }
+                    .Err(_) => .Err("invalid JSON reply after retry")
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    match parsed2 {
+        .Ok(narration) => {
+            let (updated, rewritten, bullet_total) = cp_apply_daily_narration(report, projects, narration)
+            if rewritten == 0 {
+                let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+                tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
+                cp_warn("compose reply matched no known project")
+                return report.clone()
+            }
+            let md = recap.render_plain(updated)
+            let ok_report = updated
+            ok_report.markdown = md
+            let kept = if projects.len() > rewritten { projects.len() - rewritten } else { 0 }
+            if kept > 0 {
+                tr.line("llm", "compose kept deterministic bullets for $kept project(s)")
+            }
+            let after = if repaired { " (after repair)" } else { "" }
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose ok$after in $secs (${rewritten} project(s), ${bullet_total} bullet(s), human-language recap)")
+            ok_report
+        }
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            report.clone()
+        }
+    }
+}
+
+/// Compose the human-language weekly recap (themes, outcomes, recurring
+/// blockers, next week) in one model call. Returns the deterministic report
+/// unchanged on any failure.
+pub fn compose_week(
+    cfg: Config,
+    provider: ProviderConfig,
+    report: WeekReport,
+    inputs: Vec<SessionInput>,
+    tr: Trace,
+) -> WeekReport needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !cp_provider_is_llm(provider) { return report.clone() }
+    let (digest_json, projects) = cp_build_week_digest(report, inputs)
+    if projects.len() == 0 { return report.clone() }
+
+    cp_vintro(provider, tr)
+    let session_total: u64 = 0
+    for p in projects { session_total += p.sessions.len() }
+    tr.line("llm", "compose: week ${report.range_start}→${report.range_end}: ${projects.len()} project(s), $session_total session(s) of facts for the weekly recap")
+
+    let api_key = cp_api_key(cfg)
+    if cp_missing_config_reason(provider, api_key) is .Some(reason) {
+        cp_warn(reason)
+        tr.line("llm", "compose skipped: $reason → deterministic report")
+        return report.clone()
+    }
+
+    let timer = std.time.Timer.start()
+    let budget = cp_compose_max_tokens(provider)
+    let messages = cp_compose_messages(CP_WEEK_SYSTEM_PROMPT, digest_json)
+    let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)
+    let reply = match reply_res {
+        .Ok(r) => r.content.clone()
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose request failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            return report.clone()
+        }
+    }
+
+    let repaired = false
+    let parsed: Result<CpWeekNarration, str> = match cp_parse_week_narration(reply) {
+        .Ok(n) => match cp_validate_week_citations(n, projects) {
+            .Ok(_) => .Ok(n)
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    let parsed2: Result<CpWeekNarration, str> = match parsed {
+        .Ok(n) => .Ok(n)
+        .Err(_) => {
+            repaired = true
+            tr.line("llm", "compose reply was not the expected weekly recap JSON → repair retry")
+            let repair = cp_repair_messages(
+                CP_WEEK_SYSTEM_PROMPT,
+                digest_json,
+                CP_WEEK_REPAIR_PROMPT,
+                reply,
+            )
+            match cp_chat_with_budget(provider, api_key, repair, budget, tr) {
+                .Ok(r2) => match cp_parse_week_narration(r2.content) {
+                    .Ok(n) => match cp_validate_week_citations(n, projects) {
+                        .Ok(_) => .Ok(n)
+                        .Err(_) => .Err("invalid JSON reply after retry")
+                    }
+                    .Err(_) => .Err("invalid JSON reply after retry")
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    match parsed2 {
+        .Ok(narration) => {
+            let (updated, rewritten, bullet_total) = cp_apply_week_narration(report, projects, narration)
+            if rewritten == 0 {
+                let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+                tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
+                cp_warn("compose reply matched no known project")
+                return report.clone()
+            }
+            let md = recap.render_week_plain(updated)
+            let ok_report = updated
+            ok_report.markdown = md
+            let kept = if projects.len() > rewritten { projects.len() - rewritten } else { 0 }
+            if kept > 0 {
+                tr.line("llm", "compose kept deterministic text for $kept project(s)")
+            }
+            let after = if repaired { " (after repair)" } else { "" }
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose ok$after in $secs (${rewritten} project(s), ${bullet_total} bullet(s), human-language weekly recap)")
+            ok_report
+        }
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            report.clone()
+        }
+    }
+}
+
+/// Compose the human-language standup update (yesterday, today, blockers) in
+/// one model call. Returns the deterministic report unchanged on any failure.
+pub fn compose_standup(
+    cfg: Config,
+    provider: ProviderConfig,
+    report: StandupReport,
+    yesterday_inputs: Vec<SessionInput>,
+    today_inputs: Vec<SessionInput>,
+    tr: Trace,
+) -> StandupReport needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !cp_provider_is_llm(provider) { return report.clone() }
+    let digest = cp_build_standup_digest(report, yesterday_inputs, today_inputs)
+    if digest.yesterday.len() == 0 && digest.today.len() == 0 { return report.clone() }
+
+    cp_vintro(provider, tr)
+    let y_sessions: u64 = 0
+    for p in digest.yesterday { y_sessions += p.sessions.len() }
+    let t_sessions: u64 = 0
+    for p in digest.today { t_sessions += p.sessions.len() }
+    tr.line("llm", "compose: standup ${report.date}: yesterday $y_sessions session(s), today $t_sessions session(s) of facts for the standup recap")
+
+    let api_key = cp_api_key(cfg)
+    if cp_missing_config_reason(provider, api_key) is .Some(reason) {
+        cp_warn(reason)
+        tr.line("llm", "compose skipped: $reason → deterministic report")
+        return report.clone()
+    }
+
+    let timer = std.time.Timer.start()
+    let budget = cp_compose_max_tokens(provider)
+    let digest_json = digest.value_json.clone()
+    let messages = cp_compose_messages(CP_STANDUP_SYSTEM_PROMPT, digest_json)
+    let reply_res = cp_chat_with_budget(provider, api_key, messages, budget, tr)
+    let reply = match reply_res {
+        .Ok(r) => r.content.clone()
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose request failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            return report.clone()
+        }
+    }
+
+    let repaired = false
+    let parsed: Result<CpStandupNarration, str> = match cp_parse_standup_narration(reply) {
+        .Ok(n) => match cp_validate_standup_citations(n, digest) {
+            .Ok(_) => .Ok(n)
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    let parsed2: Result<CpStandupNarration, str> = match parsed {
+        .Ok(n) => .Ok(n)
+        .Err(_) => {
+            repaired = true
+            tr.line("llm", "compose reply was not the expected standup JSON → repair retry")
+            let repair = cp_repair_messages(
+                CP_STANDUP_SYSTEM_PROMPT,
+                digest_json,
+                CP_STANDUP_REPAIR_PROMPT,
+                reply,
+            )
+            match cp_chat_with_budget(provider, api_key, repair, budget, tr) {
+                .Ok(r2) => match cp_parse_standup_narration(r2.content) {
+                    .Ok(n) => match cp_validate_standup_citations(n, digest) {
+                        .Ok(_) => .Ok(n)
+                        .Err(_) => .Err("invalid JSON reply after retry")
+                    }
+                    .Err(_) => .Err("invalid JSON reply after retry")
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    match parsed2 {
+        .Ok(narration) => {
+            let (updated, rewritten_projects, bullet_total, blockers_rewritten) =
+                cp_apply_standup_narration(report, digest, narration)
+            if rewritten_projects == 0 && !blockers_rewritten {
+                let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+                tr.line("llm", "compose reply matched no known project in $secs → deterministic report")
+                cp_warn("compose reply matched no known project")
+                return report.clone()
+            }
+            let after = if repaired { " (after repair)" } else { "" }
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose ok$after in $secs (${rewritten_projects} project(s), ${bullet_total} bullet(s), human-language standup)")
+            updated
+        }
+        .Err(e) => {
+            let secs = cp_fmt_secs(cp_elapsed_secs(timer))
+            tr.line("llm", "compose failed in $secs: $e → deterministic report")
+            cp_warn(e)
+            report.clone()
+        }
+    }
+}
