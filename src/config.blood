@@ -524,7 +524,9 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
 /// System IANA timezone: the `/etc/localtime` symlink target (macOS/Linux)
 /// first, then `TZ`, else UTC — same precedence as Rust `util::system_timezone_name`.
 pub fn system_timezone_name() -> str needs { std.sys.Env, std.sys.Process } {
-    let out = try { std.sys.Process.run(std.sys.argv_command(["readlink", "/etc/localtime"]))? } catch { _ => return timezone_from_env() }
+    let cmd = std.sys.command("readlink")
+    std.sys.arg(mut cmd, "/etc/localtime")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return timezone_from_env() }
     let target = out.stdout.trim()
     if target.contains("zoneinfo/") {
         let idx = target.find("zoneinfo/") ?? 0

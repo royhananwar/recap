@@ -105,3 +105,19 @@ test "effective toml includes configured overrides" {
     let back = recap.parse_toml(text)?
     assert back == cfg
 }
+
+test "system timezone follows /etc/localtime when available" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("readlink")
+        std.sys.arg(mut cmd, "/etc/localtime")
+        let out = std.sys.Process.run(cmd) catch { _ => return }
+        let target = out.stdout.trim()
+        if target.contains("zoneinfo/") {
+            let idx = target.find("zoneinfo/") ?? 0
+            let zone = target[idx + 9..]
+            if time.is_valid_zone_name(zone) {
+                assert recap.system_timezone_name() == zone
+            }
+        }
+    }
+}
