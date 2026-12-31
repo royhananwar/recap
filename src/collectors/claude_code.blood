@@ -1,0 +1,545 @@
+namespace recap
+
+//! Claude Code JSONL transcript collector.
+//!
+//! Reads `*.jsonl` transcripts recursively under the resolved Claude projects
+//! directory (including `<session>/subagents/*.jsonl`) and emits normalized
+//! events for lines whose timestamp falls inside the requested UTC window.
+
+priv const CLAUDE_CODE_SOURCE: str = "claude_code"
+
+struct ClaudeCodeState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+}
+
+struct LineCtx {
+    session_id: str
+    uuid: str
+    cwd: Option<str>
+    git_branch: Option<str>
+    file: str
+    is_subagent: bool
+    ts: std.time.Timestamp
+}
+
+/// Collect Claude Code events within `[req.start, req.end)`.
+pub fn collect_claude_code(
+    cfg: ClaudeCodeConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = claude_projects_root(cfg)
+    if !is_directory(root) {
+        fail CollectorError { message: "Claude Code projects directory not found: $root" }
+    }
+
+    let st = ClaudeCodeState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+    }
+    let files: Vec<str> = Vec.new<str>()
+    walk_jsonl_files(root, mut files, mut st)
+
+    let parsed_count: u64 = 0
+    let skipped_count: u64 = 0
+    for path in files {
+        let meta_r = try std.sys.Fs.stat(path)
+        match meta_r {
+            .Ok(meta) => {
+                if meta.modified.ns < req.start.ns {
+                    skipped_count += 1
+                    continue
+                }
+            }
+            .Err(_) => {}
+        }
+        parsed_count += 1
+        let is_subagent = path_is_subagent_transcript(path)
+        collect_file(path, req, is_subagent, mut st)
+    }
+
+    stable_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nfiles = files.len()
+    let nevents = st.events.len()
+    let msg = "$root: $nfiles jsonl file(s), $parsed_count parsed, $skipped_count skipped (mtime), $nevents event(s) in window"
+    tr.line(CLAUDE_CODE_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+priv fn claude_projects_root(cfg: ClaudeCodeConfig) -> str needs { std.sys.Env } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(dir) {
+        if dir.len() > 0 { return std.path.join(dir, "projects") }
+    }
+    std.path.join(recap.home_dir(), ".claude/projects")
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn is_jsonl_name(name: str) -> bool {
+    name.ends_with(".jsonl") && name.len() > 6
+}
+
+priv fn walk_jsonl_files(dir: str, mut files: Vec<str>, mut st: ClaudeCodeState) needs { std.sys.Fs } {
+    let listing = try std.sys.Fs.list(dir)
+    match listing {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind == .File {
+                    if is_jsonl_name(e.name) {
+                        files.push(std.path.join(dir, e.name))
+                    }
+                } else if e.kind == .Dir {
+                    let child = std.path.join(dir, e.name)
+                    walk_jsonl_files(child, mut files, mut st)
+                }
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("claude_code: skipped unreadable entry: $err")
+        }
+    }
+}
+
+/// A transcript is a subagent transcript when one of its ancestor directory
+/// components is literally named `subagents` (real layout:
+/// `<project>/<session-uuid>/subagents/agent-xxxx.jsonl`).
+priv fn path_is_subagent_transcript(path: str) -> bool {
+    let parent_end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { parent_end = i }
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < parent_end {
+        if path.byte(i) == '/' {
+            if i > start && path[start..i] == "subagents" { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    if parent_end > start && path[start..parent_end] == "subagents" { return true }
+    false
+}
+
+priv fn file_stem(path: str) -> str {
+    let name = recap.basename(path)
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    if dot is .Some(d) && d > 0 { return name[..d].clone() }
+    name
+}
+
+priv fn collect_file(
+    path: str,
+    req: CollectRequest,
+    is_subagent: bool,
+    mut st: ClaudeCodeState,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let read_r = try std.sys.Fs.read(path)
+    match read_r {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes)
+            let stem = file_stem(path)
+            let malformed: u64 = 0
+            let lines = text.lines()
+            for line_idx in 0..lines.len() {
+                let line = lines[line_idx]
+                let trimmed = line.trim()
+                if trimmed.len() == 0 { continue }
+                let parsed = try { std.json.Value.parse(trimmed)? }
+                let .Ok(value) = parsed else {
+                    malformed += 1
+                    continue
+                }
+                process_line(value, line_idx, stem, path, is_subagent, req, mut st)
+            }
+            if malformed > 0 {
+                st.warnings.push("claude_code: skipped $malformed malformed line(s) in $path")
+            }
+        }
+        .Err(err) => {
+            st.warnings.push("claude_code: failed to read $path: $err")
+        }
+    }
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { v.get(key)? }
+    match r {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = json_field(v, key) else { return .None }
+    if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn json_nonempty_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = json_str(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(x) = json_field(v, key) else { return fallback }
+    if x.as_bool() is .Some(b) { b } else { fallback }
+}
+
+priv fn process_line(
+    value: std.json.Value,
+    line_idx: u64,
+    file_stem: str,
+    file: str,
+    is_subagent: bool,
+    req: CollectRequest,
+    mut st: ClaudeCodeState,
+) needs { std.sys.Clock } {
+    let .Some(line_type) = json_str(value, "type") else { return }
+    if line_type != "user" && line_type != "assistant" { return }
+    if json_bool_or(value, "isMeta", false) { return }
+    let .Some(ts_text) = json_str(value, "timestamp") else { return }
+    let .Some(ts) = recap.parse_rfc3339(ts_text) else { return }
+    if ts.ns < req.start.ns || ts.ns >= req.end.ns { return }
+
+    let session_id = json_nonempty_str(value, "sessionId") ?? file_stem.clone()
+    let uuid = json_nonempty_str(value, "uuid") ?? "${session_id}#L${line_idx}"
+    let .Some(message) = json_field(value, "message") else { return }
+    let .Some(content) = json_field(message, "content") else { return }
+
+    let ctx = LineCtx {
+        session_id: session_id.clone(),
+        uuid: uuid.clone(),
+        cwd: json_str(value, "cwd"),
+        git_branch: json_str(value, "gitBranch"),
+        file: file.clone(),
+        is_subagent: is_subagent,
+        ts: ts,
+    }
+
+    if line_type == "user" {
+        process_user(content, ctx, mut st)
+    } else {
+        process_assistant(content, ctx, mut st)
+    }
+}
+
+priv fn vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn vopt_str(o: Option<str>) -> std.json.Value {
+    if o is .Some(s) {
+        std.json.Value.Str { value: s.clone() }
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn payload_text_json(ctx: LineCtx, text: str) -> str {
+    let b = new_object()
+    b.push("cwd", vopt_str(ctx.cwd))
+    b.push("file", vstr(ctx.file))
+    b.push("git_branch", vopt_str(ctx.git_branch))
+    b.push("is_subagent", std.json.Value.Bool { value: ctx.is_subagent })
+    b.push("session_id", vstr(ctx.session_id))
+    b.push("text", vstr(text))
+    b.push("uuid", vstr(ctx.uuid))
+    b.finish().encode()
+}
+
+priv fn payload_tool_error_json(ctx: LineCtx, tool_use_id: Option<str>, error: str) -> str {
+    let b = new_object()
+    b.push("cwd", vopt_str(ctx.cwd))
+    b.push("error", vstr(error))
+    b.push("file", vstr(ctx.file))
+    b.push("git_branch", vopt_str(ctx.git_branch))
+    b.push("is_subagent", std.json.Value.Bool { value: ctx.is_subagent })
+    b.push("session_id", vstr(ctx.session_id))
+    b.push("tool_use_id", vopt_str(tool_use_id))
+    b.push("uuid", vstr(ctx.uuid))
+    b.finish().encode()
+}
+
+priv fn payload_file_json(ctx: LineCtx, tool: str, tool_use_id: Option<str>, file_path: str) -> str {
+    let b = new_object()
+    b.push("cwd", vopt_str(ctx.cwd))
+    b.push("file", vstr(ctx.file))
+    b.push("file_path", vstr(file_path))
+    b.push("git_branch", vopt_str(ctx.git_branch))
+    b.push("is_subagent", std.json.Value.Bool { value: ctx.is_subagent })
+    b.push("session_id", vstr(ctx.session_id))
+    b.push("tool", vstr(tool))
+    b.push("tool_use_id", vopt_str(tool_use_id))
+    b.push("uuid", vstr(ctx.uuid))
+    b.finish().encode()
+}
+
+priv fn payload_command_json(ctx: LineCtx, tool: str, tool_use_id: Option<str>, command: str) -> str {
+    let b = new_object()
+    b.push("command", vstr(command))
+    b.push("cwd", vopt_str(ctx.cwd))
+    b.push("file", vstr(ctx.file))
+    b.push("git_branch", vopt_str(ctx.git_branch))
+    b.push("is_subagent", std.json.Value.Bool { value: ctx.is_subagent })
+    b.push("session_id", vstr(ctx.session_id))
+    b.push("tool", vstr(tool))
+    b.push("tool_use_id", vopt_str(tool_use_id))
+    b.push("uuid", vstr(ctx.uuid))
+    b.finish().encode()
+}
+
+priv fn payload_tool_call_json(ctx: LineCtx, tool: str, tool_use_id: Option<str>, summary: str) -> str {
+    let b = new_object()
+    b.push("cwd", vopt_str(ctx.cwd))
+    b.push("file", vstr(ctx.file))
+    b.push("git_branch", vopt_str(ctx.git_branch))
+    b.push("is_subagent", std.json.Value.Bool { value: ctx.is_subagent })
+    b.push("session_id", vstr(ctx.session_id))
+    b.push("summary", vstr(summary))
+    b.push("tool", vstr(tool))
+    b.push("tool_use_id", vopt_str(tool_use_id))
+    b.push("uuid", vstr(ctx.uuid))
+    b.finish().encode()
+}
+
+priv fn push_event(
+    mut st: ClaudeCodeState,
+    ctx: LineCtx,
+    block_idx: u64,
+    kind: str,
+    title: str,
+    payload_json: str,
+) needs { std.sys.Clock } {
+    let id_source = "claude_code|${ctx.session_id}|${ctx.uuid}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    let event = Event {
+        id: id,
+        source: "claude_code",
+        kind: kind.clone(),
+        started_at: recap.format_rfc3339(ctx.ts),
+        ended_at: .None,
+        project_id: .None,
+        title: .Some(title.clone()),
+        payload_json: payload_json.clone(),
+        confidence: 0.0,
+        created_at: recap.now_rfc3339(),
+    }
+    st.events.push(event)
+}
+
+priv fn process_user(content: std.json.Value, ctx: LineCtx, mut st: ClaudeCodeState) needs { std.sys.Clock } {
+    if content.as_str() is .Some(text) {
+        if text.trim().len() > 0 {
+            emit_prompt(text, 0, ctx, mut st)
+        }
+        return
+    }
+    if content.is_array() {
+        let n = content.len()
+        for idx in 0..n {
+            let block = content.at(idx) ?? continue
+            let .Some(btype) = json_str(block, "type") else { continue }
+            if btype == "text" {
+                let .Some(text) = json_str(block, "text") else { continue }
+                if text.trim().len() > 0 {
+                    emit_prompt(text, idx, ctx, mut st)
+                }
+            } else if btype == "tool_result" {
+                let is_error = json_bool_or(block, "is_error", false)
+                if is_error {
+                    emit_tool_error(block, idx, ctx, mut st)
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_prompt(text: str, block_idx: u64, ctx: LineCtx, mut st: ClaudeCodeState) needs { std.sys.Clock } {
+    let title = recap.clean_title(text, 200)
+    let excerpt = recap.truncate_chars(recap.redact_secrets(text), 2000)
+    let payload_json = payload_text_json(ctx, excerpt)
+    push_event(mut st, ctx, block_idx, "prompt", title, payload_json)
+}
+
+/// Extract textual content from a `tool_result` block's `content` field.
+priv fn extract_result_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return s.clone() }
+    if value.is_array() {
+        let out = ""
+        let first = true
+        let n = value.len()
+        for i in 0..n {
+            let item = value.at(i) ?? continue
+            if item.as_str() is .Some(s) {
+                if !first { out.push("\n") }
+                out.push(s)
+                first = false
+            } else if item.is_object() {
+                let text = json_str(item, "text")
+                if text is .Some(t) {
+                    if !first { out.push("\n") }
+                    out.push(t)
+                    first = false
+                }
+            }
+        }
+        return out
+    }
+    if value.is_null() { return "" }
+    value.encode()
+}
+
+priv fn emit_tool_error(
+    block: std.json.Value,
+    block_idx: u64,
+    ctx: LineCtx,
+    mut st: ClaudeCodeState,
+) needs { std.sys.Clock } {
+    let content_r = json_field(block, "content")
+    let raw = match content_r {
+        .Some(c) => extract_result_text(c)
+        .None => ""
+    }
+    let error = recap.redact_secrets(raw)
+    let first_line = ""
+    let err_lines = error.lines()
+    for i in 0..err_lines.len() {
+        let l = err_lines[i]
+        if l.trim().len() > 0 {
+            first_line = l.clone()
+            break
+        }
+    }
+    let t = recap.clean_title(first_line, 120)
+    let title = if t.trim().len() == 0 { "Tool error" } else { t }
+    let tool_use_id = json_str(block, "tool_use_id")
+    let payload_json = payload_tool_error_json(ctx, tool_use_id, error)
+    push_event(mut st, ctx, block_idx, "tool_error", title, payload_json)
+}
+
+priv fn process_assistant(content: std.json.Value, ctx: LineCtx, mut st: ClaudeCodeState) needs { std.sys.Clock } {
+    if content.as_str() is .Some(text) {
+        if text.trim().len() > 0 {
+            emit_assistant_text(text, 0, ctx, mut st)
+        }
+        return
+    }
+    if content.is_array() {
+        let n = content.len()
+        for idx in 0..n {
+            let block = content.at(idx) ?? continue
+            let .Some(btype) = json_str(block, "type") else { continue }
+            if btype == "text" {
+                let .Some(text) = json_str(block, "text") else { continue }
+                if text.trim().len() > 0 {
+                    emit_assistant_text(text, idx, ctx, mut st)
+                }
+            } else if btype == "tool_use" {
+                emit_tool_use(block, idx, ctx, mut st)
+            }
+        }
+    }
+}
+
+priv fn emit_assistant_text(text: str, block_idx: u64, ctx: LineCtx, mut st: ClaudeCodeState) needs { std.sys.Clock } {
+    let excerpt = recap.clean_title(text, 280)
+    if excerpt.len() == 0 { return }
+    let payload_json = payload_text_json(ctx, excerpt)
+    push_event(mut st, ctx, block_idx, "assistant_text", excerpt, payload_json)
+}
+
+priv fn input_str(input: std.json.Value, key: str) -> Option<str> {
+    json_str(input, key)
+}
+
+priv fn emit_tool_use(
+    block: std.json.Value,
+    block_idx: u64,
+    ctx: LineCtx,
+    mut st: ClaudeCodeState,
+) needs { std.sys.Clock } {
+    let name = json_str(block, "name") ?? "tool"
+    let input = json_field(block, "input") ?? std.json.Value.Null
+    let tool_use_id = json_str(block, "id")
+
+    if name == "Read" {
+        let path = input_str(input, "file_path") ?? input_str(input, "path") ?? ""
+        let title = recap.clean_title(path, 120)
+        let redacted = recap.redact_secrets(path)
+        let payload_json = payload_file_json(ctx, name, tool_use_id, redacted)
+        push_event(mut st, ctx, block_idx, "file_read", title, payload_json)
+    } else if name == "Write" || name == "Edit" || name == "MultiEdit" || name == "NotebookEdit" {
+        let path = input_str(input, "file_path") ?? input_str(input, "notebook_path") ?? input_str(input, "path") ?? ""
+        let title = recap.clean_title(path, 120)
+        let redacted = recap.redact_secrets(path)
+        let payload_json = payload_file_json(ctx, name, tool_use_id, redacted)
+        push_event(mut st, ctx, block_idx, "file_write", title, payload_json)
+    } else if name == "Bash" {
+        let command = input_str(input, "command") ?? ""
+        let title = recap.clean_title(command, 120)
+        let redacted = recap.redact_secrets(command)
+        let payload_json = payload_command_json(ctx, name, tool_use_id, redacted)
+        push_event(mut st, ctx, block_idx, "command", title, payload_json)
+    } else {
+        let serialized = input.encode()
+        let summary = recap.clean_title(serialized, 120)
+        let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+            recap.clean_title(name, 120)
+        } else {
+            let combined = "$name $summary"
+            recap.clean_title(combined, 120)
+        }
+        let payload_json = payload_tool_call_json(ctx, name, tool_use_id, summary)
+        push_event(mut st, ctx, block_idx, "tool_call", title, payload_json)
+    }
+}
+
+priv fn stable_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            if cmp is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
