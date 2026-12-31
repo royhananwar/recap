@@ -68,6 +68,16 @@ test "invalid timezone is rejected" {
     }
 }
 
+test "utc timezone works without tzdata files" {
+    provide { std.sys.Host } {
+        let tz = recap.parse_tz("UTC")?
+        let .Some(d) = recap.parse_date("2026-12-25") else { assert false }
+        assert recap.format_rfc3339(recap.local_day_start_utc(d, tz)) == "2026-12-25T00:00:00Z"
+        let tz2 = recap.parse_tz("utc")?
+        assert recap.format_rfc3339(recap.local_day_start_utc(d, tz2)) == "2026-12-25T00:00:00Z"
+    }
+}
+
 test "local_hhmm converts UTC to local wall time" {
     provide { std.sys.Host } {
         let tz = recap.parse_tz("Asia/Jakarta")?

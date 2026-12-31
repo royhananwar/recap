@@ -491,7 +491,13 @@ pub fn is_ancestor_of(ancestor: str, path: str) -> bool {
 
 /// Parse an IANA timezone name.
 pub fn parse_tz(name: str) -> time.TimeZone needs { std.sys.Fs } fails { TimeError } {
-    let r = try { time.load_system(name.trim())? } catch {
+    let n = name.trim()
+    let lower = std.text.ascii_lower_str(n)
+    // UTC needs no tzdata file (minimal containers often have none).
+    if lower == "utc" || lower == "etc/utc" || lower == "gmt" || lower == "etc/gmt" || lower == "z" {
+        return time.TimeZone.utc()
+    }
+    let r = try { time.load_system(n)? } catch {
         _ => fail TimeError { message: "invalid timezone '$name' (expected an IANA name such as Asia/Jakarta)" }
     }
     r
