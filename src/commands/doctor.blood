@@ -107,28 +107,6 @@ priv fn cmd_doc_file_size(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_doc_push_agent(
-    mut text: str,
-    title: str,
-    agent: AgentConfig,
-    default_rel: str,
-) needs { std.sys.Env, std.sys.Fs } {
-    let path = if agent.path is .Some(p) {
-        recap.expand_tilde(p)
-    } else {
-        std.path.join(recap.home_dir(), default_rel.clone())
-    }
-    let exists = std.sys.Fs.exists(path) catch { _ => false }
-    text.push("\n$title:\n")
-    text.push("  enabled: ${cmd_bool_str(agent.enabled)}\n")
-    text.push("  path: $path\n")
-    if exists {
-        text.push("  exists: true\n")
-    } else {
-        text.push("  exists: false (not found)\n")
-    }
-}
-
 /// `recap doctor`: inspect config, source paths and database status.
 pub fn doctor_run(
     cfg: Config,
@@ -237,7 +215,11 @@ pub fn doctor_run(
     // Chrome
     out.push("\nChrome:\n")
     out.push("  collector deferred (not part of this build)\n")
-    let chrome_dir = std.path.join(recap.home_dir(), "Library/Application Support/Google/Chrome")
+    let chrome_dir = if std.os.linux() {
+        std.path.join(recap.home_dir(), ".config/google-chrome")
+    } else {
+        std.path.join(recap.home_dir(), "Library/Application Support/Google/Chrome")
+    }
     let chrome_history = std.path.join(std.path.join(chrome_dir, cfg.collectors.chrome.profile.clone()), "History")
     out.push("  history path: $chrome_history\n")
 
@@ -271,19 +253,18 @@ pub fn doctor_run(
     }
     out.push("  api key: $key_label\n")
 
-    // Agent collectors (present stores only; missing stores are quiet)
-    cmd_doc_push_agent(mut out, "Copilot".clone(), cfg.collectors.copilot.clone(), ".copilot/session-state")
-    cmd_doc_push_agent(mut out, "Copilot Chat".clone(), cfg.collectors.copilot_chat.clone(), "Library/Application Support/Code/User/workspaceStorage")
-    cmd_doc_push_agent(mut out, "Cursor".clone(), cfg.collectors.cursor.clone(), ".cursor")
-    cmd_doc_push_agent(mut out, "Windsurf".clone(), cfg.collectors.windsurf.clone(), "Library/Application Support/Windsurf/User")
-    cmd_doc_push_agent(mut out, "Claude Desktop".clone(), cfg.collectors.claude_desktop.clone(), "Library/Application Support/Claude/local-agent-mode-sessions")
-    cmd_doc_push_agent(mut out, "Codex".clone(), cfg.collectors.codex.clone(), ".codex/sessions")
-    cmd_doc_push_agent(mut out, "Gemini".clone(), cfg.collectors.gemini.clone(), ".gemini/tmp")
-    cmd_doc_push_agent(mut out, "Aider".clone(), cfg.collectors.aider.clone(), ".aider.chat.history.md")
-    cmd_doc_push_agent(mut out, "Cline".clone(), cfg.collectors.cline.clone(), "Library/Application Support/Code/User/globalStorage")
-    cmd_doc_push_agent(mut out, "Continue".clone(), cfg.collectors.continue_ai.clone(), ".continue/sessions")
-    cmd_doc_push_agent(mut out, "Amp".clone(), cfg.collectors.amp.clone(), ".local/share/amp/threads")
-    cmd_doc_push_agent(mut out, "Zed".clone(), cfg.collectors.zed.clone(), "Library/Application Support/Zed/threads")
+    // Agent/IDE collectors: paths come from each collector's own resolver.
+    out.push("\nAgent & IDE collectors:\n")
+    let stores = recap.detect_agent_stores(cfg.clone())
+    for store in stores {
+        let state = if store.found { "found".clone() } else { "not found".clone() }
+        let where = if store.paths.len() == 0 {
+            "macOS only".clone()
+        } else {
+            recap.join_with(store.paths.clone(), ", ")
+        }
+        out.push("  ${store.title}: $state — $where\n")
+    }
 
     // Collector state
     out.push("\nCollector state:\n")

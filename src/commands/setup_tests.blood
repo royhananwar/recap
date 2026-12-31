@@ -1,0 +1,140 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test "setup_parse_yes handles yes no and defaults" {
+    assert recap.setup_parse_yes("", true) == Option.Some(true)
+    assert recap.setup_parse_yes("  ", false) == Option.Some(false)
+    assert recap.setup_parse_yes("y", false) == Option.Some(true)
+    assert recap.setup_parse_yes("YES", false) == Option.Some(true)
+    assert recap.setup_parse_yes("No", true) == Option.Some(false)
+    assert recap.setup_parse_yes("maybe", true) == Option.None
+}
+
+test "setup_patch_section replaces existing keys and preserves comments" {
+    let text = "# top comment\n[general]\ntimezone = \"UTC\"\n\n[collectors.git]\n# keep me\nenabled = true\nscan_roots = [\"~/Code\"]\n\n[summarizer]\nprovider = \"deterministic\"\n"
+    let upd: Vec<(str, str)> = [
+        ("enabled", "false"),
+        ("scan_roots", "[\"~/projects\", \"~/code\"]"),
+        ("foo", "\"bar\""),
+    ]
+    let out = recap.setup_patch_section_text(text, "collectors.git", upd)
+    assert out.contains("# top comment\n")
+    assert out.contains("# keep me\n")
+    assert out.contains("[collectors.git]\n# keep me\nenabled = false\nscan_roots = [\"~/projects\", \"~/code\"]\nfoo = \"bar\"\n\n")
+    assert out.contains("[summarizer]\nprovider = \"deterministic\"\n")
+    assert !out.contains("enabled = true")
+}
+
+test "setup_patch_section inserts missing keys before the next section" {
+    let text = "[collectors.github]\n# opt-in\nhost = \"github.com\"\n\n[collectors.git]\nenabled = true\n"
+    let upd: Vec<(str, str)> = [("enabled", "true")]
+    let out = recap.setup_patch_section_text(text, "collectors.github", upd)
+    assert out.contains("[collectors.github]\n# opt-in\nhost = \"github.com\"\nenabled = true\n\n[collectors.git]\n")
+}
+
+test "setup_patch_section creates a missing section and is idempotent" {
+    let text = "[general]\ntimezone = \"UTC\"\n"
+    let upd: Vec<(str, str)> = [("enabled", "true")]
+    let once = recap.setup_patch_section_text(text, "collectors.github", upd.clone())
+    assert once == "[general]\ntimezone = \"UTC\"\n\n[collectors.github]\nenabled = true\n"
+    let twice = recap.setup_patch_section_text(once, "collectors.github", upd)
+    assert twice == once
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+test "cli parses setup flags" {
+    let cli = recap.parse([
+        "setup", "--yes", "--github", "--no-gitlab", "--llm", "--reindex", "14",
+        "--no-reindex", "--endpoint", "http://127.0.0.1:9/v1", "--model", "m", "--key-stdin",
+    ])?
+    match cli.command {
+        .Some(.Setup(o)) => {
+            assert o.yes
+            assert o.github == Option.Some(true)
+            assert o.gitlab == Option.Some(false)
+            assert o.llm == Option.Some(true)
+            assert o.reindex_days == Option.Some(14u64)
+            assert o.no_reindex
+            assert o.endpoint == Option.Some("http://127.0.0.1:9/v1")
+            assert o.model == Option.Some("m")
+            assert o.key_stdin
+        }
+        _ => assert false
+    }
+}
+
+test "cli setup --no-llm disables the LLM step" {
+    let cli = recap.parse(["setup", "--yes", "--no-llm"])?
+    match cli.command {
+        .Some(.Setup(o)) => {
+            assert o.llm == Option.Some(false)
+            assert o.no_reindex == false
+            assert o.github == Option.None
+        }
+        _ => assert false
+    }
+}
+
+test "cli setup rejects a non numeric reindex value" {
+    let r = try { recap.parse(["setup", "--reindex", "abc"])?; false } catch { CliError { .. } => true }
+    assert r
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+test "setup_patch_file creates a 0600 config preserving other sections" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.r#test.TempDir.with_prefix("setup-patch")?
+    defer tmp.close_quiet()
+    let root = tmp.path()
+    let patch = std.sys.EnvPatch.new()
+        .set("HOME", root.clone())?
+        .set("RECAP_CONFIG_DIR", root.clone())?
+        .unset("XDG_CONFIG_HOME")
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let cfg_path = std.path.join(root.clone(), "config.toml")
+        std.sys.write_text(cfg_path.clone(), "# note\n[general]\ntimezone = \"UTC\"\n\n[collectors.github]\nenabled = false\n")?
+        let upd: Vec<(str, str)> = [("enabled", "true"), ("host", "\"github.com\"")]
+        recap.setup_patch_file(cfg_path.clone(), "collectors.github", upd)?
+        let text = std.sys.Fs.read_text(cfg_path.clone())?
+        assert text.contains("# note\n")
+        assert text.contains("[collectors.github]\nenabled = true\nhost = \"github.com\"\n")
+        let st = std.sys.Fs.stat(cfg_path.clone())?
+        assert (st.mode.to_u64() & 0o777) == 0o600
+    }
+  }
+}
+
+test "setup_detect_scan_roots finds common folders and keeps custom roots" {
+  provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.r#test.TempDir.with_prefix("setup-roots")?
+    defer tmp.close_quiet()
+    let root = tmp.path()
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "projects"))?
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "other"))?
+    let patch = std.sys.EnvPatch.new()
+        .set("HOME", root.clone())?
+        .unset("XDG_CONFIG_HOME")
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch) } {
+        let cfg = recap.Config.new()
+        cfg.collectors.git.scan_roots = [std.path.join(root.clone(), "other")]
+        let roots = recap.setup_detect_scan_roots(cfg)
+        assert roots.len() == 2
+        assert roots[0] == "~/projects"
+        assert roots[1] == std.path.join(root.clone(), "other")
+        // A config with the default roots (~/Code, ~/Projects) adds nothing.
+        let cfg2 = recap.Config.new()
+        let roots2 = recap.setup_detect_scan_roots(cfg2)
+        assert roots2.len() == 1
+        assert roots2[0] == "~/projects"
+    }
+  }
+}

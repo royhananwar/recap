@@ -48,7 +48,7 @@ priv fn read_piped_text() -> str needs { std.sys.Stdio } {
 /// Consume the next non-empty line from pending piped text, else prompt on a TTY,
 /// else fall back to piped stdin. Returns (answer, remaining_pending).
 /// Non-TTY with no input yields "".
-priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } {
+priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys.Stdio, std.sys.Tty } fails { AppError } {
     let p = pending.clone()
     while p.trim().len() > 0 {
         let nl = p.find("\n") ?? p.len()
@@ -64,15 +64,30 @@ priv fn next_input_line(pending: str, prompt: str) -> (str, str) needs { std.sys
             return ("", "")
         }
     }
-    if prompt.len() > 0 {
-        let res = try std.sys.Tty.prompt_no_echo(prompt, 4096)
-        if res is .Ok(bytes) {
-            let s = bytes.to_str() catch { _ => "" }
-            return (s.trim().clone(), "")
-        }
+    if prompt.len() > 0 && std.sys.Stdio.is_tty(0) {
+        return (recap.read_visible_line(prompt)?, "")
     }
     let text = read_piped_text()
     (first_line_secret(text), rest_after_first_secret(text))
+}
+
+/// Echoed line prompt for non-secret answers (endpoint URL, model id, setup
+/// questions). Canonical terminal mode already echoes typed input; read one
+/// byte at a time until newline. Returns the trimmed line ("" on EOF).
+pub fn read_visible_line(prompt: str) -> str needs { std.sys.Stdio } fails { AppError } {
+    if prompt.len() > 0 {
+        recap.out(prompt)?
+    }
+    let out = ""
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(1)
+        let n = std.sys.Stdio.read_in_max(mut buf, 1) catch { _ => 0u64 }
+        if n == 0 { break }
+        let chunk = std.text.from_utf8_lossy(buf.view_of())
+        if chunk.contains("\n") { break }
+        if !chunk.contains("\r") { out.push(chunk) }
+    }
+    out.trim().clone()
 }
 
 /// Read API key: unechoed terminal prompt, or next non-empty line from pending
@@ -173,7 +188,7 @@ pub fn llm_connect(
     if endpoint_flag is .Some(e) {
         endpoint_raw = e
     } else {
-        let (ans, rest) = next_input_line(pending.clone(), "Endpoint URL (e.g. https://api.openai.com/v1): ")
+        let (ans, rest) = next_input_line(pending.clone(), "Endpoint URL (e.g. https://api.openai.com/v1): ")?
         pending = rest
         endpoint_raw = ans.trim().clone()
     }
@@ -199,7 +214,7 @@ pub fn llm_connect(
     if model_flag is .Some(m) {
         chosen = m
     } else {
-        let (ans, _rest) = next_input_line(pending.clone(), "Model id (e.g. gpt-4o-mini): ")
+        let (ans, _rest) = next_input_line(pending.clone(), "Model id (e.g. gpt-4o-mini): ")?
         chosen = ans.trim().clone()
     }
     if chosen.trim().len() == 0 {

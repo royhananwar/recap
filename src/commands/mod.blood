@@ -72,7 +72,7 @@ pub struct CmdDayWindow {
     pub tz: time.TimeZone
 }
 
-priv fn cmd_bool_str(b: bool) -> str {
+pub fn cmd_bool_str(b: bool) -> str {
     if b { "true".clone() } else { "false".clone() }
 }
 
@@ -85,7 +85,7 @@ priv fn cmd_db_upsert_events(events: Vec<Event>) -> () needs { sql.Db } fails { 
     let _ = try { recap.db_upsert_events(events)? } catch { e => fail AppError { message: "database error: $e" } }
 }
 
-priv fn cmd_db_count_events_between(start: str, end: str) -> i64 needs { sql.Db } {
+pub fn cmd_db_count_events_between(start: str, end: str) -> i64 needs { sql.Db } {
     let r = try { recap.db_count_events_between(start, end)? } catch { _ => 0i64 }
     r
 }

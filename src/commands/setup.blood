@@ -1,0 +1,507 @@
+/// `recap setup`: guided first-run setup.
+///
+/// Detects local agent/IDE stores via the collectors' own resolvers, offers
+/// GitHub/GitLab when their CLI is authenticated, optionally connects an
+/// OpenAI-compatible LLM (endpoint -> key -> model), patches config.toml
+/// preserving comments, backfills the last 30 days and prints a first recap.
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Small input / text helpers (pure where possible, unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Interpret a yes/no answer; empty input returns the default.
+pub fn setup_parse_yes(s: str, default_yes: bool) -> Option<bool> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.len() == 0 { return .Some(default_yes) }
+    if t == "y" || t == "yes" { return .Some(true) }
+    if t == "n" || t == "no" { return .Some(false) }
+    .None
+}
+
+priv fn setup_confirm(prompt: str, default_yes: bool) -> bool needs { std.sys.Stdio } fails { AppError } {
+    let hint = if default_yes { "Y/n" } else { "y/N" }
+    loop {
+        let ans = recap.read_visible_line("${prompt} [$hint] ")?
+        match setup_parse_yes(ans, default_yes) {
+            .Some(b) => return b
+            .None => {
+                recap.out("Please answer y or n.\n")?
+            }
+        }
+    }
+}
+
+/// True in a real terminal (or when a test forces it via RECAP_SETUP_INTERACTIVE=1).
+pub fn setup_is_interactive() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if std.sys.Env.var("RECAP_SETUP_INTERACTIVE") is .Some(v) {
+        if v.trim() == "1" { return true }
+    }
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+priv fn setup_is_key_line(trimmed: str, key: str) -> bool {
+    if !trimmed.starts_with(key) { return false }
+    let rest = trimmed[key.len()..].trim_start()
+    rest.starts_with("=")
+}
+
+/// Patch `key = value` lines inside `[section]` of TOML text, preserving every
+/// other line byte-for-byte. Values are raw TOML literals. Creates the section
+/// at the end of the file when absent.
+pub fn setup_patch_section_text(text: str, section: str, updates: Vec<(str, str)>) -> str {
+    let header_want = "[${section}]"
+    let lines = text.lines()
+    let header_idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].trim() == header_want { header_idx = .Some(i); break }
+    }
+    if header_idx is .None {
+        let out = own_text(text)
+        if out.len() > 0 {
+            if !out.ends_with("\n") { out.push("\n") }
+            out.push("\n")
+        }
+        out.push("$header_want\n")
+        for i in 0..updates.len() {
+            out.push("${updates[i].0} = ${updates[i].1}\n")
+        }
+        return out
+    }
+    let header = header_idx ?? 0u64
+    let had_trailing_newline = text.ends_with("\n")
+    let section_end: u64 = if header + 1 < lines.len() {
+        let found: Option<u64> = .None
+        let j = header + 1
+        while j < lines.len() {
+            if lines[j].trim_start().starts_with("[") { found = .Some(j); break }
+            j += 1
+        }
+        found ?? lines.len()
+    } else {
+        lines.len()
+    }
+
+    let replaced = Vec.filled<bool>(updates.len(), false)
+    let processed: Vec<str> = []
+    for i in 0..lines.len() {
+        if i > header && i < section_end {
+            let trimmed = lines[i].trim_start()
+            let match_idx: Option<u64> = .None
+            for u in 0..updates.len() {
+                if setup_is_key_line(trimmed, updates[u].0) { match_idx = .Some(u); break }
+            }
+            if match_idx is .Some(u) {
+                processed.push("${updates[u].0} = ${updates[u].1}")
+                replaced[u] = true
+                continue
+            }
+        }
+        processed.push(own_text(lines[i]))
+    }
+
+    let missing: Vec<(str, str)> = []
+    for u in 0..updates.len() {
+        if !replaced[u] { missing.push(updates[u].clone()) }
+    }
+    if missing.len() == 0 {
+        let full = own_text(std.text.join(processed, "\n"))
+        if had_trailing_newline { full.push("\n") }
+        return full
+    }
+
+    // Insert after the section's last non-blank line, or right after the header.
+    let insert_at: u64 = if section_end > header + 1 {
+        let found: Option<u64> = .None
+        let k = section_end
+        while k > header + 1 {
+            let idx = k - 1
+            if lines[idx].trim().len() > 0 { found = .Some(idx + 1); break }
+            k -= 1
+        }
+        found ?? header + 1
+    } else {
+        header + 1
+    }
+
+    let out_lines: Vec<str> = []
+    let inserted = false
+    for i in 0..processed.len() {
+        if i == insert_at {
+            for m in missing { out_lines.push("${m.0} = ${m.1}") }
+            inserted = true
+        }
+        out_lines.push(processed[i].clone())
+    }
+    if !inserted {
+        for m in missing { out_lines.push("${m.0} = ${m.1}") }
+    }
+    let full = own_text(std.text.join(out_lines, "\n"))
+    if had_trailing_newline { full.push("\n") }
+    full
+}
+
+priv fn setup_chmod(path: str, mode: str) needs { std.sys.Process } {
+    let _ok: bool = match try std.sys.Process.run_status(std.sys.argv_command(["chmod", mode.clone(), path.clone()])) {
+        .Ok(out) => recap.exit_ok(out.status)
+        .Err(_) => false
+    }
+}
+
+/// Apply raw TOML `updates` to `[section]` of the config file at `path`.
+pub fn setup_patch_file(
+    path: str,
+    section: str,
+    updates: Vec<(str, str)>,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { AppError } {
+    let existed = std.sys.Fs.exists(path) catch { _ => false }
+    let text = if existed {
+        std.sys.Fs.read_text(path) catch {
+            _ => fail AppError { message: "failed to read config at $path" }
+        }
+    } else {
+        ""
+    }
+    let patched = setup_patch_section_text(text.clone(), section.clone(), updates)
+    let .Ok(parent) = try std.path.parent(path) else {
+        fail AppError { message: "failed to resolve config directory" }
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail AppError { message: "failed to create config directory $parent: $e" }
+    }
+    if !existed || patched != text {
+        std.sys.write_text(path, patched) catch {
+            e => fail AppError { message: "failed to write config at $path: $e" }
+        }
+        setup_chmod(path, "600")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detection helpers
+// ---------------------------------------------------------------------------
+
+priv fn setup_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { _ => return false }
+    let r = try { std.sys.Fs.stat(real)? }
+    match r {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// Common project folders that exist, followed by any existing configured
+/// scan roots not already covered.
+pub fn setup_detect_scan_roots(cfg: Config) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let seen: Vec<str> = []
+    let candidates: [str] = ["~/projects", "~/Projects", "~/code", "~/Code", "~/dev", "~/src"]
+    for c in candidates {
+        let expanded = recap.expand_tilde(c.clone())
+        if setup_dir_exists(expanded.clone()) {
+            let resolved = std.path.resolve(expanded) catch { _ => expanded.clone() }
+            let real = if std.os.macos() { std.text.ascii_lower_str(resolved.trim()) } else { resolved }
+            let dup = false
+            for s in seen.clone() { if s == real { dup = true } }
+            if !dup {
+                seen.push(real.clone())
+                out.push(c.clone())
+            }
+        }
+    }
+    let existing = cfg.git_scan_roots() catch { _ => Vec.new<str>() }
+    for r in existing {
+        let resolved = std.path.resolve(r.clone()) catch { _ => r.clone() }
+        let real = if std.os.macos() { std.text.ascii_lower_str(resolved.trim()) } else { resolved }
+        let present = false
+        for s in seen.clone() { if s == real { present = true } }
+        if !present {
+            seen.push(real.clone())
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Whether `<binary> auth status` succeeds (CLI installed and logged in).
+pub fn setup_cli_authed(binary: str) -> bool needs { std.sys.Process } {
+    let b = binary.trim()
+    if b.len() == 0 { return false }
+    match recap.run_captured(b.clone(), ["auth".clone(), "status".clone()], 8_000) {
+        .Ok(r) => recap.exit_ok(r.status)
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command
+// ---------------------------------------------------------------------------
+
+pub fn setup_run(
+    cfg: Config,
+    cfg_path: str,
+    opts: SetupOptions,
+    tr: Trace,
+) -> () needs {
+    sql.Db,
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { AppError } {
+    let interactive = recap.setup_is_interactive()
+    if !interactive && !opts.yes {
+        fail AppError { message: "recap setup needs an interactive terminal; run `recap setup --yes` for non-interactive defaults" }
+    }
+
+    recap.out("\nWelcome to Recap — a local-first work journal.\n")?
+    recap.out("Recap reads history your tools already keep. Nothing is uploaded unless you opt in.\n\n")?
+
+    // 1. Local agent/IDE stores.
+    let stores = recap.detect_agent_stores(cfg.clone())
+    recap.out("Local tools:\n")?
+    for store in stores.clone() {
+        if store.found {
+            recap.out("  ✓ ${store.title}\n")?
+            let upd: Vec<(str, str)> = [("enabled".clone(), "true".clone())]
+            recap.setup_patch_file(cfg_path.clone(), "collectors.${store.key}", upd)?
+            tr.line("setup", "${store.key}: found -> enabled")
+        } else {
+            recap.out("  – ${store.title} (not found)\n")?
+            let upd: Vec<(str, str)> = [("enabled".clone(), "false".clone())]
+            recap.setup_patch_file(cfg_path.clone(), "collectors.${store.key}", upd)?
+            tr.line("setup", "${store.key}: not found -> disabled")
+        }
+    }
+    recap.out("\n")?
+
+    // 2. Git scan roots.
+    let roots = recap.setup_detect_scan_roots(cfg.clone())
+    if roots.len() > 0 {
+        let use_roots = if interactive {
+            let list = recap.join_with(roots.clone(), ", ")
+            recap.setup_confirm("Scan these folders for git history? ($list)", true)?
+        } else {
+            true
+        }
+        if use_roots {
+            let arr = recap.toml_str_array(roots.clone())
+            let upd: Vec<(str, str)> = [("scan_roots".clone(), arr.clone())]
+            recap.setup_patch_file(cfg_path.clone(), "collectors.git", upd)?
+            recap.out("Git: scanning ${recap.join_with(roots.clone(), ", ")}\n")?
+        }
+    } else {
+        recap.out("Git: no common project folders found (set [collectors.git] scan_roots in config.toml later)\n")?
+    }
+
+    // 3. GitHub / GitLab (only when the CLI is installed and logged in).
+    let gh_bin = cfg.collectors.github.binary.clone()
+    let gl_bin = cfg.collectors.gitlab.binary.clone()
+    let gh_ok = recap.setup_cli_authed(gh_bin.clone())
+    let gl_ok = recap.setup_cli_authed(gl_bin.clone())
+    let mut_gh: bool = false
+    let gh_choice: Option<bool> = opts.github.clone()
+    if gh_choice is .Some(b) {
+        mut_gh = b
+    } else if gh_ok {
+        mut_gh = if interactive {
+            recap.setup_confirm("Include GitHub activity via `gh` (network calls)?", true)?
+        } else {
+            opts.yes
+        }
+    }
+    if !gh_ok && opts.github is .None {
+        recap.out("GitHub: skipped (run `gh auth login` to enable it later)\n")?
+    }
+    let gh_upd: Vec<(str, str)> = [("enabled".clone(), recap.cmd_bool_str(mut_gh))]
+    recap.setup_patch_file(cfg_path.clone(), "collectors.github", gh_upd)?
+    if gh_ok || opts.github is .Some(_) {
+        recap.out("GitHub: ${if mut_gh { "enabled" } else { "off" }}\n")?
+    }
+
+    let mut_gl: bool = false
+    let gl_choice: Option<bool> = opts.gitlab.clone()
+    if gl_choice is .Some(b) {
+        mut_gl = b
+    } else if gl_ok {
+        mut_gl = if interactive {
+            recap.setup_confirm("Include GitLab activity via `glab` (network calls)?", true)?
+        } else {
+            opts.yes
+        }
+    }
+    if !gl_ok && opts.gitlab is .None {
+        recap.out("GitLab: skipped (run `glab auth login` to enable it later)\n")?
+    }
+    let gl_upd: Vec<(str, str)> = [("enabled".clone(), recap.cmd_bool_str(mut_gl))]
+    recap.setup_patch_file(cfg_path.clone(), "collectors.gitlab", gl_upd)?
+    if gl_ok || opts.gitlab is .Some(_) {
+        recap.out("GitLab: ${if mut_gl { "enabled" } else { "off" }}\n")?
+    }
+
+    // 4. Optional LLM: same endpoint -> key -> model flow as `recap llm connect`.
+    let mut_llm: bool = false
+    let wants_llm: bool = match opts.llm {
+        .Some(b) => b,
+        .None => {
+            if interactive {
+                recap.setup_confirm("Connect an LLM for phrased recaps? (optional)", false)?
+            } else {
+                false
+            }
+        }
+    }
+    if wants_llm {
+        let res: Result<(), AppError> = try {
+            recap.llm_connect(
+                cfg.clone(),
+                cfg_path.clone(),
+                opts.model.clone(),
+                opts.endpoint.clone(),
+                opts.key_stdin,
+            )?
+        }
+        match res {
+            .Ok(_) => {
+                mut_llm = true
+                tr.line("setup", "llm: connected")
+            }
+            .Err(e) => {
+                recap.err_line("LLM not connected: ${e.message} (continuing without it)")
+            }
+        }
+    }
+    recap.out("\n")?
+
+    // Reload the patched config.
+    let cfg2 = recap.setup_reload_config(cfg_path.clone())?
+
+    // 5. Backfill the last N days (deterministic; no LLM calls).
+    let today = recap.today_local(cfg2.clone())?
+    let days: u64 = opts.reindex_days ?? 30u64
+    let mut_events: i64 = 0
+    if !opts.no_reindex {
+        let n = if days < 1 { 1u64 } else { days }
+        let span: i64 = (n - 1u64).to_i64()
+        let since = std.time.add_days_checked(today, -span)
+        let re_opts = recap.QueryOpts {
+            raw: false
+            json: false
+            project: .None
+            no_llm: true
+            since: match since { .Some(d) => .Some(recap.format_date(d)), .None => .None }
+            until: .Some(recap.format_date(today))
+            verbose: false
+        }
+        recap.out("Reading your last $n day(s)...\n")?
+        let rr: Result<(), AppError> = try { recap.reindex_run(cfg2.clone(), re_opts, today, tr)? }
+        match rr {
+            .Ok(_) => {}
+            .Err(e) => recap.err_line("warning: backfill failed: ${e.message}"),
+        }
+    }
+
+    // 6. First recap: today if it has activity, else the most recent active day.
+    let lookback: u64 = if days > 14u64 { days } else { 14u64 }
+    let show_date = recap.setup_pick_recap_day(cfg2.clone(), today, lookback)
+    recap.out("\n")?
+    match show_date {
+        .Some(d) => {
+            if std.time.days_from_civil(d) != std.time.days_from_civil(today) {
+                recap.out("No activity today yet — showing ${recap.format_date(d)} instead.\n\n")?
+            }
+            let dopts = recap.QueryOpts {
+                raw: false
+                json: false
+                project: .None
+                no_llm: !mut_llm
+                since: .None
+                until: .None
+                verbose: false
+            }
+            let dr: Result<(), AppError> = try { recap.day_run(cfg2.clone(), d, dopts, tr)? }
+            match dr {
+                .Ok(_) => {}
+                .Err(e) => recap.err_line("warning: could not build recap: ${e.message}"),
+            }
+        }
+        .None => {
+            recap.out("No activity found in the last $lookback day(s) yet.\n")?
+            recap.out("Use your coding tools or commit something, then run `recap today`.\n")?
+        }
+    }
+
+    // 7. Summary.
+    let counts = try { recap.db_count_events_by_source()? } catch { _ => Vec.new<(str, i64)>() }
+    for c in counts { mut_events += c.1 }
+    let mut_sources: Vec<str> = []
+    for store in stores.clone() {
+        if store.found { mut_sources.push(store.title.clone()) }
+    }
+    if cfg2.collectors.git.enabled { mut_sources.push("Git".clone()) }
+    if mut_gh { mut_sources.push("GitHub".clone()) }
+    if mut_gl { mut_sources.push("GitLab".clone()) }
+    if mut_llm { mut_sources.push("LLM recaps".clone()) }
+    recap.out("\nSetup complete.\n")?
+    recap.out("  config:  $cfg_path\n")?
+    recap.out("  data:    ${recap.db_path()}\n")?
+    let src_line = if mut_sources.len() > 0 { recap.join_with(mut_sources.clone(), ", ") } else { "(none yet)".clone() }
+    recap.out("  sources: $src_line\n")?
+    recap.out("  events:  $mut_events stored\n")?
+    recap.out("\nNext:\n")?
+    recap.out("  recap today        today's recap\n")?
+    recap.out("  recap week         this week\n")?
+    recap.out("  recap config       show settings\n")?
+    recap.out("  recap setup        change what is tracked\n")?
+}
+
+/// Most recent day (up to `lookback` days back) with at least one event;
+/// today is checked first. Returns None when nothing is stored.
+pub fn setup_pick_recap_day(cfg: Config, today: std.time.Date, lookback: u64) -> Option<std.time.Date> needs {
+    sql.Db,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let max_back = if lookback < 1u64 { 1u64 } else { lookback }
+    let offset: i64 = 0
+    while offset < max_back.to_i64() {
+        let d = std.time.add_days_checked(today, -offset)
+        if d is .Some(date) {
+            let n = recap.setup_day_event_count(cfg.clone(), date)
+            if n > 0 { return .Some(date) }
+        }
+        offset += 1
+    }
+    .None
+}
+
+/// Number of stored events in one local day.
+pub fn setup_day_event_count(cfg: Config, date: std.time.Date) -> i64 needs {
+    sql.Db,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let win = try { recap.local_day_window(date, cfg)? } catch { _ => return 0i64 }
+    let start = recap.format_rfc3339(win.start)
+    let end = recap.format_rfc3339(win.end)
+    recap.cmd_db_count_events_between(start, end)
+}
+
+priv fn setup_reload_config(path: str) -> Config needs { std.sys.Fs } fails { AppError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail AppError { message: "failed to read config at $path" }
+    }
+    let cfg = recap.parse_toml(text) catch {
+        e => fail AppError { message: "invalid config after setup: ${e.message}" }
+    }
+    cfg.validate() catch {
+        e => fail AppError { message: "invalid config after setup: ${e.message}" }
+    }
+    cfg
+}

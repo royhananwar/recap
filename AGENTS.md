@@ -4,11 +4,14 @@ This is a Blood package (`package.blood`, pinned to Blood 0.0.28). Run `blood ch
 
 ## Build environment (required)
 
-Apple clang 16 from CommandLineTools fails native links with `_inline-asm` on large functions, regex and bsqlite. Always use Xcode's Clang 17+:
+Apple clang 16 from CommandLineTools fails native links with `_inline-asm` on large functions, regex and bsqlite. On macOS always use Xcode's Clang 17+; on Linux use the system Clang 16+ (`sudo apt-get install -y clang sqlite3`):
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+# macOS:
 export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+# Linux:
+# export BLOOD_CC=$(command -v clang)
 ```
 
 ## Blood 0.0.28 notes

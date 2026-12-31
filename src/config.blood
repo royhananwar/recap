@@ -444,24 +444,48 @@ pub fn expand_tilde(p: str) -> str needs { std.sys.Env } {
     }
 }
 
+/// Default config directory: `$XDG_CONFIG_HOME/recap` on Linux when set to an
+/// absolute path, else `~/.config/recap` (macOS and Linux).
+priv fn default_config_dir() -> str needs { std.sys.Env } {
+    if std.os.linux() {
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+            let t = xdg.trim()
+            if t.starts_with("/") { return std.path.join(own_str(t), "recap") }
+        }
+    }
+    std.path.join(home_dir(), ".config/recap")
+}
+
 /// Directory holding config.toml. Overridable with `RECAP_CONFIG_DIR`.
 pub fn config_dir() -> str needs { std.sys.Env } {
     let .Some(dir) = std.sys.Env.var("RECAP_CONFIG_DIR") else {
-        return std.path.join(home_dir(), ".config/recap")
+        return default_config_dir()
     }
-    if dir.len() == 0 { std.path.join(home_dir(), ".config/recap") } else { dir.clone() }
+    if dir.len() == 0 { default_config_dir() } else { dir.clone() }
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "config.toml")
 }
 
+/// Default data directory: `$XDG_DATA_HOME/recap` on Linux when set to an
+/// absolute path, else `~/.local/share/recap` (macOS and Linux).
+priv fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.os.linux() {
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            let t = xdg.trim()
+            if t.starts_with("/") { return std.path.join(own_str(t), "recap") }
+        }
+    }
+    std.path.join(home_dir(), ".local/share/recap")
+}
+
 /// Directory holding recap.db. Overridable with `RECAP_DATA_DIR`.
 pub fn data_dir() -> str needs { std.sys.Env } {
     let .Some(dir) = std.sys.Env.var("RECAP_DATA_DIR") else {
-        return std.path.join(home_dir(), ".local/share/recap")
+        return default_data_dir()
     }
-    if dir.len() == 0 { std.path.join(home_dir(), ".local/share/recap") } else { dir.clone() }
+    if dir.len() == 0 { default_data_dir() } else { dir.clone() }
 }
 
 pub fn db_path() -> str needs { std.sys.Env } {
@@ -525,18 +549,25 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     }
 }
 
-/// System IANA timezone: the `/etc/localtime` symlink target (macOS/Linux)
-/// first, then `TZ`, else UTC — same precedence as Rust `util::system_timezone_name`.
-pub fn system_timezone_name() -> str needs { std.sys.Env, std.sys.Process } {
+/// System IANA timezone: the `/etc/localtime` symlink target (macOS/Linux),
+/// then `/etc/timezone` (Debian/Ubuntu without the symlink), then `TZ`, else UTC.
+pub fn system_timezone_name() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let cmd = std.sys.command("readlink")
     std.sys.arg(mut cmd, "/etc/localtime")
-    let out = try { std.sys.Process.run(cmd)? } catch { _ => return timezone_from_env() }
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return timezone_from_etc_or_env() }
     let target = out.stdout.trim()
     if target.contains("zoneinfo/") {
         let idx = target.find("zoneinfo/") ?? 0
         let zone = own_str(target[idx + 9..])
         if zone.len() > 0 && time.is_valid_zone_name(zone) { return zone }
     }
+    timezone_from_etc_or_env()
+}
+
+priv fn timezone_from_etc_or_env() -> str needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/etc/timezone") catch { _ => "" }
+    let zone = text.trim()
+    if zone.len() > 0 && time.is_valid_zone_name(zone) { return own_str(zone) }
     timezone_from_env()
 }
 
@@ -557,7 +588,7 @@ priv fn timezone_from_env() -> str needs { std.sys.Env } {
 }
 
 /// Configured timezone name, falling back to the system timezone.
-pub fn Config.resolved_timezone_name(c: Config) -> str needs { std.sys.Env, std.sys.Process } {
+pub fn Config.resolved_timezone_name(c: Config) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if c.general.timezone is .Some(tz) {
         if tz.trim().len() > 0 { return tz.trim().clone() }
     }
@@ -620,7 +651,7 @@ priv fn toml_bool(b: bool) -> str {
     if b { "true" } else { "false" }
 }
 
-priv fn toml_str_array(xs: Vec<str>) -> str {
+pub fn toml_str_array(xs: Vec<str>) -> str {
     let out = "["
     for i in 0..xs.len() {
         if i > 0 { out.push(", ") }

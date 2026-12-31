@@ -167,7 +167,16 @@ priv fn run_db_dispatch(
                     }
                     recap.finish_result(r)
                 }
+                .Some(.Setup(setup_opts)) => {
+                    let r: Result<(), AppError> = try {
+                        recap.setup_run(cfg.clone(), cfg_path.clone(), setup_opts, tr)?
+                    }
+                    recap.finish_result(r)
+                }
                 .None | .Some(.Today) => {
+                    if cfg_created {
+                        recap.err_line("New to Recap? Run `recap setup` to choose what to track.")
+                    }
                     let r: Result<(), AppError> = try {
                         let today = recap.today_local(cfg.clone())?
                         recap.day_run(cfg.clone(), today, opts.clone(), tr)?
@@ -226,7 +235,7 @@ priv fn run_db_dispatch(
                     }
                     recap.finish_result(r)
                 }
-                .Some(.Config) | .Some(.Llm(_)) | .Some(.Help) => 0
+                .Some(.Config) | .Some(.Llm(_)) | .Some(.Setup(_)) | .Some(.Help) => 0
         }
     }
 }

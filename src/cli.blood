@@ -20,9 +20,23 @@ pub enum LlmCommand {
 }
 
 @derive(Show, Eq)
+pub struct SetupOptions {
+    pub yes: bool
+    pub github: Option<bool>
+    pub gitlab: Option<bool>
+    pub llm: Option<bool>
+    pub reindex_days: Option<u64>
+    pub no_reindex: bool
+    pub endpoint: Option<str>
+    pub model: Option<str>
+    pub key_stdin: bool
+}
+
+@derive(Show, Eq)
 pub enum Command {
     Today
     Day(str)
+    Setup(SetupOptions)
     Timeline
     Projects
     Project(ProjectCommand)
@@ -65,6 +79,7 @@ OPTIONS:
   --until <DATE>        End date (YYYY-MM-DD, inclusive) for range commands
 
 COMMANDS:
+  setup                 Guided first-time setup (local tools, GitHub/GitLab, LLM)
   today                 Summarize today (default)
   day <DATE>            Summarize one date (bare `recap YYYY-MM-DD` works too)
   timeline              Chronological list of sessions
@@ -85,12 +100,12 @@ COMMANDS:
 priv fn is_known_subcommand(s: str) -> bool {
     s == "today" || s == "day" || s == "timeline" || s == "projects" || s == "project"
         || s == "reindex" || s == "doctor" || s == "config" || s == "llm" || s == "week"
-        || s == "standup" || s == "export" || s == "purge" || s == "help"
+        || s == "standup" || s == "export" || s == "purge" || s == "setup" || s == "help"
 }
 
 priv fn takes_value_flag(s: str) -> bool {
     s == "--project" || s == "--since" || s == "--until" || s == "--before" || s == "--format"
-        || s == "--output" || s == "-o" || s == "--model" || s == "--endpoint"
+        || s == "--output" || s == "-o" || s == "--model" || s == "--endpoint" || s == "--reindex"
 }
 
 priv fn all_digits(s: str) -> bool {
@@ -205,6 +220,12 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
     let model: Option<str> = .None
     let endpoint: Option<str> = .None
     let key_stdin = false
+    let setup_yes = false
+    let setup_github: Option<bool> = .None
+    let setup_gitlab: Option<bool> = .None
+    let setup_llm: Option<bool> = .None
+    let setup_reindex: Option<u64> = .None
+    let setup_no_reindex = false
     let i: u64 = 0
     while i < pre.len() {
         let arg = pre.get_cloned(i) ?? ""
@@ -219,6 +240,25 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
         if arg == "--json" { json = true; i += 1; continue }
         if arg == "-v" || arg == "--verbose" { verbose = true; i += 1; continue }
         if arg == "--key-stdin" { key_stdin = true; i += 1; continue }
+        if arg == "--yes" || arg == "-y" { setup_yes = true; i += 1; continue }
+        if arg == "--github" { setup_github = .Some(true); i += 1; continue }
+        if arg == "--no-github" { setup_github = .Some(false); i += 1; continue }
+        if arg == "--gitlab" { setup_gitlab = .Some(true); i += 1; continue }
+        if arg == "--no-gitlab" { setup_gitlab = .Some(false); i += 1; continue }
+        if arg == "--llm" { setup_llm = .Some(true); i += 1; continue }
+        if arg == "--no-reindex" { setup_no_reindex = true; i += 1; continue }
+        if arg.starts_with("--reindex=") {
+            let raw_n = arg["--reindex=".len()..].clone()
+            let n = std.num.parse_u64(raw_n) catch { _ => 0u64 }
+            if n == 0 { fail CliError { message: "invalid --reindex value '$raw_n' (expected a number of days)" } }
+            setup_reindex = .Some(n); i += 1; continue
+        }
+        if arg == "--reindex" {
+            let (v, ni) = take_value(pre, i, "--reindex")?
+            let n = std.num.parse_u64(v.clone()) catch { _ => 0u64 }
+            if n == 0 { fail CliError { message: "invalid --reindex value '$v' (expected a number of days)" } }
+            setup_reindex = .Some(n); i = ni + 1; continue
+        }
         if arg.starts_with("--project=") {
             project = .Some(arg["--project=".len()..].clone())
             i += 1; continue
@@ -296,7 +336,26 @@ pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
 
     let command: Option<Command> = .None
     if sub is .Some(name) {
-        if name == "today" {
+        if name == "setup" {
+            let llm_choice: Option<bool> = if no_llm {
+                .Some(false)
+            } else if setup_llm is .Some(b) {
+                .Some(match setup_llm { .Some(x) => x, .None => true })
+            } else {
+                .None
+            }
+            command = .Some(.Setup(SetupOptions {
+                yes: setup_yes
+                github: setup_github.clone()
+                gitlab: setup_gitlab.clone()
+                llm: llm_choice
+                reindex_days: setup_reindex
+                no_reindex: setup_no_reindex
+                endpoint: endpoint.clone()
+                model: model.clone()
+                key_stdin: key_stdin
+            }))
+        } else if name == "today" {
             command = .Some(.Today)
         } else if name == "day" {
             let .Some(d) = pos.get_cloned(0) else { fail CliError { message: "the following required arguments were not provided: <DATE>" } }
