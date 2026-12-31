@@ -1,0 +1,573 @@
+namespace recap
+
+// Small shared helpers: timestamps, hashing, redaction, paths, timezones.
+
+pub struct TimeError {
+    pub message: str
+}
+
+pub struct DayWindow {
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+}
+
+/// Current time as an RFC 3339 UTC string with second precision.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn format_rfc3339(t: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(t)
+}
+
+/// Parse an RFC 3339 timestamp into a UTC instant.
+pub fn parse_rfc3339(s: str) -> Option<std.time.Timestamp> {
+    let r = try std.time.parse_rfc3339(s.trim())
+    let .Ok(t) = r else { return .None }
+    .Some(t)
+}
+
+/// Parse a `YYYY-MM-DD` date.
+pub fn parse_date(s: str) -> Option<std.time.Date> {
+    let r = try std.time.parse_date(s.trim())
+    let .Ok(d) = r else { return .None }
+    .Some(d)
+}
+
+/// Format a `std.time.Date` back to `YYYY-MM-DD`.
+pub fn format_date(d: std.time.Date) -> str {
+    std.time.format_date(d)
+}
+
+/// Lowercase hex SHA-256 of `input`.
+pub fn sha256_hex(input: str) -> str {
+    let bytes: [u8] = input
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Short display form of an id: strips any `xxx_` prefix and keeps 8 chars.
+pub fn short_id(id: str) -> str {
+    let body = if id.contains("_") {
+        let idx = id.find("_") ?? 0
+        id[idx + 1..]
+    } else {
+        id[..]
+    }
+    if body.len() > 8 { body[..8].clone() } else { own_text(body) }
+}
+
+/// Collapse all whitespace runs (including newlines) into single spaces and trim.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let pending_space = false
+    for c in s.chars() {
+        let is_space = c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\r'
+        if is_space {
+            if out.len() > 0 { pending_space = true }
+        } else {
+            if pending_space {
+                out.push(" ")
+                pending_space = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// Truncate to at most `max` characters, appending `…` when cut.
+pub fn truncate_chars(s: str, max: u64) -> str {
+    if max == 0 { return "" }
+    let count = std.text.char_count(s)
+    if count <= max { return own_text(s) }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max - 1 { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+/// Single-line, redacted and truncated text for titles.
+pub fn clean_title(s: str, max: u64) -> str {
+    let line = one_line(redact_secrets(s))
+    truncate_chars(line, max)
+}
+
+// ---------------------------------------------------------------------------
+// Secret redaction
+// ---------------------------------------------------------------------------
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_word(c: u8) -> bool {
+    is_alnum(c) || c == '_'
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn starts_with_ci(s: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > s.len() { return false }
+    for k in 0..pat.len() {
+        if lower_byte(s.byte(i + k)) != lower_byte(pat.byte(k)) { return false }
+    }
+    true
+}
+
+// Character classes: 0=[A-Za-z0-9_-] 1=[A-Za-z0-9] 2=[0-9A-Z] 3=[A-Za-z0-9-] 4=[A-Za-z0-9._-]
+priv fn run_class(s: str, from: u64, kind: u64) -> u64 {
+    let j = from
+    while j < s.len() {
+        let c = s.byte(j)
+        let ok = if kind == 0 {
+            is_alnum(c) || c == '_' || c == '-'
+        } else if kind == 1 {
+            is_alnum(c)
+        } else if kind == 2 {
+            (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+        } else if kind == 3 {
+            is_alnum(c) || c == '-'
+        } else {
+            is_alnum(c) || c == '_' || c == '-' || c == '.'
+        }
+        if !ok { break }
+        j += 1
+    }
+    j
+}
+
+/// End of a token pattern starting at `i`, if one of the fixed-prefix secret
+/// tokens (`sk-`, `ghp_`, `AKIA`, `xox?-`, `AIza`, `glpat-`, `npm_`, `pypi-`,
+/// JWT `eyJ...`) matches. Mirrors the first ten Rust redaction patterns.
+priv fn token_end(s: str, i: u64) -> Option<u64> {
+    let rest = s.len() - i
+    if rest >= 3 && s[i..i + 3] == "sk-" {
+        let e = run_class(s, i + 3, 0)
+        if e - (i + 3) >= 16 { return .Some(e) }
+    }
+    if rest >= 4 && s.byte(i + 3) == '_' && (s[i..i + 3] == "ghp" || s[i..i + 3] == "gho" || s[i..i + 3] == "ghu" || s[i..i + 3] == "ghs" || s[i..i + 3] == "ghr") {
+        let e = run_class(s, i + 4, 1)
+        if e - (i + 4) >= 20 { return .Some(e) }
+    }
+    if rest >= 5 && s[i..i + 3] == "xox" && s.byte(i + 4) == '-' && (s.byte(i + 3) == 'b' || s.byte(i + 3) == 'a' || s.byte(i + 3) == 'p' || s.byte(i + 3) == 'r' || s.byte(i + 3) == 's') {
+        let e = run_class(s, i + 5, 3)
+        if e - (i + 5) >= 10 { return .Some(e) }
+    }
+    if rest >= 4 && s[i..i + 4] == "AKIA" {
+        let e = run_class(s, i + 4, 2)
+        if e - (i + 4) == 16 && (e == s.len() || !is_word(s.byte(e))) { return .Some(e) }
+    }
+    if rest >= 4 && s[i..i + 4] == "AIza" {
+        let e = run_class(s, i + 4, 0)
+        if e - (i + 4) >= 30 { return .Some(e) }
+    }
+    if rest >= 6 && s[i..i + 6] == "glpat-" {
+        let e = run_class(s, i + 6, 0)
+        if e - (i + 6) >= 16 { return .Some(e) }
+    }
+    if rest >= 4 && s[i..i + 4] == "npm_" {
+        let e = run_class(s, i + 4, 1)
+        if e - (i + 4) >= 30 { return .Some(e) }
+    }
+    if rest >= 5 && s[i..i + 5] == "pypi-" {
+        let e = run_class(s, i + 5, 0)
+        if e - (i + 5) >= 20 { return .Some(e) }
+    }
+    if rest >= 3 && s[i..i + 3] == "eyJ" {
+        let a = run_class(s, i, 0)
+        if a - i >= 11 && a < s.len() && s.byte(a) == '.' {
+            let b = run_class(s, a + 1, 0)
+            if b - (a + 1) >= 8 && b < s.len() && s.byte(b) == '.' {
+                let c = run_class(s, b + 1, 0)
+                if c - (b + 1) >= 8 { return .Some(c) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn redact_tokens(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        let boundary = i == 0 || !is_word(s.byte(i - 1))
+        if boundary {
+            if token_end(s, i) is .Some(e) {
+                out.push(s[last..i])
+                out.push("[REDACTED]")
+                i = e
+                last = e
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    out
+}
+
+/// Redact PEM private key blocks (BEGIN ... PRIVATE KEY----- through the
+/// matching END ... PRIVATE KEY-----).
+priv fn redact_pem(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let last: u64 = 0
+    let begin_marker = "-----BEGIN "
+    let end_marker = "-----END "
+    let key_marker = "PRIVATE KEY-----"
+    while pos < s.len() {
+        let begin = s[pos..].find(begin_marker) ?? break
+        let start = pos + begin
+        let hdr = start + begin_marker.len()
+        let after_hdr = s[hdr..].find(key_marker) ?? { pos = hdr; continue }
+        let hdr_end = hdr + after_hdr + key_marker.len()
+        // Middle of the BEGIN line must be [A-Z0-9 ]* (no lowercase, etc.).
+        let valid = true
+        for k in hdr..hdr + after_hdr {
+            let c = s.byte(k)
+            let ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' '
+            if !ok { valid = false; break }
+        }
+        if !valid { pos = hdr; continue }
+        let end_rel = s[hdr_end..].find(end_marker) ?? break
+        let end_start = hdr_end + end_rel
+        let end_hdr = end_start + end_marker.len()
+        let after_end = s[end_hdr..].find(key_marker) ?? break
+        let end_end = end_hdr + after_end + key_marker.len()
+        out.push(s[last..start])
+        out.push("[REDACTED]")
+        last = end_end
+        pos = end_end
+    }
+    out.push(s[last..])
+    out
+}
+
+priv fn redact_bearer(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i + 6 <= s.len() {
+        if starts_with_ci(s, i, "bearer") && (i == 0 || !is_word(s.byte(i - 1))) {
+            let j = i + 6
+            let ws_start = j
+            while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\t' || s.byte(j) == '\n' || s.byte(j) == '\r') { j += 1 }
+            if j > ws_start && j < s.len() {
+                let tok_end = run_class(s, j, 4)
+                if tok_end - j >= 12 {
+                    out.push(s[last..j])
+                    out.push("[REDACTED]")
+                    i = tok_end
+                    last = tok_end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    out
+}
+
+/// True when a lowercased key name contains one of the secret words, allowing
+/// `_` or `-` between word parts (`api_key`, `api-key`, `apikey`, ...).
+priv fn has_secret_word(lower: str) -> bool {
+    let words: Vec<(str, str)> = [("api", "key"), ("access", "key"), ("secret", "key")]
+    for w in words {
+        if lower.contains("${w.0}${w.1}") || lower.contains("${w.0}_${w.1}") || lower.contains("${w.0}-${w.1}") { return true }
+    }
+    lower.contains("token") || lower.contains("secret") || lower.contains("password") || lower.contains("passwd") || lower.contains("pwd") || lower.contains("credential")
+}
+
+priv fn lower_slice(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to {
+        std.text.push_char(mut out, std.text.Char(lower_byte(s.byte(k)).to_u32()))
+    }
+    out
+}
+
+priv fn redact_json_secrets(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        let q = s.byte(i)
+        if q == '"' || q == '\'' {
+            let close_key = s[i + 1..].find(if q == '"' { "\"" } else { "'" }) ?? { i += 1; continue }
+            let key_end = i + 1 + close_key
+            let key_lower = lower_slice(s, i + 1, key_end)
+            if has_secret_word(key_lower) {
+                let j = key_end + 1
+                while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\t') { j += 1 }
+                if j < s.len() && s.byte(j) == ':' {
+                    j += 1
+                    while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\t') { j += 1 }
+                    if j < s.len() && (s.byte(j) == '"' || s.byte(j) == '\'') {
+                        let vq = s.byte(j)
+                        let vstart = j + 1
+                        let vend_rel = s[vstart..].find(if vq == '"' { "\"" } else { "'" }) ?? 0
+                        let vend = vstart + vend_rel
+                        // Require a closing quote and at least 4 value characters.
+                        if vend_rel > 0 && vend < s.len() && (vend - vstart) >= 4 {
+                            out.push(s[last..vstart])
+                            out.push("[REDACTED]")
+                            i = vend
+                            last = vend
+                            continue
+                        }
+                    }
+                }
+            }
+            i = key_end + 1
+            continue
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    out
+}
+
+priv fn is_key_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// `key=value` / `key: value` secrets, including prefixed names such as
+/// `DATABASE_PASSWORD=...`, `MY_API_KEY=...`, `AWS_SECRET_ACCESS_KEY=...`.
+priv fn redact_kv_secrets(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        if is_key_char(s.byte(i)) && (i == 0 || !is_word(s.byte(i - 1))) {
+            let j = i
+            while j < s.len() && is_key_char(s.byte(j)) { j += 1 }
+            let key_lower = lower_slice(s, i, j)
+            if has_secret_word(key_lower) {
+                let k = j
+                while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') { k += 1 }
+                if k < s.len() && (s.byte(k) == '=' || s.byte(k) == ':') {
+                    k += 1
+                    while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') { k += 1 }
+                    let vstart = k
+                    let q = k
+                    if q < s.len() && (s.byte(q) == '"' || s.byte(q) == '\'') { q += 1 }
+                    let e = q
+                    while e < s.len() {
+                        let c = s.byte(e)
+                        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' || c == '\'' { break }
+                        e += 1
+                    }
+                    if e - q >= 4 {
+                        out.push(s[last..vstart])
+                        out.push("[REDACTED]")
+                        i = e
+                        last = e
+                        continue
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    out
+}
+
+/// Credentials in URLs: `scheme://user:password@host` → `scheme://user:[REDACTED]@host`.
+priv fn redact_url_credentials(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i + 3 <= s.len() {
+        if s[i..i + 3] == "://" {
+            // Scheme must start with a letter just before `://`.
+            let scheme_start_ok = i > 0 && lower_byte(s.byte(i - 1)) >= 'a' && lower_byte(s.byte(i - 1)) <= 'z'
+            let auth_start = i + 3
+            let user_end = auth_start
+            let colon: Option<u64> = .None
+            let at: Option<u64> = .None
+            let bad = false
+            while user_end < s.len() {
+                let c = s.byte(user_end)
+                if c == '@' { at = .Some(user_end); break }
+                if c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { bad = true; break }
+                if c == ':' {
+                    if colon is .Some(_) { bad = true; break }
+                    colon = .Some(user_end)
+                }
+                user_end += 1
+            }
+            if scheme_start_ok && !bad {
+                if colon is .Some(cidx) && at is .Some(aidx) && cidx > auth_start && aidx > cidx + 1 {
+                    out.push(s[last..cidx + 1])
+                    out.push("[REDACTED]")
+                    last = aidx
+                    i = aidx
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[last..])
+    out
+}
+
+/// Redact common secret patterns from arbitrary text.
+pub fn redact_secrets(text: str) -> str {
+    let s = redact_pem(text)
+    s = redact_tokens(s)
+    s = redact_bearer(s)
+    s = redact_json_secrets(s)
+    s = redact_kv_secrets(s)
+    redact_url_credentials(s)
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// Basename of a path.
+pub fn basename(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let p = path[..end]
+    if p.len() == 0 { return own_text(p) }
+    for i in 0..p.len() {
+        if p.byte(p.len() - 1 - i) == '/' { return own_text(p[p.len() - i..]) }
+    }
+    own_text(p)
+}
+
+/// Normalize a path lexically (resolve `.` and `..` without touching the filesystem).
+pub fn normalize_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
+/// True when `path` equals `root` or is inside `root`, compared by path components.
+pub fn is_path_under(path: str, root: str) -> bool {
+    let p = normalize_path(path)
+    let r = normalize_path(root)
+    if r == "/" { return p.starts_with("/") }
+    if p == r { return true }
+    p.starts_with("$r/")
+}
+
+/// True when `ancestor` is a strict ancestor of `path` (by components).
+pub fn is_ancestor_of(ancestor: str, path: str) -> bool {
+    let a = normalize_path(ancestor)
+    let p = normalize_path(path)
+    if p == a { return false }
+    if a == "/" { return p.starts_with("/") }
+    p.starts_with("$a/")
+}
+
+// ---------------------------------------------------------------------------
+// Timezones
+// ---------------------------------------------------------------------------
+
+/// Parse an IANA timezone name.
+pub fn parse_tz(name: str) -> time.TimeZone needs { std.sys.Fs } fails { TimeError } {
+    let r = try { time.load_system(name.trim())? } catch {
+        _ => fail TimeError { message: "invalid timezone '$name' (expected an IANA name such as Asia/Jakarta)" }
+    }
+    r
+}
+
+priv fn midnight(day: std.time.Date) -> std.time.DateTime {
+    std.time.DateTime {
+        date: day
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(0u8)
+            minute: std.time.Minute(0u8)
+            second: std.time.Second(0u8)
+            nano: std.time.Nano(0u32)
+        }
+    }
+}
+
+/// Convert a wall-clock civil DateTime in `tz` to a UTC instant.
+pub fn civil_to_utc(dt: std.time.DateTime, tz: time.TimeZone) -> Option<std.time.Timestamp> {
+    let offset_secs: i64 = match tz.resolve_civil(dt) {
+        .Unique(info) => info.offset_secs.to_i64()
+        .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64()
+        .Gap { after, .. } => after.offset_secs.to_i64()
+    }
+    let days: i64 = std.time.days_from_civil(dt.date)
+    let local_secs: i64 = days * 86400i64
+        + dt.time.hour.to_i64() * 3600i64
+        + dt.time.minute.to_i64() * 60i64
+        + dt.time.second.to_i64()
+    let utc_secs: i64 = local_secs - offset_secs
+    if utc_secs < -9_223_372_036i64 || utc_secs > 9_223_372_036i64 { return .None }
+    .Some(std.time.Timestamp { ns: utc_secs * 1_000_000_000i64 })
+}
+
+/// UTC instant of local midnight at the start of `date` in timezone `tz`.
+pub fn local_day_start_utc(date: std.time.Date, tz: time.TimeZone) -> std.time.Timestamp {
+    if civil_to_utc(midnight(date), tz) is .Some(t) { return t }
+    // DST gap at midnight: take 01:00 local, else 01:00 UTC.
+    let next = std.time.add_days(date, 0i64)
+    let dt = std.time.DateTime {
+        date: date
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(1u8)
+            minute: std.time.Minute(0u8)
+            second: std.time.Second(0u8)
+            nano: std.time.Nano(0u32)
+        }
+    }
+    if civil_to_utc(dt, tz) is .Some(t) { return t }
+    std.time.Timestamp { ns: (std.time.days_from_civil(date) * 86400i64 + 3600i64) * 1_000_000_000i64 }
+}
+
+/// UTC window `[start, end)` for local day `date` in timezone `tz`.
+pub fn day_window(date: std.time.Date, tz: time.TimeZone) -> DayWindow {
+    let next = std.time.add_days(date, 1i64)
+    DayWindow { start: local_day_start_utc(date, tz), end: local_day_start_utc(next, tz) }
+}
+
+/// Format a UTC RFC 3339 timestamp as local `HH:MM` in timezone `tz`.
+pub fn local_hhmm(ts: str, tz: time.TimeZone) -> str {
+    let .Some(t) = parse_rfc3339(ts) else { return "--:--" }
+    let info = tz.offset_at_timestamp(t)
+    let local_ns = t.ns + info.offset_secs.to_i64() * 1_000_000_000i64
+    let dt = std.time.utc(std.time.Timestamp { ns: local_ns })
+    let h = dt.time.hour.to_u64()
+    let m = dt.time.minute.to_u64()
+    let hs = if h < 10 { "0$h" } else { "$h" }
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    "$hs:$ms"
+}
+
+/// Slugify a name: lowercase alphanumerics joined by `-`.
+pub fn slugify(s: str) -> str {
+    let out = ""
+    let last_dash = false
+    for c in s.chars() {
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            let lower: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            std.text.push_char(mut out, std.text.Char(lower))
+            last_dash = false
+        } else if !last_dash && out.len() > 0 {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = own_text(out[..out.len() - 1])
+    }
+    out
+}

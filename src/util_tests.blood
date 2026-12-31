@@ -1,0 +1,121 @@
+namespace recap
+
+test "sha256 is stable lowercase hex" {
+    assert recap.sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let a = recap.sha256_hex("hello")
+    let b = recap.sha256_hex("hello")
+    assert a == b
+    assert a.len() == 64
+}
+
+test "short_id strips prefix and keeps 8 chars" {
+    assert recap.short_id("evt_0123456789abcdef") == "01234567"
+    assert recap.short_id("ses_abcdef012345") == "abcdef01"
+    assert recap.short_id("abcdef") == "abcdef"
+}
+
+test "path containment is component-wise" {
+    assert recap.is_path_under("/a/b/src/x.rs", "/a/b")
+    assert recap.is_path_under("/a/b", "/a/b")
+    assert !recap.is_path_under("/a/bc/x", "/a/b")
+    assert recap.is_ancestor_of("/a/b", "/a/b/c")
+    assert !recap.is_ancestor_of("/a/b", "/a/b")
+}
+
+test "basename handles directories and trailing slashes" {
+    assert recap.basename("/a/b/c.rs") == "c.rs"
+    assert recap.basename("/a/b/") == "b"
+    assert recap.basename("plain") == "plain"
+    assert recap.basename("") == ""
+}
+
+test "truncation is char safe" {
+    assert recap.truncate_chars("hello", 10) == "hello"
+    assert recap.truncate_chars("hello", 0) == ""
+    assert recap.truncate_chars("héllo wörld", 5) == "héll…"
+}
+
+test "one_line collapses whitespace" {
+    assert recap.one_line("  a\n\tb   c \n") == "a b c"
+    assert recap.one_line("") == ""
+}
+
+test "dates and timestamps round-trip" {
+    let .Some(d) = recap.parse_date("2026-12-26") else { assert false }
+    assert recap.format_date(d) == "2026-12-26"
+    assert recap.parse_date("2026-13-01") is .None
+    let .Some(t) = recap.parse_rfc3339("2026-12-26T10:00:00Z") else { assert false }
+    assert recap.format_rfc3339(t) == "2026-12-26T10:00:00Z"
+    assert recap.parse_rfc3339("not a time") is .None
+}
+
+test "day window is local midnight in Asia/Jakarta" {
+    provide { std.sys.Host } {
+        let tz = recap.parse_tz("Asia/Jakarta")?
+        let .Some(d25) = recap.parse_date("2026-12-25") else { assert false }
+        let start = recap.local_day_start_utc(d25, tz)
+        assert recap.format_rfc3339(start) == "2026-12-24T17:00:00Z"
+        let .Some(d26) = recap.parse_date("2026-12-26") else { assert false }
+        let win = recap.day_window(d26, tz)
+        assert recap.format_rfc3339(win.start) == "2026-12-25T17:00:00Z"
+        assert recap.format_rfc3339(win.end) == "2026-12-26T17:00:00Z"
+    }
+}
+
+test "invalid timezone is rejected" {
+    provide { std.sys.Host } {
+        assert (try recap.parse_tz("Mars/Olympus")) is .Err(_)
+    }
+}
+
+test "local_hhmm converts UTC to local wall time" {
+    provide { std.sys.Host } {
+        let tz = recap.parse_tz("Asia/Jakarta")?
+        assert recap.local_hhmm("2026-12-26T10:00:00Z", tz) == "17:00"
+        assert recap.local_hhmm("2026-12-26T17:05:00Z", tz) == "00:05"
+        assert recap.local_hhmm("garbage", tz) == "--:--"
+    }
+}
+
+test "slugify basic" {
+    assert recap.slugify("Billing API!") == "billing-api"
+    assert recap.slugify("acme/billing") == "acme-billing"
+    assert recap.slugify("  -- ") == ""
+}
+
+test "redacts common secrets" {
+    let cases: Vec<(str, str)> = [
+        ("use sk-abcdefghijklmnopqrstuvwxyz123456 now", "sk-abcdefghijklmnopqrstuvwxyz123456"),
+        ("token ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ("aws AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+        ("Authorization: Bearer abcdefghijklmnop.qrstuv", "abcdefghijklmnop.qrstuv"),
+        ("export API_KEY=supersecretvalue123", "supersecretvalue123"),
+        ("password: hunter2hunter2", "hunter2hunter2"),
+        ("postgres://user:passw0rd@host/db", "passw0rd"),
+        ("export DATABASE_PASSWORD=hunter2secret", "hunter2secret"),
+        ("MY_API_KEY=abcd1234efgh", "abcd1234efgh"),
+        ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI/K7MDENG"),
+        ("{\"password\": \"hunter2secret\", \"user\": \"bob\"}", "hunter2secret"),
+        ("\"api_key\": \"abcd1234efgh\"", "abcd1234efgh"),
+        ("token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+        ("gitlab glpat-abcdefghijklmnopqrst", "glpat-abcdefghijklmnopqrst"),
+        ("npm_abcdefghijklmnopqrstuvwxyz1234567890", "npm_abcdefghijklmnopqrstuvwxyz1234567890"),
+    ]
+    for case in cases {
+        let out = recap.redact_secrets(case.0)
+        assert !out.contains(case.1)
+        assert out.contains("[REDACTED]")
+    }
+}
+
+test "redaction keeps ordinary text" {
+    let text = "Refactor billing webhook retry logic and update tests"
+    assert recap.redact_secrets(text) == text
+}
+
+test "clean_title redacts and truncates" {
+    let t = recap.clean_title("  fix\nsk-abcdefghijklmnopqrstuvwxyz123456  now ", 30)
+    assert !t.contains("sk-abcdefghijklmnopqrstuvwxyz123456")
+    assert t.contains("[REDACTED]")
+    assert recap.clean_title("hello world", 5) == "hell…"
+}
