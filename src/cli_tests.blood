@@ -1,0 +1,126 @@
+namespace recap
+
+test "bare date is rewritten to day" {
+    let out = recap.preprocess_args(["2026-12-18"])
+    assert out.len() == 2
+    assert out.get(0)? == "day"
+    assert out.get(1)? == "2026-12-18"
+}
+
+test "flags before date are preserved" {
+    let out = recap.preprocess_args(["--raw", "--project", "billing", "2026-12-18"])
+    assert out.len() == 5
+    assert out.get(0)? == "--raw"
+    assert out.get(1)? == "--project"
+    assert out.get(2)? == "billing"
+    assert out.get(3)? == "day"
+    assert out.get(4)? == "2026-12-18"
+}
+
+test "arguments after subcommands are not rewritten" {
+    let a = recap.preprocess_args(["export", "2026-12-18"])
+    assert a.get(0)? == "export" && a.get(1)? == "2026-12-18"
+    let b = recap.preprocess_args(["purge", "--before", "2026-11-01"])
+    assert b.get(0)? == "purge" && b.get(1)? == "--before" && b.get(2)? == "2026-11-01"
+    let c = recap.preprocess_args(["export", "2026-12-18", "-o", "2026-12-18"])
+    assert c.get(0)? == "export" && c.get(2)? == "-o" && c.get(3)? == "2026-12-18"
+}
+
+test "known subcommands are untouched" {
+    let cases: Vec<Vec<str>> = [["today"].to_vec(), ["timeline", "--since", "2026-12-01"].to_vec(), ["project", "alias", "billing-api", "acme/billing"].to_vec()]
+    for argv in cases {
+        let out = recap.preprocess_args(argv.view_of().to_vec())
+        assert out.len() == argv.len()
+    }
+}
+
+test "only real calendar dates are rewritten" {
+    assert recap.is_valid_date("2026-12-18")
+    assert !recap.is_valid_date("2026-13-01")
+    assert !recap.is_valid_date("2026-02-29")
+    assert recap.is_valid_date("2024-02-29")
+    let out = recap.preprocess_args(["2026-13-01"])
+    assert out.len() == 1
+    assert out.get(0)? == "2026-13-01"
+}
+
+test "bare date parses into day command with trailing json flag" {
+    let cli = recap.parse(["2026-12-18", "--json"])?
+    assert cli.json
+    let .Some(cmd) = cli.command else { assert false }
+    assert cmd is .Day("2026-12-18")
+}
+
+test "purge and export parse arguments" {
+    let p = recap.parse(["purge", "--before", "2026-11-01"])?
+    let .Some(pc) = p.command else { assert false }
+    let .Purge(b) = pc else { assert false }
+    assert b is .Some("2026-11-01")
+
+    let e = recap.parse(["export", "2026-12-18", "-o", "out.md"])?
+    let .Some(ec) = e.command else { assert false }
+    let .Export { format, date, output } = ec else { assert false }
+    assert format == "markdown"
+    assert date is .Some("2026-12-18")
+    assert output is .Some("out.md")
+}
+
+test "no command yields none and flags are recorded" {
+    let cli = recap.parse(["--verbose", "--project", "billing-api", "--since", "2026-12-01", "--until", "2026-12-07"])?
+    assert cli.command is .None
+    assert cli.verbose
+    assert cli.project is .Some("billing-api")
+    assert cli.since is .Some("2026-12-01")
+    assert cli.until is .Some("2026-12-07")
+    assert !cli.json && !cli.raw && !cli.no_llm
+}
+
+test "flags accept inline equals values" {
+    let cli = recap.parse(["week", "--project=billing", "--until=2026-12-07", "--verbose"])?
+    assert cli.project is .Some("billing")
+    assert cli.until is .Some("2026-12-07")
+    assert cli.verbose
+    let .Some(c) = cli.command else { assert false }
+    assert c is .Week
+}
+
+test "llm connect accepts model endpoint and key-stdin" {
+    let cli = recap.parse(["llm", "connect", "--model", "gpt-x", "--endpoint", "https://api.example.com/v1", "--key-stdin"])?
+    let .Some(c) = cli.command else { assert false }
+    let .Llm(lc) = c else { assert false }
+    let .Connect { model, endpoint, key_stdin } = lc else { assert false }
+    assert model is .Some("gpt-x")
+    assert endpoint is .Some("https://api.example.com/v1")
+    assert key_stdin
+}
+
+test "project alias and rename parse" {
+    let a = recap.parse(["project", "alias", "billing-api", "acme/billing"])?
+    let .Some(c) = a.command else { assert false }
+    let .Project(pc) = c else { assert false }
+    match pc {
+        .Alias { project, alias } => {
+            assert project == "billing-api"
+            assert alias == "acme/billing"
+        }
+        _ => assert false
+    }
+    let r = recap.parse(["project", "rename", "billing-api", "Billing API"])?
+    let .Some(c2) = r.command else { assert false }
+    let .Project(pc2) = c2 else { assert false }
+    match pc2 {
+        .Rename { project, name } => {
+            assert project == "billing-api"
+            assert name == "Billing API"
+        }
+        _ => assert false
+    }
+}
+
+test "missing flag value is an error" {
+    assert (try recap.parse(["purge", "--before"])) is .Err(_)
+}
+
+test "unknown flag is an error" {
+    assert (try recap.parse(["--nope"])) is .Err(_)
+}

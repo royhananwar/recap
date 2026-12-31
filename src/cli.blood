@@ -1,0 +1,365 @@
+namespace recap
+
+pub const VERSION: str = "0.1.0"
+
+pub struct CliError {
+    pub message: str
+}
+
+@derive(Show, Eq)
+pub enum ProjectCommand {
+    Alias { project: str, alias: str }
+    Rename { project: str, name: str }
+}
+
+@derive(Show, Eq)
+pub enum LlmCommand {
+    Connect { model: Option<str>, endpoint: Option<str>, key_stdin: bool }
+    Status
+    Disconnect
+}
+
+@derive(Show, Eq)
+pub enum Command {
+    Today
+    Day(str)
+    Timeline
+    Projects
+    Project(ProjectCommand)
+    Reindex
+    Doctor
+    Config
+    Llm(LlmCommand)
+    Purge(Option<str>)
+    Week
+    Standup
+    Export { format: str, date: Option<str>, output: Option<str> }
+    Help
+}
+
+@derive(Show, Eq)
+pub struct Cli {
+    pub raw: bool
+    pub project: Option<str>
+    pub no_llm: bool
+    pub json: bool
+    pub verbose: bool
+    pub since: Option<str>
+    pub until: Option<str>
+    pub command: Option<Command>
+}
+
+pub const HELP: str = """
+recap — reconstruct your workday from local tool history
+
+USAGE:
+  recap [OPTIONS] [COMMAND]
+
+OPTIONS:
+  --raw                 Show supporting events (with IDs)
+  --project <NAME>      Only this project (name, alias or origin path)
+  --no-llm              Force deterministic summaries only
+  --json                Machine-readable JSON output where supported
+  -v, --verbose         Trace pipeline interactions on stderr
+  --since <DATE>        Start date (YYYY-MM-DD, inclusive) for range commands
+  --until <DATE>        End date (YYYY-MM-DD, inclusive) for range commands
+
+COMMANDS:
+  today                 Summarize today (default)
+  day <DATE>            Summarize one date (bare `recap YYYY-MM-DD` works too)
+  timeline              Chronological list of sessions
+  projects              List known projects
+  project alias <project> <alias>
+  project rename <project> <name>
+  reindex               Re-collect and re-summarize days
+  doctor                Check config, database and collectors
+  config                Show resolved configuration
+  llm connect|status|disconnect
+  purge --before <DATE> Delete data before a date
+  week                  Summarize the current week
+  standup               Yesterday + today standup notes
+  export [--format markdown] [DATE] [-o FILE]
+  help                  Show this help
+"""
+
+priv fn is_known_subcommand(s: str) -> bool {
+    s == "today" || s == "day" || s == "timeline" || s == "projects" || s == "project"
+        || s == "reindex" || s == "doctor" || s == "config" || s == "llm" || s == "week"
+        || s == "standup" || s == "export" || s == "purge" || s == "help"
+}
+
+priv fn takes_value_flag(s: str) -> bool {
+    s == "--project" || s == "--since" || s == "--until" || s == "--before" || s == "--format"
+        || s == "--output" || s == "-o" || s == "--model" || s == "--endpoint"
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Strict `YYYY-MM-DD` check (real calendar date). The full date parser lives
+/// in util.blood; this mirrors Rust `util::parse_date(..).is_some()` for CLI
+/// preprocessing.
+pub fn is_valid_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let ys = s[0..4]
+    let ms = s[5..7]
+    let ds = s[8..10]
+    if !all_digits(ys) || !all_digits(ms) || !all_digits(ds) { return false }
+    let year = std.num.parse_u64(ys) ?? 0
+    let month = std.num.parse_u64(ms) ?? 0
+    let day = std.num.parse_u64(ds) ?? 0
+    if year == 0 || month < 1 || month > 12 || day < 1 { return false }
+    day <= days_in_month(year, month)
+}
+
+/// Rewrite a bare date in the first positional slot to `day <date>`, matching
+/// Rust `cli::preprocess_args`. `args` excludes the program name.
+pub fn preprocess_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let inserted = false
+    while i < args.len() {
+        let arg = args.get_cloned(i) ?? ""
+        if arg == "--" {
+            for j in i..args.len() {
+                out.push(args.get_cloned(j) ?? "")
+            }
+            break
+        }
+        if arg.starts_with("-") {
+            out.push(arg.clone())
+            if takes_value_flag(arg) {
+                if i + 1 < args.len() {
+                    out.push(args.get_cloned(i + 1) ?? "")
+                    i += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        if !inserted && !is_known_subcommand(arg) && is_valid_date(arg) {
+            out.push("day")
+            out.push(arg.clone())
+            inserted = true
+            i += 1
+            continue
+        }
+        if is_known_subcommand(arg) {
+            inserted = true
+        }
+        out.push(arg.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn take_value(args: Vec<str>, i: u64, flag: str) -> (str, u64) fails { CliError } {
+    if i + 1 < args.len() {
+        (args.get_cloned(i + 1) ?? "", i + 1)
+    } else {
+        fail CliError { message: "a value is required for '$flag' but none was supplied" }
+    }
+}
+
+/// Split `--name=value` into the value when present.
+priv fn inline_value(flag: str, prefix: str) -> Option<str> {
+    if flag.starts_with(prefix) && flag.len() > prefix.len() {
+        .Some(flag[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+/// Parse an argument list (without the program name), preprocessing bare dates.
+pub fn parse(args: Vec<str>) -> Cli fails { CliError } {
+    let pre = preprocess_args(args)
+    let raw = false
+    let project: Option<str> = .None
+    let no_llm = false
+    let json = false
+    let verbose = false
+    let since: Option<str> = .None
+    let until: Option<str> = .None
+    let sub: Option<str> = .None
+    let pos: Vec<str> = []
+    let format: Option<str> = .None
+    let output: Option<str> = .None
+    let before: Option<str> = .None
+    let model: Option<str> = .None
+    let endpoint: Option<str> = .None
+    let key_stdin = false
+    let i: u64 = 0
+    while i < pre.len() {
+        let arg = pre.get_cloned(i) ?? ""
+        if arg == "--" {
+            for j in i + 1..pre.len() {
+                pos.push(pre.get_cloned(j) ?? "")
+            }
+            break
+        }
+        if arg == "--raw" { raw = true; i += 1; continue }
+        if arg == "--no-llm" { no_llm = true; i += 1; continue }
+        if arg == "--json" { json = true; i += 1; continue }
+        if arg == "-v" || arg == "--verbose" { verbose = true; i += 1; continue }
+        if arg == "--key-stdin" { key_stdin = true; i += 1; continue }
+        if arg.starts_with("--project=") {
+            project = .Some(arg["--project=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--project" {
+            let (v, ni) = take_value(pre, i, "--project")?
+            project = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--since=") {
+            since = .Some(arg["--since=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--since" {
+            let (v, ni) = take_value(pre, i, "--since")?
+            since = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--until=") {
+            until = .Some(arg["--until=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--until" {
+            let (v, ni) = take_value(pre, i, "--until")?
+            until = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--format=") {
+            format = .Some(arg["--format=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--format" {
+            let (v, ni) = take_value(pre, i, "--format")?
+            format = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--output=") {
+            output = .Some(arg["--output=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--output" || arg == "-o" {
+            let (v, ni) = take_value(pre, i, arg)?
+            output = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--before=") {
+            before = .Some(arg["--before=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--before" {
+            let (v, ni) = take_value(pre, i, "--before")?
+            before = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--model=") {
+            model = .Some(arg["--model=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--model" {
+            let (v, ni) = take_value(pre, i, "--model")?
+            model = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("--endpoint=") {
+            endpoint = .Some(arg["--endpoint=".len()..].clone())
+            i += 1; continue
+        }
+        if arg == "--endpoint" {
+            let (v, ni) = take_value(pre, i, "--endpoint")?
+            endpoint = .Some(v); i = ni + 1; continue
+        }
+        if arg.starts_with("-") {
+            fail CliError { message: "unexpected argument '$arg' found" }
+        }
+        if sub.is_none() {
+            sub = .Some(arg.clone())
+        } else {
+            pos.push(arg.clone())
+        }
+        i += 1
+    }
+
+    let command: Option<Command> = .None
+    if sub is .Some(name) {
+        if name == "today" {
+            command = .Some(.Today)
+        } else if name == "day" {
+            let .Some(d) = pos.get_cloned(0) else { fail CliError { message: "the following required arguments were not provided: <DATE>" } }
+            command = .Some(.Day(d))
+        } else if name == "timeline" {
+            command = .Some(.Timeline)
+        } else if name == "projects" {
+            command = .Some(.Projects)
+        } else if name == "project" {
+            let .Some(action) = pos.get_cloned(0) else { fail CliError { message: "usage: recap project alias|rename ..." } }
+            if action == "alias" {
+                let .Some(p) = pos.get_cloned(1) else { fail CliError { message: "usage: recap project alias <project> <alias>" } }
+                let .Some(a) = pos.get_cloned(2) else { fail CliError { message: "usage: recap project alias <project> <alias>" } }
+                command = .Some(.Project(.Alias { project: p, alias: a }))
+            } else if action == "rename" {
+                let .Some(p) = pos.get_cloned(1) else { fail CliError { message: "usage: recap project rename <project> <name>" } }
+                let .Some(n) = pos.get_cloned(2) else { fail CliError { message: "usage: recap project rename <project> <name>" } }
+                command = .Some(.Project(.Rename { project: p, name: n }))
+            } else {
+                fail CliError { message: "unrecognized subcommand '$action'" }
+            }
+        } else if name == "reindex" {
+            command = .Some(.Reindex)
+        } else if name == "doctor" {
+            command = .Some(.Doctor)
+        } else if name == "config" {
+            command = .Some(.Config)
+        } else if name == "llm" {
+            let .Some(action) = pos.get_cloned(0) else { fail CliError { message: "usage: recap llm connect|status|disconnect" } }
+            if action == "connect" {
+                command = .Some(.Llm(.Connect { model: model, endpoint: endpoint, key_stdin: key_stdin }))
+            } else if action == "status" {
+                command = .Some(.Llm(.Status))
+            } else if action == "disconnect" {
+                command = .Some(.Llm(.Disconnect))
+            } else {
+                fail CliError { message: "unrecognized subcommand '$action'" }
+            }
+        } else if name == "purge" {
+            command = .Some(.Purge(before))
+        } else if name == "week" {
+            command = .Some(.Week)
+        } else if name == "standup" {
+            command = .Some(.Standup)
+        } else if name == "export" {
+            let fmt = format ?? "markdown".clone()
+            command = .Some(.Export { format: fmt, date: pos.get_cloned(0), output: output })
+        } else if name == "help" {
+            command = .Some(.Help)
+        } else {
+            fail CliError { message: "unrecognized subcommand '$name'" }
+        }
+        command = command
+    }
+
+    Cli {
+        raw: raw,
+        project: project,
+        no_llm: no_llm,
+        json: json,
+        verbose: verbose,
+        since: since,
+        until: until,
+        command: command,
+    }
+}
