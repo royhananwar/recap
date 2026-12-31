@@ -1,0 +1,789 @@
+namespace recap
+
+// Project seeding (from events and git scan roots) and per-event project inference.
+//
+// Scoring follows PRD §8.3 weights:
+// source folder/cwd 5, git repo root 5, git remote 4, GitLab project path 5,
+// edited file path 4, branch 3, page title 3, search query 2, doc domain 1.
+// Confidence is `top / (top + runner_up)`; an event is assigned only when the
+// confidence reaches [`ASSIGN_THRESHOLD`].
+
+/// Source project folder / cwd (agent collectors).
+pub const W_CWD: f64 = 5.0
+/// Git repository root (`git_commit.repo_root`).
+pub const W_GIT_ROOT: f64 = 5.0
+/// Git remote URL alongside a matching repo root.
+pub const W_GIT_REMOTE: f64 = 4.0
+/// GitLab project path (`project_path`) matches a project name/alias.
+pub const W_GITLAB_PROJECT: f64 = 5.0
+/// Edited / read file path under a project root.
+pub const W_FILE_PATH: f64 = 4.0
+/// Git branch mentions a project alias.
+pub const W_BRANCH: f64 = 3.0
+/// Event title mentions a project alias.
+pub const W_TITLE: f64 = 3.0
+/// Search query mentions a project alias (hooks, not emitted yet).
+pub const W_SEARCH_QUERY: f64 = 2.0
+/// Document domain matches a project alias (hooks, not emitted yet).
+pub const W_DOMAIN: f64 = 1.0
+
+/// Minimum confidence required to assign an event to its top-scoring project.
+pub const ASSIGN_THRESHOLD: f64 = 0.6
+
+/// Share of the total score held by the best project.
+///
+/// `0.0` when there is no positive signal at all; `1.0` when there is no
+/// competing runner-up; `0.5` on a tie.
+pub fn confidence(top: f64, runner_up: f64) -> f64 {
+    if top <= 0.0 {
+        return 0.0
+    }
+    let r = if runner_up > 0.0 { runner_up } else { 0.0 }
+    top / (top + r)
+}
+
+// ---------------------------------------------------------------------------
+// Small path / JSON / string helpers (Rust Path/serde_json parity)
+// ---------------------------------------------------------------------------
+
+priv fn payload_of(payload_json: str) -> std.json.Value {
+    std.json.Value.parse(payload_json) ?? std.json.Value.Null
+}
+
+priv fn payload_str(payload: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = payload.get_view(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    let t = s.trim()
+    if t.len() == 0 { .None } else { .Some(own_text(t)) }
+}
+
+priv fn canon_path(p: str) -> str needs { std.sys.Fs } {
+    let resolved = std.path.resolve(p) ?? own_text(p)
+    normalize_path(resolved)
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.stat(path)? }
+    match res {
+        .Ok(st) => match st.kind {
+            .Dir => true
+            .Symlink => {
+                let real = std.path.resolve(path) ?? own_text(path)
+                let target_res = try { std.sys.Fs.stat(real)? }
+                match target_res {
+                    .Ok(target) => target.kind is .Dir
+                    .Err(_) => false
+                }
+            }
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Lexical path-component count matching Rust `Path::components().count()` for
+/// the absolute paths used here (root component counts as one).
+priv fn path_segments_count(path: str) -> u64 {
+    let p = normalize_path(path)
+    if p.len() == 0 { return 0 }
+    let total: u64 = 0
+    if p.starts_with("/") {
+        total = 1
+    }
+    let seg_len: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            if seg_len > 0 {
+                total += 1
+                seg_len = 0
+            }
+        } else {
+            seg_len += 1
+        }
+    }
+    if seg_len > 0 { total += 1 }
+    total
+}
+
+priv fn strip_path_prefix(path: str, base: str) -> Option<str> {
+    let p = normalize_path(path)
+    let b = normalize_path(base)
+    if p == b {
+        return .Some("")
+    }
+    if b == "/" {
+        if p.starts_with("/") {
+            return .Some(own_text(p[1..]))
+        }
+        return .None
+    }
+    let pref = "${b}/"
+    if p.starts_with(pref) {
+        return .Some(own_text(p[pref.len()..]))
+    }
+    .None
+}
+
+priv fn rel_has_dot_component(rel: str) -> bool {
+    let start: u64 = 0
+    for i in 0..rel.len() + 1 {
+        let at_end = i == rel.len()
+        let is_sep = at_end || rel.byte(i) == '/'
+        if is_sep {
+            if i > start && rel.byte(start) == '.' {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn rel_first_component(rel: str) -> str {
+    let end = rel.find("/") ?? rel.len()
+    own_text(rel[..end])
+}
+
+priv fn is_noise_dir(dir: str, home: str, tmp_dir: str) -> bool {
+    if strip_path_prefix(dir, home) is .Some(rel) {
+        let first = rel_first_component(rel)
+        let lower = std.text.ascii_lower_str(first)
+        if lower == "library" || lower == "downloads" {
+            return true
+        }
+        if rel_has_dot_component(rel) {
+            return true
+        }
+    }
+    is_path_under(dir, std.path.join(tmp_dir, "opencode"))
+}
+
+priv fn byte_is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn boundary_byte_ok(c: u8) -> bool {
+    if c >= 128 {
+        return false
+    }
+    !byte_is_alnum(c)
+}
+
+/// Case-insensitive substring match whose edges fall on non-alphanumeric
+/// boundaries (start/end of text count as boundaries). ASCII case folding.
+priv fn contains_bounded(haystack: str, needle: str) -> bool {
+    let hay = std.text.ascii_lower_str(haystack)
+    let n = std.text.ascii_lower_str(needle.trim())
+    if n.len() == 0 {
+        return false
+    }
+    let from: u64 = 0
+    while from + n.len() <= hay.len() {
+        let idx = hay.find_from(n, from) catch { _ => return false }
+        let before_ok = if idx == 0 { true } else { boundary_byte_ok(hay.byte(idx - 1)) }
+        let after = idx + n.len()
+        let after_ok = if after >= hay.len() { true } else { boundary_byte_ok(hay.byte(after)) }
+        if before_ok && after_ok {
+            return true
+        }
+        from = idx + n.len()
+    }
+    false
+}
+
+/// Whether `branch` mentions `term` as a token (split on `-`, `_`, `/`, `.`)
+/// or as a separator-bounded slug run. Terms shorter than 2 chars never match.
+priv fn branch_matches_term(term: str, branch: str) -> bool {
+    let t = std.text.ascii_lower_str(term.trim())
+    if std.text.char_count(t) < 2 {
+        return false
+    }
+    let term_slug = slugify(t)
+    if term_slug.len() == 0 {
+        return false
+    }
+    let branch_slug = slugify(branch)
+    let hay = "-${branch_slug}-"
+    let nee = "-${term_slug}-"
+    if hay.contains(nee) {
+        return true
+    }
+    let start: u64 = 0
+    for i in 0..branch.len() + 1 {
+        let at_end = i == branch.len()
+        let boundary = at_end || !byte_is_alnum(branch.byte(i))
+        if boundary {
+            if i > start {
+                let token = branch[start..i]
+                if std.text.eq_ignore_ascii_case(token, t) {
+                    return true
+                }
+            }
+            if !at_end {
+                start = i + 1
+            }
+        }
+    }
+    false
+}
+
+priv fn term_domain_matches(term: str, domain: str, label: str, domain_slug: str, label_slug: str) -> bool {
+    let t = std.text.ascii_lower_str(term.trim())
+    if std.text.char_count(t) < 2 {
+        return false
+    }
+    if domain == t || label == t {
+        return true
+    }
+    let term_slug = slugify(t)
+    term_slug.len() > 0 && (label_slug == term_slug || domain_slug == term_slug)
+}
+
+priv fn domain_matches_project(project: Project, domain_raw: str) -> bool {
+    let domain = std.text.ascii_lower_str(domain_raw.trim())
+    if domain.len() == 0 {
+        return false
+    }
+    let label = if domain.contains(".") {
+        let idx = domain.find(".") ?? 0
+        own_text(domain[..idx])
+    } else {
+        own_text(domain)
+    }
+    let domain_slug = slugify(domain)
+    let label_slug = slugify(label)
+    if term_domain_matches(project.name, domain, label, domain_slug, label_slug) {
+        return true
+    }
+    for a in project.aliases {
+        if term_domain_matches(a, domain, label, domain_slug, label_slug) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Seeding
+// ---------------------------------------------------------------------------
+
+/// Seed projects from event payload paths and from git repositories discovered
+/// under the configured scan roots. Returns every project in the database.
+pub fn seed_projects(events: Vec<Event>, cfg: Config) -> Vec<Project>
+needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+fails { sql.Error } {
+    // Working-directory signals only. File paths are too noisy to seed plain
+    // (non-git) projects from (they point into ~/.cargo, ~/.nvm, temp dirs, ...).
+    let candidates: Vec<str> = []
+    let dir_candidates: Vec<str> = []
+    for event in events {
+        let payload = payload_of(event.payload_json)
+        for key in ["file_path", "cwd", "directory", "project_dir", "repo_root"] {
+            if payload_str(payload, key) is .Some(raw) {
+                if raw.starts_with("/") {
+                    let normalized = normalize_path(raw)
+                    if !candidates.contains(normalized) {
+                        candidates.push(normalized.clone())
+                    }
+                    if key == "cwd" || key == "directory" || key == "project_dir" {
+                        if !dir_candidates.contains(normalized) {
+                            dir_candidates.push(normalized)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cfg.collectors.git.enabled {
+        let scan_roots: Vec<str> = try { cfg.git_scan_roots()? } catch { _ => Vec.new<str>() }
+        for repo in discover_repos(scan_roots) {
+            let norm = normalize_path(repo)
+            if !candidates.contains(norm) {
+                candidates.push(norm)
+            }
+        }
+    }
+    candidates.sort()
+    candidates.dedup()
+    dir_candidates.sort()
+    dir_candidates.dedup()
+
+    // Compare paths after `canonicalize` so case-insensitive filesystems
+    // (`~/projects` vs `~/Projects`) and symlinks compare equal.
+    let home = canon_path(home_dir())
+    let tmp_dir = canon_path(std.sys.temp_dir())
+
+    // Pass 1: anything that lives inside (or is) a git repository seeds that
+    // repository's root. `db_upsert_project_by_root` reuses existing projects,
+    // so renames and aliases survive re-seeding.
+    let repo_roots: Vec<str> = []
+    for path in candidates {
+        if git_root_for(path) is .Some(root) {
+            if !repo_roots.contains(root) {
+                repo_roots.push(root)
+            }
+        }
+    }
+    repo_roots.sort()
+    for root_raw in repo_roots {
+        // Linked worktrees collapse into the main repository's project.
+        let canonical = canonical_repo_root(root_raw) ?? own_text(root_raw)
+        let root = normalize_path(canonical)
+        // Tool-managed repos under dotfiles (e.g. ~/.nvm, ~/.config/...) are
+        // never work projects, even though they are real git repositories.
+        if is_noise_dir(root, home, tmp_dir) {
+            continue
+        }
+        let project = db_upsert_project_by_root(root, basename(root))?
+        // Learn the repo's remote path (e.g. "group/project") as an alias so
+        // GitLab activity carrying that project_path resolves to this project.
+        if origin_project_path(root) is .Some(remote_path) {
+            let _ = try { let _ = db_add_alias(project.id, remote_path)?; () } catch { _ => () }
+        }
+    }
+
+    let existing_roots: Vec<str> = []
+    for p in db_list_projects()? {
+        if p.root_path is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed.len() > 0 {
+                existing_roots.push(canon_path(trimmed))
+            }
+        }
+    }
+
+    // Pass 2: plain (non-git) project folders referenced as a working directory.
+    for path in dir_candidates {
+        if !path_is_dir(path) {
+            continue
+        }
+        let dir = canon_path(path)
+        if dir == "/" || dir == home || !dir.starts_with("/") {
+            continue
+        }
+        if is_noise_dir(dir, home, tmp_dir) {
+            continue
+        }
+        if git_root_for(dir) is .Some(_) {
+            continue
+        }
+        // Skip folders that contain a seeded repo (a plain parent container),
+        // are equal to a seeded root, or live inside one.
+        let overlaps = false
+        for root in existing_roots {
+            if is_path_under(dir, root) || is_ancestor_of(dir, root) {
+                overlaps = true
+                break
+            }
+        }
+        if overlaps {
+            continue
+        }
+        let root_str = own_text(path)
+        db_upsert_project_by_root(root_str, basename(dir))?
+        existing_roots.push(dir)
+    }
+
+    db_list_projects()?
+}
+
+// ---------------------------------------------------------------------------
+// Session inheritance
+// ---------------------------------------------------------------------------
+
+/// Give unassigned ambient events (e.g. prose replies from an OpenCode session
+/// launched outside a repo) the project that most of their native session's
+/// events belong to. Returns the number of events changed.
+///
+/// Grouping is by the OpenCode payload `session_id` across the whole slice (a
+/// native session may span several Recap time-sessions). Only a strict majority
+/// of assigned events (`top * 2 > assigned_total`) decides the project; ties
+/// leave the gaps unassigned.
+pub fn inherit_session_projects(mut events: Vec<Event>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let session_keys: Vec<str> = []
+    let session_indices: Vec<Vec<u64>> = []
+    for idx in 0..events.len() {
+        if events[idx].source != "opencode" {
+            continue
+        }
+        let payload = payload_of(events[idx].payload_json)
+        let .Some(sid) = payload_str(payload, "session_id") else { continue }
+        let slot: Option<u64> = .None
+        for k in 0..session_keys.len() {
+            if session_keys[k] == sid {
+                slot = .Some(k)
+                break
+            }
+        }
+        if slot is .Some(k) {
+            session_indices[k].push(idx)
+        } else {
+            session_keys.push(sid)
+            let indices: Vec<u64> = []
+            indices.push(idx)
+            session_indices.push(indices)
+        }
+    }
+
+    let changed: u64 = 0
+    for g in 0..session_keys.len() {
+        let indices = session_indices[g]
+        let counts_ids: Vec<str> = []
+        let counts_nums: Vec<u64> = []
+        let assigned_total: u64 = 0
+        for idx in indices {
+            if events[idx].project_id is .Some(project_id) {
+                assigned_total += 1
+                let found: Option<u64> = .None
+                for c in 0..counts_ids.len() {
+                    if counts_ids[c] == project_id {
+                        found = .Some(c)
+                        break
+                    }
+                }
+                if found is .Some(c) {
+                    counts_nums[c] += 1
+                } else {
+                    counts_ids.push(own_text(project_id))
+                    counts_nums.push(1)
+                }
+            }
+        }
+        if assigned_total == 0 {
+            continue
+        }
+        if counts_ids.len() == 0 {
+            continue
+        }
+        let top_idx: u64 = 0
+        let top_count: u64 = counts_nums[0]
+        for c in 1..counts_nums.len() {
+            if counts_nums[c] > top_count {
+                top_count = counts_nums[c]
+                top_idx = c
+            }
+        }
+        if top_count * 2 <= assigned_total {
+            continue
+        }
+        let dominant = counts_ids[top_idx].clone()
+        for idx in indices {
+            if events[idx].project_id.is_some() {
+                continue
+            }
+            events[idx].project_id = .Some(dominant.clone())
+            events[idx].confidence = 0.6
+            db_update_event_project(events[idx].id, .Some(dominant.clone()), 0.6)?
+            changed += 1
+        }
+    }
+    changed
+}
+
+/// Project roots that still exist on disk and contain a `.git` entry.
+pub fn git_roots_of_projects(projects: [Project]) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for project in projects {
+        if project.root_path is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed.len() > 0 {
+                let root = normalize_path(trimmed)
+                if path_is_dir(root) && path_exists(std.path.join(root, ".git")) {
+                    if !roots.contains(root) {
+                        roots.push(root)
+                    }
+                }
+            }
+        }
+    }
+    roots.sort()
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Inference / scoring
+// ---------------------------------------------------------------------------
+
+/// Deepest (most specific) project whose root contains `path`.
+priv fn deepest_project_for_path(path: str, roots: [Option<str>]) -> Option<u64> {
+    if !path.starts_with("/") {
+        return .None
+    }
+    let best_idx: Option<u64> = .None
+    let best_depth: u64 = 0
+    let best_len: u64 = 0
+    for idx in 0..roots.len() {
+        if roots[idx] is .Some(root) {
+            if is_path_under(path, root) {
+                let depth = path_segments_count(root)
+                let len = root.len()
+                let better = if best_idx is .None {
+                    true
+                } else {
+                    depth > best_depth || (depth == best_depth && len >= best_len)
+                }
+                if better {
+                    best_idx = .Some(idx)
+                    best_depth = depth
+                    best_len = len
+                }
+            }
+        }
+    }
+    best_idx
+}
+
+/// Score every project for `event`, sorted by score descending (ties: id ascending).
+///
+/// Pure counterpart of [`infer_projects`] so scoring can be tested directly.
+pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
+    let payload = payload_of(event.payload_json)
+    let roots: Vec<Option<str>> = []
+    for p in projects {
+        if p.root_path is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed.len() > 0 {
+                roots.push(.Some(normalize_path(trimmed)))
+            } else {
+                roots.push(.None)
+            }
+        } else {
+            roots.push(.None)
+        }
+    }
+    let scores: Vec<f64> = []
+    for _ in 0..projects.len() {
+        scores.push(0.0)
+    }
+
+    // Source folder / cwd signal comes from the agent collectors only and is
+    // worth W_CWD once per event. OpenCode payloads repeat the same directory
+    // under `cwd`, `directory` and `project_dir`; award the weight once to the
+    // deepest matching project across those fields.
+    if event.source == "claude_code" || event.source == "opencode" {
+        let best: Option<(u64, u64)> = .None
+        for key in ["cwd", "directory", "project_dir"] {
+            if payload_str(payload, key) is .Some(raw) {
+                if deepest_project_for_path(raw, roots) is .Some(idx) {
+                    let depth = path_segments_count(raw)
+                    let better = if best is .Some(b) { depth > b.0 } else { true }
+                    if better {
+                        best = .Some((depth, idx))
+                    }
+                }
+            }
+        }
+        if best is .Some(pair) {
+            scores[pair.1] += W_CWD
+        }
+    }
+
+    // Git repo root (exact root match), plus remote URL as a reinforcing signal.
+    let repo_root_idx: Option<u64> = .None
+    if payload_str(payload, "repo_root") is .Some(raw) {
+        let repo_root = normalize_path(raw)
+        for idx in 0..roots.len() {
+            if roots[idx] is .Some(r) {
+                if r == repo_root {
+                    scores[idx] += W_GIT_ROOT
+                    repo_root_idx = .Some(idx)
+                    break
+                }
+            }
+        }
+    }
+    if repo_root_idx is .Some(idx) {
+        if payload_str(payload, "remote_url") is .Some(_) {
+            scores[idx] += W_GIT_REMOTE
+        }
+    }
+
+    // GitLab project path: the full `group/sub/project` path or its last
+    // segment matches a project name/alias after slugifying (case-insensitive).
+    // Awarded once per project even if several terms match.
+    if payload_str(payload, "project_path") is .Some(raw) {
+        let full_slug = slugify(raw)
+        let parts = raw.split("/")
+        let last_segment = ""
+        for i in 0..parts.len() {
+            let candidate = parts[parts.len() - 1 - i].trim()
+            if candidate.len() > 0 {
+                last_segment = own_text(candidate)
+                break
+            }
+        }
+        let last_slug = slugify(last_segment)
+        if full_slug.len() > 0 || last_slug.len() > 0 {
+            for idx in 0..projects.len() {
+                let project = projects[idx]
+                let matched = false
+                let name_slug = slugify(project.name)
+                if name_slug.len() > 0 && ((full_slug.len() > 0 && full_slug == name_slug) || (last_slug.len() > 0 && last_slug == name_slug)) {
+                    matched = true
+                }
+                if !matched {
+                    for a in project.aliases {
+                        let term_slug = slugify(a)
+                        if term_slug.len() > 0 && ((full_slug.len() > 0 && full_slug == term_slug) || (last_slug.len() > 0 && last_slug == term_slug)) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if matched {
+                    scores[idx] += W_GITLAB_PROJECT
+                }
+            }
+        }
+    }
+
+    // Edited / read file path: deepest project root containing it.
+    if payload_str(payload, "file_path") is .Some(raw) {
+        if deepest_project_for_path(raw, roots) is .Some(idx) {
+            scores[idx] += W_FILE_PATH
+        }
+    }
+
+    // Branch tokens matching a project alias/name.
+    let branches: Vec<str> = []
+    for key in ["git_branch", "branch"] {
+        if payload_str(payload, key) is .Some(b) {
+            branches.push(b)
+        }
+    }
+    if branches.len() > 0 {
+        for idx in 0..projects.len() {
+            let project = projects[idx]
+            let matched = false
+            for b in branches {
+                if branch_matches_term(project.name, b) {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                for a in project.aliases {
+                    for b in branches {
+                        if branch_matches_term(a, b) {
+                            matched = true
+                            break
+                        }
+                    }
+                    if matched {
+                        break
+                    }
+                }
+            }
+            if matched {
+                scores[idx] += W_BRANCH
+            }
+        }
+    }
+
+    // Title mentioning a project alias/name as a bounded word (>= 3 chars).
+    if event.title is .Some(title_raw) {
+        let title = title_raw.trim()
+        if title.len() > 0 {
+            for idx in 0..projects.len() {
+                let project = projects[idx]
+                let matched = false
+                let name_term = project.name.trim()
+                if std.text.char_count(name_term) >= 3 && contains_bounded(title, name_term) {
+                    matched = true
+                }
+                if !matched {
+                    for a in project.aliases {
+                        let term = a.trim()
+                        if std.text.char_count(term) >= 3 && contains_bounded(title, term) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if matched {
+                    scores[idx] += W_TITLE
+                }
+            }
+        }
+    }
+
+    // Hooks (not emitted by any collector yet): search query and doc domain.
+    if payload_str(payload, "search_query") is .Some(query) {
+        for idx in 0..projects.len() {
+            let project = projects[idx]
+            let matched = false
+            let name_term = project.name.trim()
+            if std.text.char_count(name_term) >= 3 && contains_bounded(query, name_term) {
+                matched = true
+            }
+            if !matched {
+                for a in project.aliases {
+                    let term = a.trim()
+                    if std.text.char_count(term) >= 3 && contains_bounded(query, term) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if matched {
+                scores[idx] += W_SEARCH_QUERY
+            }
+        }
+    }
+    if payload_str(payload, "domain") is .Some(domain) {
+        for idx in 0..projects.len() {
+            if domain_matches_project(projects[idx], domain) {
+                scores[idx] += W_DOMAIN
+            }
+        }
+    }
+
+    let scored: Vec<(str, f64)> = []
+    for idx in 0..projects.len() {
+        scored.push((projects[idx].id.clone(), scores[idx]))
+    }
+    scored.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else {
+            std.text.cmp(a.0, b.0)
+        }
+    }
+    scored
+}
+
+/// Assign each event to its most likely project.
+///
+/// Returns `(event_id, project_id, confidence)` in input order. Events below
+/// [`ASSIGN_THRESHOLD`] get `project_id = None` and `confidence = 0.0`.
+pub fn infer_projects(mut events: Vec<Event>) -> Vec<(str, Option<str>, f64)>
+needs { sql.Db }
+fails { sql.Error } {
+    let projects = db_list_projects()?
+    let results: Vec<(str, Option<str>, f64)> = []
+    for i in 0..events.len() {
+        let project_id: Option<str> = .None
+        let conf: f64 = 0.0
+        if projects.len() > 0 {
+            let scored = score_event(events[i], projects)
+            let top = if scored.len() > 0 { scored[0].1 } else { 0.0 }
+            let runner_up = if scored.len() > 1 { scored[1].1 } else { 0.0 }
+            let c = confidence(top, runner_up)
+            if top > 0.0 && c >= ASSIGN_THRESHOLD {
+                project_id = .Some(scored[0].0.clone())
+                conf = c
+            }
+        }
+        events[i].project_id = project_id.clone()
+        events[i].confidence = conf
+        db_update_event_project(events[i].id, project_id, conf)?
+        results.push((events[i].id.clone(), project_id, conf))
+    }
+    results
+}

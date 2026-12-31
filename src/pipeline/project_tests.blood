@@ -1,0 +1,1154 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Fixtures / helpers
+// ---------------------------------------------------------------------------
+
+priv fn make_event(
+    id: str,
+    source: str,
+    kind: str,
+    title: Option<str>,
+    payload_json: str,
+) -> Event needs { std.sys.Clock } {
+    Event {
+        id: own_text(id)
+        source: own_text(source)
+        kind: own_text(kind)
+        started_at: "2026-12-25T01:00:00Z"
+        ended_at: .None
+        project_id: .None
+        title: title.clone()
+        payload_json: own_text(payload_json)
+        confidence: 0.0
+        created_at: now_rfc3339()
+    }
+}
+
+priv fn cfg_without_scan() -> Config {
+    let cfg = Config.new()
+    cfg.collectors.git.enabled = false
+    let roots: Vec<str> = []
+    cfg.collectors.git.scan_roots = roots
+    cfg
+}
+
+priv fn project_at(
+    id: str,
+    name: str,
+    root: str,
+    aliases: [str],
+) -> Project needs { std.sys.Clock } {
+    let xs: Vec<str> = []
+    for a in aliases {
+        xs.push(own_text(a))
+    }
+    Project {
+        id: own_text(id)
+        name: own_text(name)
+        root_path: .Some(own_text(root))
+        aliases: xs
+        created_at: now_rfc3339()
+    }
+}
+
+priv fn roots_of(projects: [Project]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in projects {
+        if p.root_path is .Some(r) {
+            out.push(own_text(r))
+        }
+    }
+    out
+}
+
+priv fn opt_str_eq(got: Option<str>, want: str) -> bool {
+    if got is .Some(v) {
+        return v == want
+    }
+    false
+}
+
+priv fn abs_diff(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn proj_has_alias(p: Project, alias: str) -> bool {
+    for a in p.aliases {
+        if a == alias {
+            return true
+        }
+    }
+    false
+}
+
+priv fn touch_git(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, ".git"))?
+}
+
+priv fn write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(path, content)?
+}
+
+priv fn opencode_event(
+    id: str,
+    session_id: Option<str>,
+    project_id: Option<str>,
+) -> Event needs { std.sys.Clock } {
+    let payload_json = if session_id is .Some(sid) {
+        "{\"session_id\":\"$sid\"}"
+    } else {
+        "{}"
+    }
+    let conf = if project_id is .Some(_) { 1.0 } else { 0.0 }
+    Event {
+        id: own_text(id)
+        source: "opencode"
+        kind: "assistant_text"
+        started_at: "2026-12-25T01:00:00Z"
+        ended_at: .None
+        project_id: project_id.clone()
+        title: .Some("text")
+        payload_json: payload_json
+        confidence: conf
+        created_at: now_rfc3339()
+    }
+}
+
+priv fn seed_opencode_db(events: [Event]) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = db_upsert_events(events)?
+}
+
+priv fn expect_score(scored: Vec<(str, f64)>, idx: u64, id: str, score: f64) {
+    assert scored[idx].0 == id
+    assert abs_diff(scored[idx].1, score) < 1e-12
+}
+
+// ----------------------------------------------------------- seed_projects
+
+test "seeds_git_repo_root_from_nested_cwd_and_file" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-seed-nested")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let repo = std.path.join(base, "repo")
+        touch_git(repo)?
+        let deep = std.path.join(std.path.join(repo, "src"), "deep")
+        std.sys.Fs.make_dir_all(deep)?
+        let file = std.path.join(deep, "main.rs")
+        write_file(file, "fn main() {}")?
+
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("hi"),
+            "{\"cwd\":\"${deep}\",\"file_path\":\"${file}\",\"directory\":\"${deep}\",\"project_dir\":\"${repo}\"}",
+        )
+        let events: Vec<Event> = [ev]
+        let projects = seed_projects(events, cfg_without_scan())?
+        assert projects.len() == 1
+        let expected_root = normalize_path(repo)
+        assert opt_str_eq(projects[0].root_path, expected_root)
+        assert projects[0].name == "repo"
+        assert projects[0].id.starts_with("proj_")
+        let roots = roots_of(projects)
+        for r in roots {
+            assert !r.ends_with("/src")
+            assert !r.ends_with("/deep")
+        }
+    }
+}
+
+test "seeds_repos_from_git_scan_roots_without_events" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-seed-scan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let scan = std.path.join(base, "code")
+        let alpha = std.path.join(scan, "alpha")
+        let beta = std.path.join(std.path.join(scan, "group"), "beta")
+        touch_git(alpha)?
+        touch_git(beta)?
+
+        let cfg = cfg_without_scan()
+        cfg.collectors.git.enabled = true
+        let scan_roots: Vec<str> = [own_text(scan)]
+        cfg.collectors.git.scan_roots = scan_roots
+
+        let events: Vec<Event> = []
+        let projects = seed_projects(events, cfg)?
+        let roots = roots_of(projects)
+        assert roots.len() == 2
+        assert roots.contains(normalize_path(alpha))
+        assert roots.contains(normalize_path(beta))
+        for r in roots {
+            assert !r.ends_with("/group")
+        }
+    }
+}
+
+test "does_not_seed_parent_folder_holding_repos" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-seed-parent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let parent = std.path.join(base, "projects")
+        let alpha = std.path.join(parent, "alpha")
+        let beta = std.path.join(parent, "beta")
+        touch_git(alpha)?
+        touch_git(beta)?
+
+        let cfg = cfg_without_scan()
+        cfg.collectors.git.enabled = true
+        let scan_roots: Vec<str> = [own_text(parent)]
+        cfg.collectors.git.scan_roots = scan_roots
+
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"${parent}\"}",
+        )
+        let events: Vec<Event> = [ev]
+        let projects = seed_projects(events, cfg)?
+        let roots = roots_of(projects)
+        assert roots.len() == 2
+        assert roots.contains(normalize_path(alpha))
+        assert roots.contains(normalize_path(beta))
+        assert !roots.contains(normalize_path(parent))
+    }
+}
+
+test "does_not_seed_home_or_filesystem_root" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let home = home_dir()
+        let events: Vec<Event> = [
+            make_event(
+                "evt_home",
+                "claude_code",
+                "prompt",
+                .None,
+                "{\"cwd\":\"${home}\"}",
+            ),
+            make_event(
+                "evt_root",
+                "claude_code",
+                "prompt",
+                .None,
+                "{\"cwd\":\"/\"}",
+            ),
+        ]
+        let projects = seed_projects(events, cfg_without_scan())?
+        assert projects.len() == 0
+    }
+}
+
+test "seeds_plain_non_git_project_folder_without_children" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-plain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let plain = std.path.join(base, "plain")
+        let src = std.path.join(plain, "src")
+        std.sys.Fs.make_dir_all(src)?
+        let file = std.path.join(src, "main.rs")
+        write_file(file, "fn main() {}")?
+
+        let ev = make_event(
+            "evt_1",
+            "opencode",
+            "file_read",
+            .None,
+            "{\"cwd\":\"${plain}\",\"directory\":\"${plain}\",\"file_path\":\"${file}\"}",
+        )
+        let events: Vec<Event> = [ev]
+        let projects = seed_projects(events, cfg_without_scan())?
+        assert projects.len() == 1
+        assert opt_str_eq(projects[0].root_path, normalize_path(plain))
+        assert projects[0].name == "plain"
+    }
+}
+
+test "ignores_relative_and_missing_candidates" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"relative/path\",\"file_path\":\"/definitely/not/here/file.rs\"}",
+        )
+        let events: Vec<Event> = [ev]
+        let projects = seed_projects(events, cfg_without_scan())?
+        assert projects.len() == 0
+    }
+}
+
+test "reseed_preserves_renamed_project_and_aliases" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-reseed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let repo = std.path.join(base, "repo")
+        touch_git(repo)?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"${repo}\"}",
+        )
+        let first_events: Vec<Event> = [ev.clone()]
+        let first = seed_projects(first_events, cfg_without_scan())?
+        assert first.len() == 1
+        let _ = db_rename_project(first[0].id, "Recap Tool")?
+        let _ = db_add_alias(first[0].id, "recap-cli")?
+
+        let again_events: Vec<Event> = [ev]
+        let again = seed_projects(again_events, cfg_without_scan())?
+        assert again.len() == 1
+        assert again[0].id == first[0].id
+        assert again[0].name == "Recap Tool"
+        assert proj_has_alias(again[0], "recap-cli")
+        assert opt_str_eq(again[0].root_path, normalize_path(repo))
+    }
+}
+
+test "seeded_projects_have_parseable_timestamps" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        db_migrate()?
+        let tmp = std.r#test.TempDir.with_prefix("proj-ts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let repo = std.path.join(base, "repo")
+        touch_git(repo)?
+        let ev = make_event(
+            "evt_1",
+            "git",
+            "git_commit",
+            .None,
+            "{\"repo_root\":\"${repo}\"}",
+        )
+        let events: Vec<Event> = [ev]
+        let projects = seed_projects(events, cfg_without_scan())?
+        assert projects.len() == 1
+        assert parse_rfc3339(projects[0].created_at).is_some()
+    }
+}
+
+// --------------------------------------------------- git_roots_of_projects
+
+test "git_roots_of_projects_keeps_only_existing_git_repos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("proj-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let repo = std.path.join(base, "repo")
+        touch_git(repo)?
+        let plain = std.path.join(base, "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        let missing = std.path.join(base, "missing")
+        let projects: Vec<Project> = [
+            project_at("p1", "repo", repo, []),
+            project_at("p2", "plain", plain, []),
+            project_at("p3", "missing", missing, []),
+            project_at("p4", "dup", repo, []),
+            project_at("p5", "none", "", []),
+        ]
+        let roots = git_roots_of_projects(projects)
+        assert roots.len() == 1
+        assert roots[0] == normalize_path(repo)
+    }
+}
+
+// ---------------------------------------------------------------- confidence
+
+test "confidence_helper_cases" {
+    assert confidence(0.0, 0.0) == 0.0
+    assert confidence(0.0, 5.0) == 0.0
+    assert confidence(-1.0, 2.0) == 0.0
+    assert confidence(5.0, 0.0) == 1.0
+    assert confidence(5.0, -1.0) == 1.0
+    assert abs_diff(confidence(5.0, 4.0), 5.0 / 9.0) < 1e-12
+    assert confidence(5.0, 5.0) == 0.5
+    assert abs_diff(confidence(3.0, 2.0), ASSIGN_THRESHOLD) < 1e-12
+}
+
+// -------------------------------------------------------------- score_event
+
+test "scores_cwd_and_file_for_the_same_project" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "file_read",
+            .None,
+            "{\"cwd\":\"/work/alpha/src\",\"file_path\":\"/work/alpha/src/main.rs\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_a", W_CWD + W_FILE_PATH)
+    }
+}
+
+test "nested_roots_only_deepest_project_scores" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [
+            project_at("proj_parent", "work", "/work", []),
+            project_at("proj_child", "child", "/work/child", []),
+        ]
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "file_write",
+            .None,
+            "{\"cwd\":\"/work/child/src\",\"file_path\":\"/work/child/src/lib.rs\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 2
+        expect_score(scored, 0, "proj_child", 9.0)
+        expect_score(scored, 1, "proj_parent", 0.0)
+    }
+}
+
+test "git_commit_scores_repo_root_and_remote" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
+        let ev = make_event(
+            "evt_1",
+            "git",
+            "git_commit",
+            .Some("Fix retry loop"),
+            "{\"repo_root\":\"/work/alpha/\",\"remote_url\":\"git@github.com:acme/alpha.git\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_a", W_GIT_ROOT + W_GIT_REMOTE)
+    }
+}
+
+test "opencode_repeated_directory_fields_score_cwd_once" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [
+            project_at("proj_a", "alpha", "/work/alpha", []),
+            project_at("proj_b", "beta", "/work/beta", []),
+        ]
+        let ev = make_event(
+            "evt_1",
+            "opencode",
+            "prompt",
+            .Some("unrelated title"),
+            "{\"cwd\":\"/work/alpha/src\",\"directory\":\"/work/alpha/src\",\"project_dir\":\"/work/alpha\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 2
+        expect_score(scored, 0, "proj_a", W_CWD)
+        expect_score(scored, 1, "proj_b", 0.0)
+    }
+}
+
+test "git_events_ignore_cwd_signal" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
+        let ev = make_event(
+            "evt_1",
+            "git",
+            "git_status",
+            .None,
+            "{\"cwd\":\"/work/alpha/src\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_a", 0.0)
+    }
+}
+
+test "branch_and_title_alias_match_once_per_project" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at(
+            "proj_bill",
+            "Billing API",
+            "/work/billing",
+            ["billing-api", "acme"],
+        )]
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("Fix billing-api retry loop"),
+            "{\"git_branch\":\"feature/billing-api-v2\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_bill", W_BRANCH + W_TITLE)
+    }
+}
+
+test "branch_token_match_by_alias_and_separators" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_go", "go", "/work/go", [])]
+        for branch in ["fix/go-cleanup", "go_rewrite", "release/go.1", "refs/go"] {
+            let ev = make_event(
+                "evt_1",
+                "claude_code",
+                "prompt",
+                .None,
+                "{\"branch\":\"$branch\"}",
+            )
+            let scored = score_event(ev, projects)
+            assert scored.len() == 1
+            expect_score(scored, 0, "proj_go", W_BRANCH)
+        }
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"git_branch\":\"feature/gone\"}",
+        )
+        let scored = score_event(ev, projects)
+        expect_score(scored, 0, "proj_go", 0.0)
+    }
+}
+
+test "title_alias_requires_boundaries_and_min_length" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [
+            project_at("proj_a", "alpha", "/work/alpha", []),
+            project_at("proj_b", "go", "/work/go", []),
+        ]
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("alphabet soup and golang"),
+            "{}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 2
+        expect_score(scored, 0, "proj_a", 0.0)
+        expect_score(scored, 1, "proj_b", 0.0)
+
+        let ev = make_event(
+            "evt_2",
+            "claude_code",
+            "prompt",
+            .Some("Update alpha and go"),
+            "{}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 2
+        expect_score(scored, 0, "proj_a", W_TITLE)
+        expect_score(scored, 1, "proj_b", 0.0)
+    }
+}
+
+test "search_query_and_domain_hooks_score" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at(
+            "proj_a",
+            "Billing API",
+            "/work/billing",
+            ["billing-api"],
+        )]
+        let ev = make_event(
+            "evt_1",
+            "chrome",
+            "search",
+            .None,
+            "{\"search_query\":\"billing-api timeout\",\"domain\":\"billing-api\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_a", W_SEARCH_QUERY + W_DOMAIN)
+    }
+}
+
+test "relative_and_unmatched_paths_score_zero" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"relative/alpha\",\"file_path\":\"/elsewhere/alpha/src/main.rs\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_a", 0.0)
+    }
+}
+
+// -------------------------------------------------------- gitlab project_path
+
+test "gitlab_project_path_matches_last_segment" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            .Some("pushed to main"),
+            "{\"project_path\":\"royhananwar/ledgerly\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", W_GITLAB_PROJECT)
+    }
+}
+
+test "gitlab_project_path_full_alias_match" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at(
+            "proj_b",
+            "Billing API",
+            "/work/billing",
+            ["acme/billing"],
+        )]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_other",
+            .Some("pushed to main"),
+            "{\"project_path\":\"acme/billing\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_b", W_GITLAB_PROJECT)
+    }
+}
+
+test "gitlab_project_path_subgroup_matches_last_segment" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            .Some("pushed to main"),
+            "{\"project_path\":\"group/sub/ledgerly\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", W_GITLAB_PROJECT)
+    }
+}
+
+test "gitlab_project_path_match_is_case_insensitive" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "Ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            .Some("pushed to main"),
+            "{\"project_path\":\"royhananwar/ledgerly\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", W_GITLAB_PROJECT)
+    }
+}
+
+test "gitlab_project_path_unknown_scores_zero" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            .Some("pushed to main"),
+            "{\"project_path\":\"royhananwar/unrelated\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", 0.0)
+    }
+}
+
+test "gitlab_push_title_and_project_path_both_score" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_push",
+            .Some("pushed to royhananwar/ledgerly:main"),
+            "{\"project_path\":\"royhananwar/ledgerly\"}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", W_GITLAB_PROJECT + W_TITLE)
+    }
+}
+
+test "gitlab_event_without_project_path_scores_zero" {
+    provide { std.sys.Clock.Fixed } {
+        let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
+        let ev = make_event(
+            "evt_1",
+            "gitlab",
+            "gitlab_other",
+            .Some("closed something"),
+            "{}",
+        )
+        let scored = score_event(ev, projects)
+        assert scored.len() == 1
+        expect_score(scored, 0, "proj_l", 0.0)
+    }
+}
+
+// ------------------------------------------------------------ infer_projects
+
+test "no_projects_leaves_every_event_unassigned_and_clears_db" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let ev0 = make_event("evt_1", "claude_code", "prompt", .None, "{}")
+        ev0.project_id = .Some("proj_old")
+        ev0.confidence = 0.9
+        db_upsert_event(ev0)?
+
+        let events: Vec<Event> = [ev0]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert out[0].0 == "evt_1"
+        assert out[0].1.is_none()
+        assert out[0].2 == 0.0
+        assert events[0].project_id.is_none()
+        assert events[0].confidence == 0.0
+        let row = db_get_event("evt_1")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert r.project_id.is_none()
+            assert r.confidence == 0.0
+        }
+    }
+}
+
+test "cwd_and_file_assign_project_and_persist" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "file_read",
+            .None,
+            "{\"cwd\":\"/work/alpha/src\",\"file_path\":\"/work/alpha/src/main.rs\"}",
+        )
+        db_upsert_event(ev)?
+
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert out[0].0 == "evt_1"
+        assert opt_str_eq(out[0].1, a.id)
+        assert out[0].2 == 1.0
+        assert opt_str_eq(events[0].project_id, a.id)
+        assert events[0].confidence == 1.0
+        let row = db_get_event("evt_1")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert opt_str_eq(r.project_id, a.id)
+            assert r.confidence == 1.0
+        }
+    }
+}
+
+test "nested_roots_choose_deepest_project" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/work", "work")?
+        let child = db_upsert_project_by_root("/work/child", "child")?
+        let events: Vec<Event> = [make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"/work/child/src\",\"file_path\":\"/work/child/src/lib.rs\"}",
+        )]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert opt_str_eq(out[0].1, child.id)
+        assert out[0].2 == 1.0
+    }
+}
+
+test "git_commit_repo_root_assigns_project" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let ev = make_event(
+            "evt_1",
+            "git",
+            "git_commit",
+            .Some("Fix retry loop"),
+            "{\"repo_root\":\"/work/alpha\",\"remote_url\":\"git@github.com:acme/alpha.git\"}",
+        )
+        db_upsert_event(ev)?
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert opt_str_eq(out[0].1, a.id)
+        assert out[0].2 == 1.0
+        let row = db_get_event("evt_1")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert opt_str_eq(r.project_id, a.id)
+            assert r.confidence == 1.0
+        }
+    }
+}
+
+test "branch_and_title_assign_via_aliases" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let p = db_upsert_project_by_root("/work/billing", "billing-api")?
+        let renamed = db_rename_project(p.id, "Billing API")?
+        assert proj_has_alias(renamed, "billing-api")
+
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("Fix billing-api retry loop"),
+            "{\"git_branch\":\"feature/billing-api-v2\"}",
+        )
+        db_upsert_event(ev)?
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert opt_str_eq(out[0].1, p.id)
+        assert out[0].2 == 1.0
+        assert abs_diff(events[0].confidence, 1.0) < 1e-12
+    }
+}
+
+test "conflicting_signals_below_threshold_stay_unassigned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let _ = db_upsert_project_by_root("/work/beta", "beta")?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"cwd\":\"/work/alpha/src\",\"file_path\":\"/work/beta/src/main.rs\"}",
+        )
+        db_upsert_event(ev)?
+
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert out[0].0 == "evt_1"
+        assert out[0].1.is_none()
+        assert out[0].2 == 0.0
+        assert events[0].project_id.is_none()
+        assert events[0].confidence == 0.0
+        let row = db_get_event("evt_1")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert r.project_id.is_none()
+            assert r.confidence == 0.0
+        }
+    }
+}
+
+test "confidence_exactly_at_threshold_assigns_top_project" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let _ = db_upsert_project_by_root("/work/beta", "beta")?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .None,
+            "{\"git_branch\":\"feature/alpha-thing\",\"search_query\":\"beta docs\"}",
+        )
+        db_upsert_event(ev)?
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert opt_str_eq(out[0].1, a.id)
+        assert abs_diff(out[0].2, ASSIGN_THRESHOLD) < 1e-12
+    }
+}
+
+test "equal_scores_tie_and_are_unassigned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let _ = db_upsert_project_by_root("/work/beta", "beta")?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("Compare alpha and beta"),
+            "{}",
+        )
+        db_upsert_event(ev)?
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert out[0].0 == "evt_1"
+        assert out[0].1.is_none()
+        assert out[0].2 == 0.0
+    }
+}
+
+test "no_signals_stay_unassigned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let ev = make_event(
+            "evt_1",
+            "claude_code",
+            "prompt",
+            .Some("unrelated words"),
+            "{\"cwd\":\"/some/other/place\"}",
+        )
+        db_upsert_event(ev)?
+        let events: Vec<Event> = [ev]
+        let out = infer_projects(mut events)?
+        assert out.len() == 1
+        assert out[0].0 == "evt_1"
+        assert out[0].1.is_none()
+        assert out[0].2 == 0.0
+        let row = db_get_event("evt_1")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert r.project_id.is_none()
+            assert r.confidence == 0.0
+        }
+    }
+}
+
+test "results_preserve_input_order_for_mixed_events" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let events: Vec<Event> = [
+            make_event("evt_a", "claude_code", "prompt", .None, "{}"),
+            make_event(
+                "evt_b",
+                "claude_code",
+                "prompt",
+                .None,
+                "{\"cwd\":\"/work/alpha\"}",
+            ),
+            make_event("evt_c", "git", "git_commit", .None, "{}"),
+        ]
+        let out = infer_projects(mut events)?
+        assert out.len() == 3
+        assert out[0].0 == "evt_a"
+        assert out[0].1.is_none()
+        assert out[0].2 == 0.0
+        assert out[1].0 == "evt_b"
+        assert opt_str_eq(out[1].1, a.id)
+        assert out[1].2 == 1.0
+        assert out[2].0 == "evt_c"
+        assert out[2].1.is_none()
+        assert out[2].2 == 0.0
+    }
+}
+
+// ------------------------------------------------- inherit_session_projects
+
+test "inherit_assigns_ambient_gap_and_persists" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let events: Vec<Event> = [
+            opencode_event("evt_assigned", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_gap", .Some("s1"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 1
+        assert opt_str_eq(events[0].project_id, a.id)
+        assert events[0].confidence == 1.0
+        assert opt_str_eq(events[1].project_id, a.id)
+        assert events[1].confidence == 0.6
+
+        let row = db_get_event("evt_gap")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert opt_str_eq(r.project_id, a.id)
+            assert r.confidence == 0.6
+        }
+    }
+}
+
+test "inherit_leaves_already_assigned_events_untouched" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let b = db_upsert_project_by_root("/work/beta", "beta")?
+        let events: Vec<Event> = [
+            opencode_event("evt_a1", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_a2", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_b1", .Some("s1"), .Some(b.id.clone())),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 0
+        assert opt_str_eq(events[0].project_id, a.id)
+        assert events[0].confidence == 1.0
+        assert opt_str_eq(events[2].project_id, b.id)
+        assert events[2].confidence == 1.0
+    }
+}
+
+test "inherit_tie_leaves_gaps_unassigned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let b = db_upsert_project_by_root("/work/beta", "beta")?
+        let events: Vec<Event> = [
+            opencode_event("evt_a1", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_a2", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_b1", .Some("s1"), .Some(b.id.clone())),
+            opencode_event("evt_b2", .Some("s1"), .Some(b.id.clone())),
+            opencode_event("evt_gap", .Some("s1"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 0
+        assert events[4].project_id.is_none()
+        assert events[4].confidence == 0.0
+        let row = db_get_event("evt_gap")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert r.project_id.is_none()
+        }
+    }
+}
+
+test "inherit_two_to_one_majority_wins" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let b = db_upsert_project_by_root("/work/beta", "beta")?
+        let events: Vec<Event> = [
+            opencode_event("evt_a1", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_a2", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_b1", .Some("s1"), .Some(b.id.clone())),
+            opencode_event("evt_gap", .Some("s1"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 1
+        assert opt_str_eq(events[3].project_id, a.id)
+        assert events[3].confidence == 0.6
+        let row = db_get_event("evt_gap")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert opt_str_eq(r.project_id, a.id)
+            assert r.confidence == 0.6
+        }
+    }
+}
+
+test "inherit_single_assigned_event_is_a_majority" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let events: Vec<Event> = [
+            opencode_event("evt_assigned", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_gap", .Some("s1"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 1
+        assert opt_str_eq(events[1].project_id, a.id)
+        assert events[1].confidence == 0.6
+        let row = db_get_event("evt_gap")?
+        assert row is .Some
+        if row is .Some(r) {
+            assert opt_str_eq(r.project_id, a.id)
+            assert r.confidence == 0.6
+        }
+    }
+}
+
+test "inherit_no_assigned_events_changes_nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let events: Vec<Event> = [
+            opencode_event("evt_1", .Some("s1"), .None),
+            opencode_event("evt_2", .Some("s1"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 0
+        for e in events {
+            assert e.project_id.is_none()
+        }
+    }
+}
+
+test "inherit_ignores_non_opencode_and_missing_session_ids" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let claude_assigned = opencode_event("evt_c_assigned", .Some("s1"), .Some(a.id.clone()))
+        claude_assigned.source = "claude_code"
+        let claude_gap = opencode_event("evt_c_gap", .Some("s1"), .None)
+        claude_gap.source = "claude_code"
+        let events: Vec<Event> = [
+            claude_assigned,
+            claude_gap,
+            opencode_event("evt_no_session_assigned", .None, .Some(a.id.clone())),
+            opencode_event("evt_no_session_gap", .None, .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 0
+        assert events[1].project_id.is_none()
+        assert events[3].project_id.is_none()
+    }
+}
+
+test "inherit_groups_by_native_session_id_across_events" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        let b = db_upsert_project_by_root("/work/beta", "beta")?
+        let events: Vec<Event> = [
+            opencode_event("evt_s1_a", .Some("s1"), .Some(a.id.clone())),
+            opencode_event("evt_s2_b", .Some("s2"), .Some(b.id.clone())),
+            opencode_event("evt_s1_gap", .Some("s1"), .None),
+            opencode_event("evt_s2_gap", .Some("s2"), .None),
+        ]
+        seed_opencode_db(events)?
+
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 2
+        assert opt_str_eq(events[2].project_id, a.id)
+        assert opt_str_eq(events[3].project_id, b.id)
+    }
+}
