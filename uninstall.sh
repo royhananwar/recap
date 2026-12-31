@@ -21,7 +21,8 @@ Removes the recap binary from the install directory.
 Options:
   -p, --prefix DIR   Install directory that holds the recap binary
                      (default: \$RECAP_INSTALL_DIR or ~/.local/bin)
-      --purge        Also delete ~/.config/recap and ~/.local/share/recap
+      --purge        Also delete the recap config and data directories
+                     (~/.config/recap, ~/.local/share/recap; XDG paths on Linux)
   -h, --help         Show this help
 EOF
 }
@@ -73,9 +74,17 @@ else
   echo "Not installed at: $BIN_DEST (nothing to remove)"
 fi
 
+if [ "$(uname -s)" = "Linux" ]; then
+  DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/recap"
+  DEFAULT_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/recap"
+else
+  DEFAULT_CONFIG_DIR="$HOME/.config/recap"
+  DEFAULT_DATA_DIR="$HOME/.local/share/recap"
+fi
+CONFIG_DIR="${RECAP_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
+DATA_DIR="${RECAP_DATA_DIR:-$DEFAULT_DATA_DIR}"
+
 if [ "$PURGE" -eq 1 ]; then
-  CONFIG_DIR="${RECAP_CONFIG_DIR:-$HOME/.config/recap}"
-  DATA_DIR="${RECAP_DATA_DIR:-$HOME/.local/share/recap}"
   for dir in "$CONFIG_DIR" "$DATA_DIR"; do
     case "$dir" in
       ""|"/"|"$HOME")
@@ -88,7 +97,7 @@ if [ "$PURGE" -eq 1 ]; then
       echo "Purged: $dir"
     fi
   done
-elif [ -d "$HOME/.config/recap" ] || [ -d "$HOME/.local/share/recap" ]; then
-  echo "Kept config (~/.config/recap) and collected data (~/.local/share/recap)."
+elif [ -d "$CONFIG_DIR" ] || [ -d "$DATA_DIR" ]; then
+  echo "Kept config ($CONFIG_DIR) and collected data ($DATA_DIR)."
   echo "Use --purge to delete them as well."
 fi

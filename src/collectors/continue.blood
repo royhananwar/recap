@@ -778,3 +778,7 @@ priv fn ct_process_item(item: std.json.Value, message: std.json.Value, ctx: CtCt
         }
     }
 }
+
+pub fn continue_store_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    ct_root(cfg)
+}

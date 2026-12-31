@@ -222,6 +222,14 @@ priv fn zd_db_path(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
         if zd_is_dir(expanded) { return std.path.join(expanded, "threads.db") }
         return std.path.join(expanded, "threads.db")
     }
+    if std.os.linux() {
+        let home = recap.home_dir()
+        let native = std.path.join(home, ".local/share/zed/threads/threads.db")
+        if zd_is_file(native) { return native }
+        let flatpak = std.path.join(home, ".var/app/dev.zed.Zed/data/zed/threads/threads.db")
+        if zd_is_file(flatpak) { return flatpak }
+        return native
+    }
     std.path.join(recap.home_dir(), "Library/Application Support/Zed/threads/threads.db")
 }
 
@@ -875,4 +883,8 @@ priv fn zd_process_legacy_message(role_raw: str, msg: std.json.Value, ctx: ZdCtx
         let owned = results.to_owned()
         zd_process_tool_results(mut st, ctx, owned, result_base)
     }
+}
+
+pub fn zed_store_path(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    zd_db_path(cfg)
 }

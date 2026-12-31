@@ -734,3 +734,7 @@ priv fn cln_emit_error(
     let title = if ttl.len() == 0 { "Tool error".clone() } else { ttl }
     cln_push_event(mut st, task_id, cwd, file, item_key, block_idx, "tool_error", ts, title, b.finish().encode())
 }
+
+pub fn cline_store_dirs(cfg: AgentConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    cln_resolve_roots(cfg).task_dirs
+}

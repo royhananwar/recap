@@ -455,3 +455,7 @@ priv fn aider_sort_events(mut events: Vec<Event>) {
         else { std.Ordering.Equal }
     }
 }
+
+pub fn aider_store_file(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    aider_resolve_paths(cfg).chat
+}

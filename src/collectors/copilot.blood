@@ -664,3 +664,7 @@ priv fn cp_emit_error(
     let title = if t.len() == 0 { "Tool error".clone() } else { t }
     cp_push_event(mut st, meta, item_key, block_idx, "tool_error", ts, title, b.finish().encode())
 }
+
+pub fn copilot_store_root(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    cp_resolve_root(cfg)
+}

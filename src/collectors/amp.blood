@@ -737,3 +737,7 @@ priv fn am_process_message(
         }
     }
 }
+
+pub fn amp_store_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    am_root(cfg)
+}

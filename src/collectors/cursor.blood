@@ -844,3 +844,12 @@ priv fn cur_sort_events(mut events: Vec<Event>) {
         i += 1
     }
 }
+
+pub fn cursor_store_path(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    let home = recap.home_dir()
+    let mac = std.path.join(home, "Library/Application Support/Cursor/User")
+    let linux = std.path.join(home, ".config/Cursor/User")
+    let legacy = std.path.join(home, ".cursor")
+    if cur_is_dir(mac) { mac } else if cur_is_dir(linux) { linux } else if cur_is_dir(legacy) { legacy } else { "" }
+}

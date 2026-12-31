@@ -628,3 +628,7 @@ priv fn gemini_sort_events(mut events: Vec<Event>) {
         else { std.Ordering.Equal }
     }
 }
+
+pub fn gemini_store_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    gemini_root(cfg)
+}

@@ -33,7 +33,7 @@ parity:
 	./scripts/parity.sh
 
 install:
-	./install.sh --prefix "$(INSTALL_DIR)"
+	./install.sh --from-source --prefix "$(INSTALL_DIR)"
 
 uninstall:
 	./uninstall.sh --prefix "$(INSTALL_DIR)" $(UNINSTALL_ARGS)

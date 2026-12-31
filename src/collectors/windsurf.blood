@@ -668,3 +668,8 @@ priv fn ws_sort_events(mut events: Vec<Event>) {
         i += 1
     }
 }
+
+pub fn windsurf_store_path(cfg: AgentConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    ws_user_dir(ws_default_root())
+}

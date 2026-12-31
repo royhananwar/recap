@@ -680,3 +680,7 @@ priv fn cd_process_assistant(content: std.json.Value, ctx: CdCtx, mut st: CdStat
         }
     }
 }
+
+pub fn claude_desktop_store_path(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    cd_root(cfg)
+}

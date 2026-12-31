@@ -543,3 +543,8 @@ priv fn stable_sort_events(mut events: Vec<Event>) {
         i += 1
     }
 }
+
+// Public store resolver shared by `doctor` and `setup`.
+pub fn claude_code_store_dir(cfg: ClaudeCodeConfig) -> str needs { std.sys.Env } {
+    claude_projects_root(cfg)
+}

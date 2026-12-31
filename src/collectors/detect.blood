@@ -1,0 +1,98 @@
+/// Local agent/IDE store detection shared by `recap setup` and `recap doctor`.
+///
+/// Every check calls the collector's own path resolver, so detection can never
+/// drift from what collection actually reads.
+namespace recap
+
+@derive(Eq, Show)
+pub struct AgentStoreInfo {
+    /// Config section suffix, e.g. "claude_code" -> [collectors.claude_code].
+    pub key: str
+    /// Human name shown in setup/doctor.
+    pub title: str
+    pub found: bool
+    pub paths: Vec<str>
+}
+
+priv fn detect_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    exists
+}
+
+priv fn detect_any_exists(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    for p in paths {
+        if p.len() > 0 && detect_path_exists(p.clone()) { return true }
+    }
+    false
+}
+
+priv fn detect_info(key: str, title: str, paths: Vec<str>) -> AgentStoreInfo needs { std.sys.Fs } {
+    let found = detect_any_exists(paths.clone())
+    AgentStoreInfo { key, title, found, paths }
+}
+
+/// Detect which local agent/IDE stores exist on this machine.
+pub fn detect_agent_stores(cfg: Config) -> Vec<AgentStoreInfo> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<AgentStoreInfo>()
+    let c = cfg.collectors
+
+    let claude = Vec.new<str>()
+    claude.push(recap.claude_code_store_dir(c.claude_code.clone()))
+    out.push(detect_info("claude_code", "Claude Code", claude))
+
+    let opencode = Vec.new<str>()
+    let oc_r = try { cfg.opencode_db_path()? } catch { _ => .Ok(.None) }
+    match oc_r {
+        .Ok(.Some(p)) => opencode.push(p)
+        _ => {}
+    }
+    out.push(detect_info("opencode", "OpenCode", opencode))
+
+    let copilot = Vec.new<str>()
+    copilot.push(recap.copilot_store_root(c.copilot.clone()))
+    out.push(detect_info("copilot", "GitHub Copilot CLI", copilot))
+
+    out.push(detect_info("copilot_chat", "VS Code Copilot Chat", recap.copilot_chat_store_dirs(c.copilot_chat.clone())))
+
+    let cursor = Vec.new<str>()
+    cursor.push(recap.cursor_store_path(c.cursor.clone()))
+    out.push(detect_info("cursor", "Cursor", cursor))
+
+    let windsurf = Vec.new<str>()
+    windsurf.push(recap.windsurf_store_path(c.windsurf.clone()))
+    out.push(detect_info("windsurf", "Windsurf", windsurf))
+
+    let desktop = Vec.new<str>()
+    if std.os.macos() {
+        desktop.push(recap.claude_desktop_store_path(c.claude_desktop.clone()))
+    }
+    out.push(detect_info("claude_desktop", "Claude Desktop", desktop))
+
+    let codex = Vec.new<str>()
+    codex.push(recap.codex_store_root(c.codex.clone()))
+    out.push(detect_info("codex", "Codex CLI", codex))
+
+    let gemini = Vec.new<str>()
+    gemini.push(recap.gemini_store_root(c.gemini.clone()))
+    out.push(detect_info("gemini", "Gemini CLI", gemini))
+
+    let aider = Vec.new<str>()
+    aider.push(recap.aider_store_file(c.aider.clone()))
+    out.push(detect_info("aider", "Aider", aider))
+
+    out.push(detect_info("cline", "Cline / Roo Code / Kilo Code", recap.cline_store_dirs(c.cline.clone())))
+
+    let cont = Vec.new<str>()
+    cont.push(recap.continue_store_root(c.continue_ai.clone()))
+    out.push(detect_info("continue", "Continue", cont))
+
+    let amp = Vec.new<str>()
+    amp.push(recap.amp_store_root(c.amp.clone()))
+    out.push(detect_info("amp", "Amp", amp))
+
+    let zed = Vec.new<str>()
+    zed.push(recap.zed_store_path(c.zed.clone()))
+    out.push(detect_info("zed", "Zed", zed))
+
+    out
+}

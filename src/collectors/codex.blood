@@ -748,3 +748,7 @@ priv fn codex_sort_events(mut events: Vec<Event>) {
         else { std.Ordering.Equal }
     }
 }
+
+pub fn codex_store_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    codex_base_root(cfg)
+}

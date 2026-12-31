@@ -914,3 +914,7 @@ priv fn cpc_emit_error(
     let title = if ttl.len() == 0 { "Tool error".clone() } else { ttl }
     cpc_push_event(mut st, session_id, cwd, file, request_id, block_idx, "tool_error", ts, title, b.finish().encode())
 }
+
+pub fn copilot_chat_store_dirs(cfg: AgentConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    cpc_resolve_roots(cfg).dirs
+}
