@@ -1,0 +1,533 @@
+namespace recap
+
+priv fn det_mk_event(id: str, kind: str, title: Option<str>, payload: str, project: Option<str>) -> recap.Event {
+    recap.Event {
+        id: id.clone()
+        source: "test"
+        kind: kind.clone()
+        started_at: "2026-12-25T09:00:00Z"
+        ended_at: .None
+        project_id: project.clone()
+        title: title.clone()
+        payload_json: payload.clone()
+        confidence: 0.0
+        created_at: "2026-12-25T09:00:00Z"
+    }
+}
+
+priv fn det_mk_session(id: str, project_id: Option<str>) -> recap.Session {
+    recap.Session {
+        id: id.clone()
+        started_at: "2026-12-25T09:00:00Z"
+        ended_at: "2026-12-25T10:00:00Z"
+        project_id: project_id.clone()
+        summary: .None
+        created_at: "2026-12-25T09:00:00Z"
+        event_ids: []
+    }
+}
+
+priv fn det_trim_ellipsis(s: str) -> str {
+    if s.ends_with("…") { own_text(s[..s.len() - 3]) } else { own_text(s) }
+}
+
+test "commit_led_summary" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Fix the login redirect bug"), "{}", .Some("proj_a")),
+        det_mk_event("evt_2", "file_write", .Some("/repo/src/login.rs"), "{\"file_path\":\"/repo/src/login.rs\"}", .Some("proj_a")),
+        det_mk_event("evt_3", "command", .Some("cargo test"), "{\"command\":\"cargo test\"}", .Some("proj_a")),
+        det_mk_event("evt_4", "git_commit", .Some("fix: login redirect"), "{}", .Some("proj_a")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("proj_a")), events, "recap")
+
+    assert s.goal == "Fix the login redirect bug"
+    assert s.outcome == "Committed 1: fix: login redirect"
+    assert s.project == "recap"
+    assert s.files_touched.len() == 1 && s.files_touched[0] == "/repo/src/login.rs"
+    assert s.commands_run.len() == 1 && s.commands_run[0] == "cargo test"
+    assert s.open_questions.len() == 0
+    assert s.blockers.len() == 0
+    assert s.confidence == 1.0
+}
+
+test "commit_goal_fallback_and_multiple_subjects" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "git_commit", .Some("feat: one"), "{}", .None),
+        det_mk_event("evt_2", "git_commit", .Some("feat: two"), "{}", .None),
+        det_mk_event("evt_3", "git_commit", .Some("feat: three"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .None), events, "proj")
+    assert s.goal == "feat: one"
+    assert s.outcome == "Committed 3: feat: one; feat: two; feat: three"
+    assert (s.confidence - 1.0 / 3.0).abs() < 1e-9
+}
+
+test "assistant_led_summary" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Refactor parser"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("first thought"), "{}", .Some("p")),
+        det_mk_event("evt_3", "assistant_text", .Some("Refactored the parser\nand added tests"), "{\"text\":\"Refactored the parser\\nand added tests\"}", .Some("p")),
+        det_mk_event("evt_4", "file_write", .Some("/repo/src/parser.rs"), "{\"file_path\":\"/repo/src/parser.rs\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Refactor parser"
+    assert s.outcome == "Refactored the parser"
+    assert s.files_touched.len() == 1 && s.files_touched[0] == "/repo/src/parser.rs"
+}
+
+test "edit_only_summary" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "file_write", .Some("/repo/src/a.rs"), "{\"file_path\":\"/repo/src/a.rs\"}", .Some("p")),
+        det_mk_event("evt_2", "file_write", .Some("/repo/src/b.rs"), "{\"file_path\":\"/repo/src/b.rs\"}", .Some("p")),
+        det_mk_event("evt_3", "file_read", .Some("/repo/src/c.rs"), "{\"file_path\":\"/repo/src/c.rs\"}", .Some("p")),
+        det_mk_event("evt_4", "file_read", .Some("/repo/src/a.rs"), "{\"file_path\":\"/repo/src/a.rs\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Edit a.rs"
+    assert s.outcome == "Modified 2 files: a.rs, b.rs"
+    assert s.files_touched.len() == 3
+    assert s.files_touched[0] == "/repo/src/a.rs"
+    assert s.files_touched[1] == "/repo/src/b.rs"
+    assert s.files_touched[2] == "/repo/src/c.rs"
+}
+
+test "error_and_question_summary" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Why does auth fail?"), "{}", .Some("p")),
+        det_mk_event("evt_2", "tool_error", .Some("Error: permission denied\nstack trace here"), "{}", .Some("p")),
+        det_mk_event("evt_3", "tool_error", .Some("Error: permission denied"), "{}", .Some("p")),
+        det_mk_event("evt_4", "prompt", .Some("Try again?"), "{}", .None),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Why does auth fail?"
+    assert s.outcome == "Worked on proj — user: Try again?"
+    assert s.open_questions.len() == 2
+    assert s.open_questions[0] == "Why does auth fail?"
+    assert s.open_questions[1] == "Try again?"
+    assert s.blockers.len() == 1 && s.blockers[0] == "Error: permission denied"
+    assert s.confidence == 0.75
+}
+
+test "answered_question_is_not_open" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Why does auth fail?"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Because the token expired."), "{}", .Some("p")),
+        det_mk_event("evt_3", "prompt", .Some("And what about logout?"), "{}", .Some("p")),
+        det_mk_event("evt_4", "tool_error", .Some("permission denied"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.open_questions.len() == 1 && s.open_questions[0] == "And what about logout?"
+    assert s.blockers.len() == 1 && s.blockers[0] == "permission denied"
+}
+
+test "no_prompt_fallback_goal" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "file_read", .Some("/repo/src/a.rs"), "{\"file_path\":\"/repo/src/a.rs\"}", .None),
+        det_mk_event("evt_2", "command", .Some("ls -la"), "{\"command\":\"ls -la\"}", .None),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .None), events, "proj")
+    assert s.goal == "Work on 2 events"
+    assert s.outcome == "Worked on proj"
+    assert s.files_touched.len() == 1 && s.files_touched[0] == "/repo/src/a.rs"
+    assert s.commands_run.len() == 1 && s.commands_run[0] == "ls -la"
+    assert s.confidence == 0.0
+}
+
+test "empty_events_confidence_is_zero" {
+    let events: Vec<recap.Event> = []
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .None), events, "proj")
+    assert s.goal == "Work on 0 events"
+    assert s.outcome == "Worked on proj"
+    assert s.confidence == 0.0
+    assert s.files_touched.len() == 0
+}
+
+test "confidence_is_assigned_fraction" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Do it"), "{}", .Some("p")),
+        det_mk_event("evt_2", "file_write", .Some("/x"), "{}", .None),
+        det_mk_event("evt_3", "command", .Some("x"), "{}", .None),
+        det_mk_event("evt_4", "prompt", .Some("More"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.confidence == 0.5
+}
+
+test "limits_and_dedup_for_files_commands" {
+    let events: Vec<recap.Event> = []
+    for i in 0..25 {
+        let path = "/repo/f$i.rs"
+        events.push(det_mk_event("evt_w$i", "file_write", .Some(path.clone()), "{\"file_path\":\"${path}\"}", .Some("p")))
+    }
+    events.push(det_mk_event("evt_dup", "file_write", .Some("/repo/f0.rs"), "{\"file_path\":\"/repo/f0.rs\"}", .Some("p")))
+    for i in 0..12 {
+        let cmd = "echo $i"
+        events.push(det_mk_event("evt_c$i", "command", .Some(cmd.clone()), "{\"command\":\"${cmd}\"}", .Some("p")))
+    }
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.files_touched.len() == 20
+    assert s.commands_run.len() == 10
+    assert s.commands_run[0] == "echo 0"
+    assert s.commands_run[9] == "echo 9"
+}
+
+test "redacts_secrets_in_summary_fields" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Use API_KEY=supersecretvalue123 to call it"), "{}", .Some("p")),
+        det_mk_event("evt_2", "command", .Some("curl -H 'Authorization: Bearer abcdefghijklmnop.qrstuv'"), "{\"command\":\"curl -H 'Authorization: Bearer abcdefghijklmnop.qrstuv'\"}", .Some("p")),
+        det_mk_event("evt_3", "tool_error", .Some("failed token=abcdefghijklmnop"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    let all = "${s.goal} ${s.outcome} ${std.text.join(s.commands_run, "|")} ${std.text.join(s.blockers, "|")}"
+    assert !all.contains("supersecretvalue123")
+    assert !all.contains("abcdefghijklmnop.qrstuv")
+    assert !all.contains("token=abcdefghijklmnop")
+    assert all.contains("[REDACTED]")
+}
+
+test "outcome_truncated_to_160_chars" {
+    let long_subject = std.text.repeat("x", 300)
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "git_commit", .Some(long_subject.clone()), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert std.text.char_count(s.outcome) <= 160
+    assert std.text.char_count(s.goal) <= 160
+}
+
+test "summarizer_uses_session_project_or_unassigned" {
+    let cfg = recap.Config.new()
+    let session = det_mk_session("ses_1", .Some("proj_1"))
+    session.summary = .Some(recap.SessionSummary {
+        goal: ""
+        outcome: ""
+        project: "recap"
+        files_touched: []
+        commands_run: []
+        open_questions: []
+        blockers: []
+        confidence: 0.0
+    })
+    let input = recap.SessionInput {
+        session: session
+        events: [det_mk_event("evt_1", "prompt", .Some("Do work"), "{}", .Some("proj_1"))]
+    }
+    let s = recap.deterministic_summarize_session(cfg, input)
+    assert s.project == "recap"
+
+    let no_summary = recap.SessionInput {
+        session: det_mk_session("ses_2", .None)
+        events: [det_mk_event("evt_2", "prompt", .Some("Do more"), "{}", .None)]
+    }
+    let s2 = recap.deterministic_summarize_session(recap.Config.new(), no_summary)
+    assert s2.project == "Unassigned"
+}
+
+test "summarizer_report_returns_rendered_markdown" {
+    provide { std.sys.Host } {
+        let cfg = recap.Config.new()
+        let events: Vec<recap.Event> = [
+            det_mk_event("evt_1", "prompt", .Some("Ship it"), "{}", .Some("proj_1")),
+            det_mk_event("evt_2", "assistant_text", .Some("Shipped the release"), "{}", .Some("proj_1")),
+        ]
+        let sum = recap.summarize_session_rule(det_mk_session("ses_abcdef012345", .Some("proj_1")), events, "recap")
+        let session = det_mk_session("ses_abcdef012345", .Some("proj_1"))
+        session.summary = .Some(sum)
+        let events2: Vec<recap.Event> = [
+            det_mk_event("evt_1", "prompt", .Some("Ship it"), "{}", .Some("proj_1")),
+            det_mk_event("evt_2", "assistant_text", .Some("Shipped the release"), "{}", .Some("proj_1")),
+        ]
+        let input = recap.ReportInput {
+            date: "2026-12-25"
+            timezone: "UTC"
+            period_start: "2026-12-25T00:00:00Z"
+            period_end: "2026-12-26T00:00:00Z"
+            projects: []
+            sessions: [
+                recap.SessionInput { session: session, events: events2 }
+            ]
+        }
+        let md = recap.deterministic_report(cfg, input)
+        assert md.starts_with("# Recap — 2026-12-25 (UTC)\n")
+        assert md.contains("## recap")
+        assert md.contains("- Ship it — Shipped the release [abcdef01]")
+        assert md.ends_with("\n")
+    }
+}
+
+test "session_title_wins_as_goal_for_work_sessions" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("let's build this PRD"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Summary text"), "{\"session_title\":\"Refactor billing\\nretry flow\",\"text\":\"Summary text\"}", .Some("p")),
+        det_mk_event("evt_3", "file_write", .Some("/repo/src/billing.rs"), "{\"file_path\":\"/repo/src/billing.rs\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Refactor billing retry flow"
+}
+
+test "session_title_is_redacted_and_bounded" {
+    let long_title = "Use API_KEY=supersecretvalue123 ${std.text.repeat("word ", 60)}"
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("raw prompt"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("done"), "{\"session_title\":\"${long_title}\"}", .Some("p")),
+        det_mk_event("evt_3", "git_commit", .Some("chore: work"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert std.text.char_count(s.goal) <= 160
+    assert !s.goal.contains("supersecretvalue123")
+    assert s.goal.contains("[REDACTED]")
+}
+
+test "discussion_only_prefers_first_prompt_over_session_title" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("I was thinking to remove the commit things, will it be included?\nsecond line"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("You're raising a real gap"), "{\"session_title\":\"Building PRD-Recap v0.2\",\"text\":\"You're raising a real gap\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "I was thinking to remove the commit things, will it be included?"
+    assert s.outcome == "You're raising a real gap"
+}
+
+test "discussion_only_appends_trailing_user_prompt_to_outcome" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Should we add config for retries?"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Both options work; config is more flexible."), "{\"session_title\":\"Retry tuning\"}", .Some("p")),
+        det_mk_event("evt_3", "prompt", .Some("let's go with config"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Should we add config for retries?"
+    assert s.outcome == "Both options work; config is more flexible. — user: let's go with config"
+}
+
+test "discussion_only_long_trailing_prompt_outcome_is_bounded" {
+    let long_prompt = std.text.repeat("decision ", 60)
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Plan the work"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Here is a plan."), "{}", .Some("p")),
+        det_mk_event("evt_3", "prompt", .Some(long_prompt.clone()), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert std.text.char_count(s.outcome) <= 240
+    assert s.outcome.contains(" — user: ")
+    assert s.outcome.ends_with("…")
+}
+
+test "discussion_only_last_assistant_reply_has_no_user_suffix" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("How does sessionization work?"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Sessions split after a 25 minute gap."), "{\"session_title\":\"Sessionization\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "How does sessionization work?"
+    assert s.outcome == "Sessions split after a 25 minute gap."
+    assert !s.outcome.contains(" — user: ")
+}
+
+test "work_sessions_keep_session_title_goal" {
+    for kind in ["git_commit", "file_write", "gitlab_mr"] {
+        let work_event = if kind == "file_write" {
+            det_mk_event("evt_w", "file_write", .Some("/repo/src/a.rs"), "{\"file_path\":\"/repo/src/a.rs\"}", .Some("p"))
+        } else if kind == "gitlab_mr" {
+            det_mk_event("evt_w", "gitlab_mr", .Some("accepted MR !7: Add retry"), "{\"project_path\":\"acme/repo\"}", .Some("p"))
+        } else {
+            det_mk_event("evt_w", "git_commit", .Some("feat: work"), "{}", .Some("p"))
+        }
+        let events: Vec<recap.Event> = [
+            det_mk_event("evt_1", "prompt", .Some("please fix the retry flow"), "{}", .Some("p")),
+            det_mk_event("evt_2", "assistant_text", .Some("Done"), "{\"session_title\":\"Fix retry flow\"}", .Some("p")),
+            work_event,
+        ]
+        let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+        assert s.goal == "Fix retry flow"
+    }
+}
+
+test "read_only_research_session_uses_prompt_as_goal" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("How does the retry logic handle jitter?"), "{\"session_title\":\"Researching retry\"}", .Some("p")),
+        det_mk_event("evt_2", "file_read", .Some("/repo/src/retry.rs"), "{\"file_path\":\"/repo/src/retry.rs\"}", .Some("p")),
+        det_mk_event("evt_3", "command", .Some("rg jitter"), "{\"command\":\"rg jitter\"}", .Some("p")),
+        det_mk_event("evt_4", "assistant_text", .Some("It adds full jitter up to the next backoff slot."), "{\"session_title\":\"Researching retry\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "How does the retry logic handle jitter?"
+    assert s.open_questions.len() == 0
+    assert s.outcome == "It adds full jitter up to the next backoff slot."
+}
+
+test "subagent_prompt_is_not_chosen_as_goal_for_discussion_sessions" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("You are a subagent spawned to explore"), "{\"is_subagent\":true}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Explored the repo"), "{\"session_title\":\"Explore retry module\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Explore retry module"
+    assert !s.outcome.contains(" — user: ")
+}
+
+test "discussion_only_trailing_subagent_prompt_is_not_appended" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Explain retries"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Sure."), "{}", .Some("p")),
+        det_mk_event("evt_3", "prompt", .Some("subagent follow-up"), "{\"is_subagent\":true}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.outcome == "Sure."
+    assert !s.outcome.contains("user:")
+}
+
+test "subagent_prompts_are_ignored_for_goal_questions_and_blockers" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Fix login"), "{}", .Some("p")),
+        det_mk_event("evt_2", "prompt", .Some("You are a subagent spawned by another session?"), "{\"is_subagent\":true}", .Some("p")),
+        det_mk_event("evt_3", "tool_error", .Some("subagent failure"), "{\"is_subagent\":true}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Fix login"
+    assert s.open_questions.len() == 0
+    assert s.blockers.len() == 0
+}
+
+test "subagent_prompt_never_becomes_goal_when_no_top_level_prompt" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("You are a subagent..."), "{\"is_subagent\":true}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal == "Work on 1 events"
+    assert s.open_questions.len() == 0
+}
+
+test "top_level_questions_only" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Why does auth fail?"), "{}", .Some("p")),
+        det_mk_event("evt_2", "prompt", .Some("Subagent question?"), "{\"is_subagent\":true}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.open_questions.len() == 1 && s.open_questions[0] == "Why does auth fail?"
+}
+
+test "recovered_mid_session_errors_are_not_blockers" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Fix parser"), "{}", .Some("p")),
+        det_mk_event("evt_2", "tool_error", .Some("edit failed: not found"), "{}", .Some("p")),
+        det_mk_event("evt_3", "file_write", .Some("/repo/src/parser.rs"), "{\"file_path\":\"/repo/src/parser.rs\"}", .Some("p")),
+        det_mk_event("evt_4", "assistant_text", .Some("Fixed the parser"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.blockers.len() == 0
+    assert s.outcome == "Fixed the parser"
+}
+
+test "terminal_error_remains_blocker" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Fix parser"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some("Almost done"), "{}", .Some("p")),
+        det_mk_event("evt_3", "tool_error", .Some("Error: permission denied"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.blockers.len() == 1 && s.blockers[0] == "Error: permission denied"
+    assert s.outcome == "Almost done"
+}
+
+test "error_followed_only_by_prompt_remains_blocker" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "tool_error", .Some("glob failed"), "{}", .Some("p")),
+        det_mk_event("evt_2", "prompt", .Some("Try again"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.blockers.len() == 1 && s.blockers[0] == "glob failed"
+}
+
+test "every_success_kind_recovers_an_earlier_error" {
+    for kind in ["file_write", "file_read", "command", "tool_call", "git_commit", "assistant_text"] {
+        let events: Vec<recap.Event> = [
+            det_mk_event("evt_1", "prompt", .Some("Do work"), "{}", .Some("p")),
+            det_mk_event("evt_2", "tool_error", .Some("transient failure"), "{}", .Some("p")),
+            det_mk_event("evt_3", kind, .Some("ok"), "{}", .Some("p")),
+        ]
+        let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+        assert s.blockers.len() == 0
+    }
+}
+
+test "truncate_words_prefers_word_boundaries" {
+    assert recap.truncate_words("hello world", 20) == "hello world"
+    assert recap.truncate_words("hello world", 8) == "hello…"
+    assert recap.truncate_words("commit fixes; tests pass", 18) == "commit fixes…"
+    assert recap.truncate_words("xxxxxxxxxx", 5) == "xxxx…"
+    assert recap.truncate_words("abc", 0) == ""
+    let t = recap.truncate_words("one two three four", 12)
+    assert std.text.char_count(t) <= 12
+    assert t.ends_with("…")
+}
+
+test "outcome_truncation_stays_on_word_boundary" {
+    let words_trim = own_text(std.text.repeat("word ", 20).trim())
+    let subject = "feat: $words_trim"
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "git_commit", .Some(subject.clone()), "{}", .Some("p")),
+        det_mk_event("evt_2", "git_commit", .Some(subject.clone()), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert std.text.char_count(s.outcome) <= 160
+    assert s.outcome.ends_with("…")
+    let trimmed = det_trim_ellipsis(s.outcome)
+    let words = trimmed.split(" ")
+    assert words.len() > 0 && words[words.len() - 1] == "word"
+}
+
+test "is_tool_activity_kinds" {
+    assert recap.is_tool_activity(det_mk_event("evt_1", "gitlab_push", .None, "{}", .None))
+    assert recap.is_tool_activity(det_mk_event("evt_1", "gitlab_mr", .None, "{}", .None))
+    assert recap.is_tool_activity(det_mk_event("evt_1", "jira_issue", .None, "{}", .None))
+    assert !recap.is_tool_activity(det_mk_event("evt_1", "git_commit", .None, "{}", .None))
+    assert !recap.is_tool_activity(det_mk_event("evt_1", "prompt", .None, "{}", .None))
+    assert !recap.is_tool_activity(det_mk_event("evt_1", "gitlab", .None, "{}", .None))
+}
+
+test "activity_only_session_goal_and_outcome" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "gitlab_push", .Some("pushed to royhananwar/ledgerly:main"), "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p")),
+        det_mk_event("evt_2", "gitlab_mr", .Some("accepted MR !7: Add billing retry"), "{\"project_path\":\"royhananwar/ledgerly\"}", .Some("p")),
+    ]
+    let all: Vec<recap.Event> = []
+    all.push(events[0].clone())
+    all.push(events[1].clone())
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), all, "ledgerly")
+    assert s.goal == "pushed to royhananwar/ledgerly:main"
+    assert s.outcome == "2 tool activity items"
+    assert s.confidence == 1.0
+    assert s.blockers.len() == 0
+    assert s.open_questions.len() == 0
+    assert s.files_touched.len() == 0
+
+    let one_events: Vec<recap.Event> = [events[0].clone()]
+    let one = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), one_events, "ledgerly")
+    assert one.outcome == "1 tool activity item"
+}
+
+test "assistant_outcome_truncates_at_word_boundary" {
+    let text = std.text.repeat("alpha ", 50)
+    let trimmed = own_text(text.trim())
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Do it"), "{}", .Some("p")),
+        det_mk_event("evt_2", "assistant_text", .Some(trimmed.clone()), "{\"text\":\"${trimmed}\"}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert std.text.char_count(s.outcome) <= 160
+    assert s.outcome.ends_with("…")
+    let trimmed_out = det_trim_ellipsis(s.outcome)
+    let words = trimmed_out.split(" ")
+    assert words.len() > 0 && words[words.len() - 1] == "alpha"
+}
+
+test "redacts_secrets_preserves_non_ascii" {
+    let events: Vec<recap.Event> = [
+        det_mk_event("evt_1", "prompt", .Some("Use — token=abcdefghijklmnop café"), "{}", .Some("p")),
+    ]
+    let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("p")), events, "proj")
+    assert s.goal.contains("—")
+    assert s.goal.contains("café")
+    assert s.goal.contains("[REDACTED]")
+    assert !s.goal.contains("abcdefghijklmnop")
+}

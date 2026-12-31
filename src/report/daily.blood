@@ -1,0 +1,653 @@
+namespace recap
+
+// Daily report builder + plain/raw renderers.
+
+const UNASSIGNED: str = "Unassigned"
+
+priv struct ProjectGroup {
+    project: str
+    indices: Vec<u64>
+}
+
+priv struct BuiltProject {
+    pr: ProjectReport
+    count: u64
+}
+
+priv struct SessionBullets {
+    completed: Vec<ReportBullet>
+    in_progress: Vec<ReportBullet>
+    loose_ends: Vec<ReportBullet>
+}
+
+priv fn is_first_prompt(first_id: Option<str>, id: str) -> bool {
+    if first_id is .Some(pid) { pid == id } else { false }
+}
+
+priv fn make_bullet(text: str, session_id: str, event_ids: Vec<str>) -> ReportBullet {
+    let clean = recap.one_line(redact_secrets_safe(text))
+    ReportBullet {
+        text: clean
+        session_ids: [session_id.clone()]
+        event_ids: event_ids.clone()
+    }
+}
+
+priv fn project_name_for(input: SessionInput) -> str {
+    if input.session.project_id is .None {
+        return "Unassigned".clone()
+    }
+    if input.session.summary is .Some(s) {
+        let p = s.project.trim()
+        if p.len() > 0 { return own_text(p) }
+    }
+    "Unassigned".clone()
+}
+
+/// Build completed / in-progress / loose-end bullets for one session.
+///
+/// `goal_time_range` is `.Some((start, end))` when the session's goal repeats
+/// within its project section; the range is appended to the goal text used in
+/// bullets so identical titles stay distinguishable.
+priv fn session_bullets(input: SessionInput, goal_time_range: Option<(str, str)>) -> SessionBullets {
+    let session = input.session
+    let events = input.events
+    let sid = session.id
+
+    // Trivial sessions (no prompt, commit, assistant text, edit, or tool
+    // activity — e.g. a lone failed glob or a few file reads) contribute
+    // nothing to the report.
+    let trivial = true
+    for i in 0..events.len() {
+        let k = events[i].kind
+        if k == "prompt" || k == "git_commit" || k == "assistant_text" || k == "file_write" || recap.is_tool_activity(events[i]) {
+            trivial = false
+            break
+        }
+    }
+    if trivial {
+        return SessionBullets { completed: [], in_progress: [], loose_ends: [] }
+    }
+
+    let commits: Vec<u64> = []
+    let statuses: Vec<u64> = []
+    let writes: Vec<u64> = []
+    let texts: Vec<u64> = []
+    let prompts: Vec<u64> = []
+    let activity: Vec<u64> = []
+    for i in 0..events.len() {
+        let k = events[i].kind
+        if k == "git_commit" {
+            commits.push(i)
+        } else if k == "git_status" {
+            statuses.push(i)
+        } else if k == "file_write" {
+            writes.push(i)
+        } else if k == "assistant_text" {
+            texts.push(i)
+        } else if k == "prompt" {
+            prompts.push(i)
+        }
+        if recap.is_tool_activity(events[i]) { activity.push(i) }
+    }
+
+    let summary = if session.summary is .Some(s) {
+        s.clone()
+    } else {
+        SessionSummary {
+            goal: ""
+            outcome: ""
+            project: ""
+            files_touched: []
+            commands_run: []
+            open_questions: []
+            blockers: []
+            confidence: 0.0
+        }
+    }
+
+    let prompt_goal_title: Option<str> = .None
+    for idx in prompts {
+        if !recap.is_subagent_event(events[idx]) {
+            if prompt_text(events[idx]) is .Some(t) {
+                prompt_goal_title = .Some(t)
+                break
+            }
+        }
+    }
+    let activity_goal_title: Option<str> = .None
+    for idx in activity {
+        if title_of(events[idx]) is .Some(t) {
+            activity_goal_title = .Some(t)
+            break
+        }
+    }
+
+    let raw_goal = if summary.goal.trim().len() > 0 {
+        own_text(summary.goal.trim())
+    } else if recap.session_title(events) is .Some(title) {
+        title
+    } else if prompt_goal_title is .Some(t) {
+        let line = recap.one_line(redact_secrets_safe(first_line(t)))
+        truncate_words(line, 160)
+    } else if activity_goal_title is .Some(t) {
+        let line = recap.one_line(redact_secrets_safe(first_line(t)))
+        truncate_words(line, 160)
+    } else {
+        "Worked on session".clone()
+    }
+    let goal = recap.one_line(redact_secrets_safe(raw_goal))
+    let display_goal = if goal_time_range is .Some(range) {
+        let start = range.0
+        let end = range.1
+        "$goal ($start–$end)"
+    } else {
+        goal.clone()
+    }
+    let outcome = own_text(summary.outcome.trim())
+    let blockers: Vec<str> = []
+    for b in summary.blockers {
+        let t = b.trim()
+        if t.len() > 0 { blockers.push(own_text(t)) }
+    }
+    let open_questions: Vec<str> = []
+    for q in summary.open_questions {
+        let t = q.trim()
+        if t.len() > 0 { open_questions.push(own_text(t)) }
+    }
+
+    let first_prompt_id: Option<str> = .None
+    let found_top = false
+    for idx in prompts {
+        if !recap.is_subagent_event(events[idx]) {
+            first_prompt_id = .Some(events[idx].id.clone())
+            found_top = true
+            break
+        }
+    }
+    if !found_top {
+        if prompts.len() > 0 {
+            let idx = prompts[0]
+            first_prompt_id = .Some(events[idx].id.clone())
+        }
+    }
+
+    // ---- Completed ----
+    let completed: Vec<ReportBullet> = []
+    // Edit-only sessions have no completion signal (no commit, no final
+    // assistant text), so they are reported as in-progress instead. A session
+    // with unrecovered blockers is not reported as completed.
+    if commits.len() > 0 || (texts.len() > 0 && blockers.len() == 0) {
+        if commits.len() > 0 {
+            let subjects: Vec<str> = []
+            for idx in commits {
+                if title_of(events[idx]) is .Some(t) {
+                    let s = recap.one_line(redact_secrets_safe(first_line(t)))
+                    if s.len() > 0 { subjects.push(s) }
+                }
+            }
+            let raw = if subjects.len() == 0 {
+                "$display_goal — committed ${commits.len()}"
+            } else {
+                let joined = std.text.join(subjects, "; ")
+                "$display_goal — committed ${commits.len()}: $joined"
+            }
+            let line = recap.one_line(redact_secrets_safe(raw))
+            let text = truncate_words(line, 180)
+            let ev: Vec<str> = []
+            for i in 0..events.len() {
+                if events[i].kind == "git_commit" || is_first_prompt(first_prompt_id, events[i].id) {
+                    if !vec_has(ev, events[i].id) { ev.push(events[i].id.clone()) }
+                }
+            }
+            completed.push(make_bullet(text, sid, ev))
+        } else if texts.len() > 0 {
+            let outcome_first = first_line(outcome)
+            let text = if outcome.len() == 0 || outcome_first.len() == 0 || recap.one_line(outcome) == recap.one_line(goal) {
+                display_goal.clone()
+            } else {
+                let cut = truncate_words(outcome_first, 140)
+                "$display_goal — $cut"
+            }
+            let ev: Vec<str> = []
+            for i in 0..events.len() {
+                if events[i].kind == "assistant_text" || events[i].kind == "file_write" || is_first_prompt(first_prompt_id, events[i].id) {
+                    if !vec_has(ev, events[i].id) { ev.push(events[i].id.clone()) }
+                }
+            }
+            completed.push(make_bullet(truncate_words(text, 200), sid, ev))
+        }
+    }
+
+    // Tool activity (GitLab / Jira) from external collectors: append up to 5
+    // bullets in chronological order, each evidenced by its own event.
+    let seen_activity: Vec<str> = []
+    let emitted_activity: u64 = 0
+    for idx in activity {
+        if emitted_activity >= 5 { break }
+        let kind = events[idx].kind
+        let label = if kind.starts_with("gitlab_") {
+            "GitLab"
+        } else if kind.starts_with("jira_") {
+            "Jira"
+        } else {
+            "Activity"
+        }
+        let title = ""
+        if title_of(events[idx]) is .Some(t) {
+            let s = recap.one_line(redact_secrets_safe(first_line(t)))
+            title = s
+        }
+        if title.len() == 0 {
+            if label == "Activity" {
+                title = own_text(kind)
+            } else {
+                title = "$label activity"
+            }
+        }
+        let text = truncate_words("$label: $title", 180)
+        if vec_has(seen_activity, text) { continue }
+        seen_activity.push(text.clone())
+        let ev: Vec<str> = []
+        ev.push(events[idx].id.clone())
+        completed.push(make_bullet(text, sid, ev))
+        emitted_activity += 1
+    }
+
+    // ---- In progress ----
+    // Blockers live only in Loose ends, never here.
+    let in_progress: Vec<ReportBullet> = []
+    let pure_edits = commits.len() == 0 && texts.len() == 0 && writes.len() > 0
+    if statuses.len() > 0 {
+        let st_idx = statuses[statuses.len() - 1]
+        let files_len = event_payload_array_len(events[st_idx], "files")
+        let text = if files_len is .Some(n) && n == 1 {
+            "Uncommitted changes in 1 file".clone()
+        } else if files_len is .Some(n) && n > 1 {
+            "Uncommitted changes in $n files"
+        } else if title_of(events[st_idx]) is .Some(t) {
+            t
+        } else {
+            "Uncommitted changes".clone()
+        }
+        let ev: Vec<str> = []
+        for i in 0..events.len() {
+            if events[i].kind == "git_status" {
+                if !vec_has(ev, events[i].id) { ev.push(events[i].id.clone()) }
+            }
+        }
+        in_progress.push(make_bullet(text, sid, ev))
+    } else if pure_edits {
+        let text = "In progress: $display_goal"
+        let ev: Vec<str> = []
+        for i in 0..events.len() {
+            if events[i].kind == "prompt" || events[i].kind == "file_write" {
+                if !vec_has(ev, events[i].id) { ev.push(events[i].id.clone()) }
+            }
+        }
+        in_progress.push(make_bullet(text, sid, ev))
+    }
+
+    // ---- Loose ends ----
+    let loose_ends: Vec<ReportBullet> = []
+    for i in 0..blockers.len() {
+        if i >= 3 { break }
+        let b = recap.one_line(redact_secrets_safe(blockers[i]))
+        if b.len() == 0 { continue }
+        let text = truncate_words("Blocked: $b", 160)
+        let ev: Vec<str> = []
+        for j in 0..events.len() {
+            if events[j].kind == "tool_error" || is_first_prompt(first_prompt_id, events[j].id) {
+                if !vec_has(ev, events[j].id) { ev.push(events[j].id.clone()) }
+            }
+        }
+        loose_ends.push(make_bullet(text, sid, ev))
+    }
+    let question_prompt_ids: Vec<str> = []
+    for idx in prompts {
+        if !recap.is_subagent_event(events[idx]) {
+            if prompt_text(events[idx]) is .Some(t) && t.contains("?") {
+                question_prompt_ids.push(events[idx].id.clone())
+            }
+        }
+    }
+    for i in 0..open_questions.len() {
+        if i >= 3 { break }
+        let q = recap.one_line(redact_secrets_safe(open_questions[i]))
+        if q.len() == 0 { continue }
+        let text = truncate_words("Open: $q", 120)
+        let ev: Vec<str> = []
+        if question_prompt_ids.len() == 0 {
+            for j in 0..events.len() {
+                if events[j].kind == "prompt" {
+                    if !vec_has(ev, events[j].id) { ev.push(events[j].id.clone()) }
+                }
+            }
+        } else {
+            for j in 0..events.len() {
+                if vec_has(question_prompt_ids, events[j].id) {
+                    if !vec_has(ev, events[j].id) { ev.push(events[j].id.clone()) }
+                }
+            }
+        }
+        loose_ends.push(make_bullet(text, sid, ev))
+    }
+
+    SessionBullets { completed: completed, in_progress: in_progress, loose_ends: loose_ends }
+}
+
+/// Normalized (trimmed, lowercase, non-empty) goal key used to detect
+/// repeated goal titles within a project section.
+priv fn goal_key(input: SessionInput) -> Option<str> {
+    if input.session.summary is .Some(s) {
+        let g = std.text.ascii_lower_str(s.goal.trim())
+        if g.len() > 0 { return .Some(g) }
+    }
+    .None
+}
+
+priv fn goal_count(keys: Vec<str>, counts: Vec<u64>, key: str) -> u64 {
+    for i in 0..keys.len() {
+        if keys[i] == key { return counts[i] }
+    }
+    0
+}
+
+priv fn built_after(a: BuiltProject, b: BuiltProject) -> bool {
+    let a_has = a.pr.completed.len() > 0
+    let b_has = b.pr.completed.len() > 0
+    if a_has != b_has { return !a_has }
+    if a.count != b.count { return a.count < b.count }
+    let a_un = a.pr.project == "Unassigned"
+    let b_un = b.pr.project == "Unassigned"
+    if a_un != b_un { return a_un }
+    std.text.cmp(a.pr.project, b.pr.project) is .Greater
+}
+
+pub fn build_daily_report(date: str, timezone: str, sessions: Vec<SessionInput>) -> DailyReport needs { std.sys.Fs, std.sys.Clock } {
+    let tz = recap.parse_tz(timezone) ?? time.TimeZone.utc()
+    let groups: Vec<ProjectGroup> = []
+    for i in 0..sessions.len() {
+        let name = project_name_for(sessions[i])
+        let found: u64 = 0
+        let has = false
+        for g in 0..groups.len() {
+            if groups[g].project == name {
+                found = g
+                has = true
+                break
+            }
+        }
+        if has {
+            groups[found].indices.push(i)
+        } else {
+            let idxs: Vec<u64> = []
+            idxs.push(i)
+            groups.push(ProjectGroup { project: name, indices: idxs })
+        }
+    }
+
+    let built: Vec<BuiltProject> = []
+    for gi in 0..groups.len() {
+        let project_name = groups[gi].project.clone()
+        let group_indices = groups[gi].indices.clone()
+        let goal_keys: Vec<str> = []
+        let goal_n: Vec<u64> = []
+        for si in 0..group_indices.len() {
+            let idx = group_indices[si]
+            if goal_key(sessions[idx]) is .Some(k) {
+                let found = false
+                for j in 0..goal_keys.len() {
+                    if goal_keys[j] == k {
+                        goal_n[j] += 1
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    goal_keys.push(k)
+                    goal_n.push(1)
+                }
+            }
+        }
+        let count: u64 = 0
+        let pr = ProjectReport {
+            project: project_name
+            completed: []
+            in_progress: []
+            loose_ends: []
+        }
+        for si in 0..group_indices.len() {
+            let idx = group_indices[si]
+            let range: Option<(str, str)> = .None
+            if goal_key(sessions[idx]) is .Some(k) {
+                if goal_count(goal_keys, goal_n, k) >= 2 {
+                    let s = sessions[idx].session
+                    let st = recap.local_hhmm(s.started_at, tz)
+                    let en = recap.local_hhmm(s.ended_at, tz)
+                    range = .Some((st, en))
+                }
+            }
+            let b = session_bullets(sessions[idx], range)
+            // Trivial / empty sessions do not contribute a project section or count.
+            if b.completed.len() == 0 && b.in_progress.len() == 0 && b.loose_ends.len() == 0 {
+                continue
+            }
+            count += 1
+            for x in move b.completed { pr.completed.push(x) }
+            for x in move b.in_progress { pr.in_progress.push(x) }
+            for x in move b.loose_ends { pr.loose_ends.push(x) }
+        }
+        if count > 0 {
+            built.push(BuiltProject { pr: pr, count: count })
+        }
+    }
+
+    // Order: projects with a completed bullet first, then session count desc,
+    // then "Unassigned" last among ties, then name asc.
+    let order: Vec<u64> = []
+    for i in 0..built.len() { order.push(i) }
+    if built.len() > 1 {
+        for i in 1..built.len() {
+            let k = i
+            while k > 0 {
+                let prev = k - 1
+                if built_after(built[order[prev]], built[order[k]]) {
+                    let tmp = order[prev]
+                    order[prev] = order[k]
+                    order[k] = tmp
+                    k -= 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let projects: Vec<ProjectReport> = []
+    for k in 0..order.len() {
+        let idx = order[k]
+        projects.push(built[idx].pr.clone())
+    }
+    let report = DailyReport {
+        date: own_text(date)
+        timezone: own_text(timezone)
+        generated_at: recap.now_rfc3339()
+        projects: projects
+        markdown: ""
+    }
+    let md = render_plain(report)
+    report.markdown = md
+    report
+}
+
+priv fn bullet_line(b: ReportBullet) -> str {
+    if b.session_ids.len() == 0 {
+        return "- ${b.text}"
+    }
+    let ids: Vec<str> = []
+    for id in b.session_ids {
+        ids.push("[${recap.short_id(id)}]")
+    }
+    let joined = std.text.join(ids, " ")
+    "- ${b.text} $joined"
+}
+
+pub fn render_plain(report: DailyReport) -> str {
+    let out = "# Recap — ${report.date} (${report.timezone})\n"
+    let has_activity = false
+    for p in report.projects {
+        if p.completed.len() > 0 || p.in_progress.len() > 0 || p.loose_ends.len() > 0 {
+            has_activity = true
+            break
+        }
+    }
+    if !has_activity {
+        out.push("\nNo activity recorded for this day.\n")
+        return out
+    }
+
+    for p in report.projects {
+        if p.completed.len() == 0 && p.in_progress.len() == 0 && p.loose_ends.len() == 0 {
+            continue
+        }
+        let heading = project_heading(p.project)
+        out.push("\n## $heading\n")
+        if heading == "Unassigned" {
+            for b in p.completed {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+            for b in p.in_progress {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+            for b in p.loose_ends {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+            continue
+        }
+        if p.completed.len() > 0 {
+            out.push("\n### Completed\n")
+            for b in p.completed {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+        }
+        if p.in_progress.len() > 0 {
+            out.push("\n### In progress\n")
+            for b in p.in_progress {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+        }
+        if p.loose_ends.len() > 0 {
+            out.push("\n### Loose ends\n")
+            for b in p.loose_ends {
+                out.push(bullet_line(b))
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Sanitized project heading: project names are user-controlled (renames) or
+/// derived from folder names, so keep them single-line and redacted.
+priv fn project_heading(name: str) -> str {
+    let clean = recap.one_line(redact_secrets_safe(name))
+    if clean.len() == 0 { "Unassigned".clone() } else { clean }
+}
+
+priv fn raw_bullet_lines(b: ReportBullet, events: Map<str, Event>, tz: time.TimeZone) -> str {
+    let out = bullet_line(b)
+    out.push("\n")
+    for id in b.event_ids {
+        if events.get_cloned(id) is .Some(ev) {
+            let title = ""
+            if ev.title is .Some(t) {
+                let s = recap.one_line(redact_secrets_safe(t))
+                if s.len() > 0 { title = s }
+            }
+            if title.len() == 0 { title = "(no title)".clone() }
+            let ts = recap.local_hhmm(ev.started_at, tz)
+            out.push("  - [${ev.id}] $ts ${ev.kind}: $title\n")
+        }
+    }
+    out
+}
+
+pub fn render_raw(report: DailyReport, events: Map<str, Event>, timezone: str) -> str needs { std.sys.Fs } {
+    let tz = recap.parse_tz(timezone) ?? time.TimeZone.utc()
+    let has_activity = false
+    for p in report.projects {
+        if p.completed.len() > 0 || p.in_progress.len() > 0 || p.loose_ends.len() > 0 {
+            has_activity = true
+            break
+        }
+    }
+    let out = "# Recap — ${report.date} (${report.timezone})\n"
+    if !has_activity {
+        out.push("\nNo activity recorded for this day.\n")
+        return out
+    }
+
+    for p in report.projects {
+        if p.completed.len() == 0 && p.in_progress.len() == 0 && p.loose_ends.len() == 0 {
+            continue
+        }
+        let heading = project_heading(p.project)
+        out.push("\n## $heading\n")
+        if heading == "Unassigned" {
+            for b in p.completed {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+            for b in p.in_progress {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+            for b in p.loose_ends {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+            continue
+        }
+        if p.completed.len() > 0 {
+            out.push("\n### Completed\n")
+            for b in p.completed {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+        }
+        if p.in_progress.len() > 0 {
+            out.push("\n### In progress\n")
+            for b in p.in_progress {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+        }
+        if p.loose_ends.len() > 0 {
+            out.push("\n### Loose ends\n")
+            for b in p.loose_ends {
+                out.push(raw_bullet_lines(b, events, tz))
+            }
+        }
+    }
+    out
+}
+
+/// JSON export shape: identical to serde_json output of Rust `DailyReport`
+/// (generated_at is skipped, fields in declaration order, compact).
+@derive(std.Json)
+pub struct DailyReportJson {
+    pub date: str
+    pub timezone: str
+    pub projects: Vec<ProjectReport>
+    pub markdown: str
+}
+
+pub fn render_json(report: DailyReport) -> str {
+    std.json.encode(DailyReportJson {
+        date: report.date.clone()
+        timezone: report.timezone.clone()
+        projects: report.projects.clone()
+        markdown: report.markdown.clone()
+    })
+}
