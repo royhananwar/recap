@@ -1,0 +1,281 @@
+/// Tests for `spike_http.blood`: pure JSON parsing/usage/request formatting,
+/// deterministic Stub error mapping, loopback mock HTTP (GET + POST), process
+/// spawning (`git --version`, missing Keychain service, timeout).
+namespace recap.spike_http
+
+priv const GO_USAGE_JSON: str = r#"{
+    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+    "usage": {
+        "prompt_tokens": 1876, "completion_tokens": 412, "total_tokens": 2288,
+        "prompt_tokens_details": { "cached_tokens": 256 },
+        "completion_tokens_details": { "reasoning_tokens": 0 },
+        "cost": 0,
+        "opencode": {
+            "billing_source": "go", "list_cost": 0.00052, "allowance": 0.00052,
+            "tokens": { "input": 1876, "output": 412, "reasoning": 0, "cache_read": 256, "cache_write_5m": 0, "cache_write_1h": 0 }
+        }
+    }
+}"#
+
+priv fn sample_usage() -> ChatUsage {
+    ChatUsage {
+        prompt_tokens: 0
+        completion_tokens: 0
+        total_tokens: .None
+        cached_tokens: .None
+        reasoning_tokens: .None
+        cost_usd: .None
+        list_cost_usd: .None
+        allowance_usd: .None
+        billing_source: .None
+    }
+}
+
+test "endpoints normalize base and timeouts are set" {
+    assert models_endpoint("https://opencode.ai/inference/go/openai/v1") == "https://opencode.ai/inference/go/openai/v1/models"
+    assert models_endpoint("https://example.test/v1/") == "https://example.test/v1/models"
+    assert chat_endpoint("https://opencode.ai/inference/go/openai/v1/") == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    let t = api_timeout()
+    assert t.connect_ms == 5_000
+    assert t.total_ms == 30_000
+    assert local_mock_fetch_config().allow_http
+    assert local_mock_fetch_config().allow_private_ips
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    assert reactor_cfg.allow_http && reactor_cfg.allow_private_ips
+}
+
+test "build_chat_body sends model, reasoning_effort none, small max_tokens" {
+    let body = build_chat_body(DEFAULT_MODEL, "Say: pong", 16)
+    let v = std.json.Value.parse(body)?
+    assert v.get_view("model").is_some()
+    let .Some(model_v) = v.get_view("model") else { assert false; return }
+    assert model_v.as_str() == .Some(DEFAULT_MODEL)
+    let .Some(effort_v) = v.get_view("reasoning_effort") else { assert false; return }
+    assert effort_v.as_str() == .Some("none")
+    let .Some(max_v) = v.get_view("max_tokens") else { assert false; return }
+    assert max_v.as_u64() == .Some(16)
+    let .Some(stream_v) = v.get_view("stream") else { assert false; return }
+    assert stream_v.as_bool() == .Some(false)
+    let .Some(msgs_v) = v.get_view("messages") else { assert false; return }
+    assert msgs_v.is_array() && msgs_v.len() == 2
+    assert !body.contains("null")
+}
+
+test "parse_models reads ids and skips entries without id" {
+    let models = parse_models(MOCK_MODELS_JSON)?
+    assert models.len() == 2
+    assert models[0].id == "deepseek-v4.1-flash"
+    assert models[1].id == "glm-5.4"
+    match parse_models(r#"{"data":"nope"}"#) {
+        .Err(ApiError.MissingModelsList) => {}
+        _ => assert false
+    }
+    match parse_models(r#"{"object":"list"}"#) {
+        .Err(ApiError.MissingModelsList) => {}
+        _ => assert false
+    }
+    match parse_models("not json") {
+        .Err(ApiError.Decode { .. }) => {}
+        _ => assert false
+    }
+}
+
+test "parse_chat_response reads content and missing content error shape" {
+    let r = parse_chat_response(MOCK_CHAT_JSON)?
+    assert r.content == "pong"
+    assert r.finish_reason == .Some("stop")
+    match parse_chat_response(r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}]}"#) {
+        .Err(ApiError.MissingContent { finish_reason }) => assert finish_reason == "length"
+        _ => assert false
+    }
+}
+
+test "parse_chat_usage reads Go usage block" {
+    let u = parse_chat_usage(GO_USAGE_JSON)? ?? sample_usage()
+    assert u.prompt_tokens == 1876
+    assert u.completion_tokens == 412
+    assert u.total_tokens == .Some(2288)
+    assert u.cached_tokens == .Some(256)
+    assert u.reasoning_tokens == .Some(0)
+    assert u.cost_usd == .Some(0.0)
+    assert u.list_cost_usd == .Some(0.00052)
+    assert u.allowance_usd == .Some(0.00052)
+    assert u.billing_source == .Some("go")
+    assert format_token_usage(u) == "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go"
+}
+
+test "parse_chat_usage plain OpenAI, floats, and missing/non-numeric" {
+    let plain = r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#
+    let u = parse_chat_usage(plain)? ?? sample_usage()
+    assert u.prompt_tokens == 10
+    assert u.completion_tokens == 5
+    assert u.total_tokens == .Some(15)
+    assert u.cached_tokens == .None
+    assert u.reasoning_tokens == .None
+    assert u.cost_usd == .None
+    assert format_token_usage(u) == "10 in · 5 out"
+
+    let floats = r#"{"usage":{"prompt_tokens":10.6,"completion_tokens":4.4,"total_tokens":15.4,"cost":0.5}}"#
+    let f = parse_chat_usage(floats)? ?? sample_usage()
+    assert f.prompt_tokens == 11
+    assert f.completion_tokens == 4
+    assert f.total_tokens == .Some(15)
+    assert f.cost_usd == .Some(0.5)
+
+    assert parse_chat_usage(r#"{"choices":[]}"#)?.is_none()
+    assert parse_chat_usage(r#"{"usage":{}}"#)?.is_none()
+    assert parse_chat_usage(r#"{"usage":{"prompt_tokens":"1876","completion_tokens":"412"}}"#)?.is_none()
+}
+
+test "format_token_usage shows list price only when it differs from allowance" {
+    let base_usage = ChatUsage {
+        prompt_tokens: 1876
+        completion_tokens: 412
+        total_tokens: .Some(2288)
+        cached_tokens: .Some(256)
+        reasoning_tokens: .Some(0)
+        cost_usd: .Some(0.0)
+        list_cost_usd: .Some(0.0009)
+        allowance_usd: .Some(0.00052)
+        billing_source: .Some("go")
+    }
+    assert format_token_usage(base_usage) == "1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · list $0.000900 · billing go"
+}
+
+test "http errors map to stable ApiError shapes" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 401, r#"{"error":{"message":"bad key"}}"#)
+        let res = fetch_models("https://example.invalid/v1", .None)
+        match res {
+            .Err(ApiError.Http { status, detail }) => {
+                assert status == 401
+                assert detail.contains("bad key")
+            }
+            _ => assert false
+        }
+    }
+    let timeout_err = http.ClientError.Request {
+        method: .Get
+        url: "https://example.invalid/"
+        kind: .Timeout { phase: .Connect }
+    }
+    match map_client_error(move timeout_err) {
+        .Transport { detail } => assert detail.contains("timeout"),
+        _ => assert false
+    }
+}
+
+test "loopback mock proves GET models and POST chat with required headers and usage" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+    } {
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { backlog: 4 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:${port}/openai/v1"
+            let work: Result<(), ApiError> = scope {
+                let task = fork { try serve_mock(listener, 2) }
+                let result: Result<(), ApiError> = match fetch_models(base, .Some(MOCK_KEY)) {
+                    .Err(e) => .Err(e)
+                    .Ok(models) => {
+                        assert models.len() == 2
+                        match chat_once(base, .Some(MOCK_KEY), DEFAULT_MODEL, "Say: pong", 16) {
+                            .Err(e) => .Err(e)
+                            .Ok(chat) => {
+                                assert chat.content == "pong"
+                                assert chat.finish_reason == .Some("stop")
+                                if chat.usage is .Some(usage) {
+                                    assert usage.prompt_tokens == 12
+                                    assert usage.completion_tokens == 1
+                                    assert usage.total_tokens == .Some(13)
+                                    assert usage.billing_source == .Some("go")
+                                } else {
+                                    assert false
+                                }
+                                Result<(), ApiError>.Ok(())
+                            }
+                        }
+                    }
+                }
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                assert joined is .Ok(.Ok(()))
+                result
+            }
+            work?
+        }
+    }
+}
+
+test "loopback mock rejects wrong key with 401 and client maps it" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+    } {
+        provide { http.ClientFetch(local_mock_fetch_config()) } {
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { backlog: 4 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:${port}/openai/v1"
+            scope {
+                let task = fork { try serve_mock(listener, 1) }
+                match fetch_models(base, .Some("wrong-key")) {
+                    .Err(ApiError.Http { status, detail }) => {
+                        assert status == 401
+                        assert detail.contains("authorization")
+                    }
+                    _ => assert false
+                }
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                assert joined is .Ok(.Ok(()))
+            }
+        }
+    }
+}
+
+test "spawn git --version captures stdout and exit status" {
+    provide { std.sys.Host } {
+        let r = run_captured("git", ["--version"], 5_000)?
+        assert exit_ok(r.status)
+        assert r.status == .Code { code: 0 }
+        assert r.stdout.trim().starts_with("git version ")
+        assert !r.timed_out
+    }
+}
+
+test "spawn security with missing service handles nonzero exit cleanly" {
+    provide { std.sys.Host } {
+        let r = run_captured(
+            "security",
+            ["find-generic-password", "-s", "recap-opencode-go-missing-spike", "-a", "nobody", "-w"],
+            5_000,
+        )?
+        assert !exit_ok(r.status)
+        let missing = keychain_lookup("recap-opencode-go-missing-spike", "nobody")
+        assert missing == .None
+    }
+}
+
+test "process timeout returns IoError TimedOut" {
+    provide { std.sys.Host } {
+        match run_captured("/bin/sleep", ["5"], 100) {
+            .Err(e) => assert e.kind == .TimedOut,
+            .Ok(_) => assert false
+        }
+    }
+}
