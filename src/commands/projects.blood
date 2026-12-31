@@ -1,0 +1,73 @@
+namespace recap
+
+/// `recap projects`: list known projects.
+pub fn projects_list(json: bool) -> () needs { sql.Db, std.sys.Stdio } fails { AppError } {
+    let projects = try { recap.db_list_projects()? } catch { e => fail AppError { message: "database error: $e" } }
+    if json {
+        let text = recap.pretty_json(projects)?
+        recap.out(text)?
+        return
+    }
+    if projects.len() == 0 {
+        recap.out("No projects yet. Run `recap today` or `recap reindex` first.\n")?
+        return
+    }
+    for p in projects {
+        let aliases = if p.aliases.len() == 0 { "-" } else { recap.join_with(p.aliases.clone(), ", ") }
+        let root = p.root_path ?? "-"
+        recap.out("${p.name}  ${p.id}  $root  aliases: $aliases\n")?
+    }
+}
+
+priv fn cwd() -> str needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(std.sys.command("pwd")) catch { _ => return "" }
+    out.stdout.trim()
+}
+
+/// `recap project alias <project> <alias>`.
+pub fn projects_alias(project_ref: str, alias: str) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { AppError } {
+    let trimmed = alias.trim()
+    if trimmed.len() == 0 { fail AppError { message: "alias must not be empty" } }
+
+    let found = try { recap.db_find_project(project_ref)? } catch { e => fail AppError { message: "database error: $e" } }
+    let project = if found is .Some(p) {
+        p
+    } else {
+        let expanded = recap.expand_tilde(project_ref)
+        let absolute = if expanded.starts_with("/") { expanded } else { std.path.join(cwd(), expanded) }
+        let candidate = recap.normalize_path(absolute)
+        let ok = std.sys.Fs.exists(candidate) catch { _ => false }
+        if ok {
+            let base = recap.basename(candidate)
+            let name = if base.len() == 0 { candidate } else { base }
+            try { recap.db_upsert_project_by_root(candidate, name)? } catch { e => fail AppError { message: "database error: $e" } }
+        } else {
+            fail AppError { message: "project '$project_ref' not found (try `recap projects`)" }
+        }
+    }
+
+    let already = std.text.eq_ignore_ascii_case(project.name, trimmed)
+    if !already {
+        for existing in project.aliases {
+            if std.text.eq_ignore_ascii_case(existing, trimmed) { already = true }
+        }
+    }
+    let updated = try { recap.db_add_alias(project.id, trimmed)? } catch {
+        DbError { message } => fail AppError { message: message }
+        e => fail AppError { message: "database error: $e" }
+    }
+    if already {
+        recap.out("Alias '$trimmed' already present on project '${updated.name}' (${updated.id})\n")?
+    } else {
+        recap.out("Added alias '$trimmed' to project '${updated.name}' (${updated.id})\n")?
+    }
+}
+
+/// `recap project rename <project> <name>`.
+pub fn projects_rename(project_ref: str, new_name: str) -> () needs { sql.Db, std.sys.Stdio } fails { AppError } {
+    let project = try { recap.db_rename_project(project_ref, new_name)? } catch {
+        DbError { message } => fail AppError { message: message }
+        e => fail AppError { message: "database error: $e" }
+    }
+    recap.out("Renamed project ${project.id} to '${project.name}'\n")?
+}

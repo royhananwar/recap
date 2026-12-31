@@ -521,28 +521,31 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     }
 }
 
-/// System IANA timezone: `TZ` when set, else the `/etc/localtime` symlink
-/// target (macOS/Linux), else UTC.
+/// System IANA timezone: the `/etc/localtime` symlink target (macOS/Linux)
+/// first, then `TZ`, else UTC — same precedence as Rust `util::system_timezone_name`.
 pub fn system_timezone_name() -> str needs { std.sys.Env, std.sys.Process } {
+    let out = try { std.sys.Process.run(std.sys.argv_command(["readlink", "/etc/localtime"]))? } catch { _ => return timezone_from_env() }
+    let target = out.stdout.trim()
+    if target.contains("zoneinfo/") {
+        let idx = target.find("zoneinfo/") ?? 0
+        let zone = own_str(target[idx + 9..])
+        if zone.len() > 0 && time.is_valid_zone_name(zone) { return zone }
+    }
+    timezone_from_env()
+}
+
+priv fn timezone_from_env() -> str needs { std.sys.Env } {
     if std.sys.Env.var("TZ") is .Some(tz) {
         let z = tz.trim()
         if z.len() > 0 {
             let stripped = if z.starts_with(":") { own_str(z[1..]) } else { own_str(z) }
-            if stripped.starts_with("/") {
-                if stripped.contains("zoneinfo/") {
-                    let idx = stripped.find("zoneinfo/") ?? 0
-                    return own_str(stripped[idx + 9..])
-                }
-            } else {
-                return own_str(stripped)
+            if !stripped.starts_with("/") && time.is_valid_zone_name(stripped) { return stripped }
+            if stripped.starts_with("/") && stripped.contains("zoneinfo/") {
+                let idx = stripped.find("zoneinfo/") ?? 0
+                let zone = own_str(stripped[idx + 9..])
+                if zone.len() > 0 && time.is_valid_zone_name(zone) { return zone }
             }
         }
-    }
-    let out = try { std.sys.Process.run(std.sys.argv_command(["readlink", "/etc/localtime"]))? } catch { _ => return "UTC" }
-    let target = out.stdout.trim()
-    if target.contains("zoneinfo/") {
-        let idx = target.find("zoneinfo/") ?? 0
-        return own_str(target[idx + 9..])
     }
     "UTC"
 }

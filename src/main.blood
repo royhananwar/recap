@@ -9,20 +9,40 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
     let tr = if parsed.verbose { recap.Trace.on() } else { recap.Trace.off() }
-    match parsed.command {
-        .Some(.Help) => {
-            std.sys.Stdio.write_out(recap.HELP) catch { _ => return 1 }
-            return 0
+    if parsed.command is .Some(.Help) {
+        recap.out(recap.HELP) catch { _ => return 1 }
+        return 0
+    }
+    let loaded = match load_config(tr) {
+        .Some(l) => l,
+        .None => return 1,
+    }
+    if parsed.command is .Some(.Config) {
+        recap.config_run(loaded.config, loaded.path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to write config output")
+                return 1
+            }
         }
-        .None | .Some(.Today) | .Some(.Config) | _ => {}
+        return 0
     }
     match parsed.command {
-        .Some(.Config) => run_config(tr),
+        .Some(.Projects) => {
+            let r = try run_projects(parsed.json)
+            finish_db(r)
+        }
+        .Some(.Project(cmd)) => {
+            let r = try run_project(cmd)
+            finish_db(r)
+        }
+        .Some(.Purge(before)) => {
+            let r = try run_purge(loaded.config, before, parsed.json)
+            finish_db(r)
+        }
         .None => {
             std.sys.Stdio.eprintln("error: 'today' is not implemented yet in the Blood build")
             1
         }
-        .Some(.Help) => 0,
         _ => {
             std.sys.Stdio.eprintln("error: this command is not implemented yet in the Blood build")
             1
@@ -30,28 +50,119 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run_config(tr: Trace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn load_config(tr: Trace) -> Option<LoadedConfig> needs { std.sys.Host } {
     let loaded = try { recap.load()? } catch {
         ConfigError { message } => {
             std.sys.Stdio.eprintln("error: $message")
-            return 1
+            return .None
         }
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("error: I/O error loading config")
-            return 1
+            return .None
         }
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("error: invalid UTF-8 in config")
-            return 1
+            return .None
         }
     }
     let state = if loaded.created { "created default" } else { "existing" }
     tr.line("config", "loaded ${loaded.path} ($state)")
-    recap.config_run(loaded.config, loaded.path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("error: failed to write config output")
+    .Some(loaded)
+}
+
+priv fn run_projects(json: bool) -> u8 needs { std.sys.Host } fails { sql.Error } {
+    let dbp = recap.db_path()
+    recap.prepare_db_path(dbp) catch {
+        e => {
+            recap.err_line("error: ${e.message}")
             return 1
         }
     }
+    provide { sql.sqlite.Open(dbp, .{}) } {
+        recap.migrate_db() catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
+        }
+        recap.projects_list(json) catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
+        }
+    }
     0
+}
+
+priv fn run_project(cmd: ProjectCommand) -> u8 needs { std.sys.Host } fails { sql.Error } {
+    let dbp = recap.db_path()
+    recap.prepare_db_path(dbp) catch {
+        e => {
+            recap.err_line("error: ${e.message}")
+            return 1
+        }
+    }
+    provide { sql.sqlite.Open(dbp, .{}) } {
+        recap.migrate_db() catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
+        }
+        match cmd {
+            .Alias { project, alias } => {
+                recap.projects_alias(project, alias) catch {
+                    e => {
+                        recap.err_line("error: ${e.message}")
+                        return 1
+                    }
+                }
+            }
+            .Rename { project, name } => {
+                recap.projects_rename(project, name) catch {
+                    e => {
+                        recap.err_line("error: ${e.message}")
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn run_purge(cfg: Config, before: Option<str>, json: bool) -> u8 needs { std.sys.Host } fails { sql.Error } {
+    let dbp = recap.db_path()
+    recap.prepare_db_path(dbp) catch {
+        e => {
+            recap.err_line("error: ${e.message}")
+            return 1
+        }
+    }
+    provide { sql.sqlite.Open(dbp, .{}) } {
+        recap.migrate_db() catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
+        }
+        recap.purge_run(cfg, before, json) catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn finish_db(r: Result<u8, sql.Error>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(code) => code,
+        .Err(e) => {
+            recap.err_line("error: database error: $e")
+            1
+        }
+    }
 }

@@ -1,0 +1,48 @@
+namespace recap
+
+/// User-facing command failure (printed as `error: <message>` with exit 1).
+pub struct AppError {
+    pub message: str
+}
+
+pub fn out(text: str) -> () needs { std.sys.Stdio } fails { AppError } {
+    std.sys.Stdio.write_out(text) catch { _ => fail AppError { message: "failed to write output" } }
+}
+
+pub fn err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Join strings with a separator.
+pub fn join_with(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+/// Pretty-print a JSON value with a trailing newline (fails with a message on
+/// malformed JSON).
+pub fn pretty_json<T: std.Json>(value: T) -> str fails { AppError } {
+    let compact = std.json.encode(value)
+    let pretty = try { std.json.format_pretty(compact)? } catch { _ => fail AppError { message: "failed to format JSON output" } }
+    "$pretty\n"
+}
+
+/// Prepare the DB path, converting internal failures to a user-facing error.
+pub fn prepare_db_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { AppError } {
+    recap.db_prepare_path(path) catch {
+        std.sys.IoError { .. } => fail AppError { message: "could not prepare database path (I/O error)" }
+        std.sys.Nonzero { .. } => fail AppError { message: "could not set database permissions" }
+    }
+}
+
+/// Migrate the open database, converting internal failures to a user-facing error.
+pub fn migrate_db() -> () needs { sql.Db, sql.sqlite.Sqlite } fails { AppError } {
+    recap.db_migrate() catch {
+        DbError { message } => fail AppError { message: message }
+        e => fail AppError { message: "database error: $e" }
+    }
+}

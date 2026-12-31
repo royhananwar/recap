@@ -1,0 +1,22 @@
+namespace recap
+
+/// `recap purge --before <date>`: delete events/sessions/summaries older than
+/// the local midnight starting `<date>` in the configured timezone.
+pub fn purge_run(cfg: Config, before: Option<str>, json: bool) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
+    let .Some(raw) = before else {
+        fail AppError { message: "missing --before <date> (e.g. `recap purge --before 2026-11-01`)" }
+    }
+    let .Some(date) = recap.parse_date(raw) else {
+        fail AppError { message: "invalid --before date '$raw' (expected YYYY-MM-DD)" }
+    }
+    let tz_name = cfg.resolved_timezone_name()
+    let tz = recap.parse_tz(tz_name) catch { e => fail AppError { message: "${e.message}" } }
+    let cutoff = recap.format_rfc3339(recap.local_day_start_utc(date, tz))
+    let counts = try { recap.db_purge_before(cutoff)? } catch { e => fail AppError { message: "database error: $e" } }
+    if json {
+        let text = recap.pretty_json(counts)?
+        recap.out(text)?
+    } else {
+        recap.out("Purged ${counts.events} event(s), ${counts.sessions} session(s), ${counts.summaries} summary(ies) before ${recap.format_date(date)} ($tz_name).\n")?
+    }
+}
