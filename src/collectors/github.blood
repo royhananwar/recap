@@ -1,0 +1,682 @@
+namespace recap
+
+// GitHub activity collector via the `gh` CLI.
+//
+// Calls `gh api user/events?...` for the authenticated user's events feed,
+// resolves distinct repositories once each via `gh api repos/<full_name>`
+// on at most 4 workers, and normalizes GitHub events into `github_*` events.
+
+const GH_PER_PAGE: u64 = 100
+const GH_MAX_PAGES: u64 = 5
+const GH_TITLE_MAX: u64 = 160
+const GH_STDERR_MAX: u64 = 300
+const GH_MAX_REPO_WORKERS: u64 = 4
+const GH_TIMEOUT_MS: u64 = 30_000
+
+priv struct GithubRepoInfo {
+    pub path: str
+    pub web_url: str
+}
+
+priv struct GithubRawEvent {
+    event_id: str
+    event_type: str
+    created_at: std.time.Timestamp
+    value: std.json.Value
+}
+
+/// Collect GitHub activity for the authenticated user in `[req.start, req.end)`.
+pub fn collect_github(
+    cfg: GithubConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { CollectorError } {
+    let items = gh_fetch_events(cfg, tr)?
+    let fetched_total = items.len()
+
+    let raw_events = Vec.new<GithubRawEvent>()
+    for item in move items {
+        let id_opt: Option<str> = match item.get_view("id") {
+            .Some(v) => gh_id_value(v)
+            .None => Option.None
+        }
+        let .Some(event_id) = id_opt else { continue }
+        let .Some(created_raw) = gh_str_value(item.get_view("created_at")) else { continue }
+        let .Some(event_type) = gh_str_value(item.get_view("type")) else { continue }
+        let .Some(created_at) = parse_rfc3339(created_raw) else { continue }
+        if created_at < req.start || created_at >= req.end { continue }
+        raw_events.push(GithubRawEvent {
+            event_id: event_id
+            event_type: event_type
+            created_at: created_at
+            value: item
+        })
+    }
+
+    tr.line("gh", "events: ${fetched_total} item(s) fetched, ${raw_events.len()} in window")
+
+    // Distinct repo names in sorted order.
+    let repo_names = Vec.new<str>()
+    for raw in raw_events {
+        if gh_repo_name(raw.value) is .Some(name) {
+            repo_names.push(name)
+        }
+    }
+    repo_names.sort()
+    let repos = Vec.new<str>()
+    let last_name = ""
+    for name in move repo_names {
+        if repos.len() == 0 || name != last_name {
+            last_name = name.clone()
+            repos.push(name)
+        }
+    }
+
+    let resolved_opts = gh_resolve_repos(cfg, repos, tr)
+    let entries = Vec.new<GithubRepoInfo>()
+    let warnings = Vec.new<str>()
+    let resolved_count: u64 = 0
+    for i in 0..repos.len() {
+        let repo_name = repos.get_cloned(i) ?? ""
+        let opt = resolved_opts.get_cloned(i) ?? .None
+        match opt {
+            .Some(info) => {
+                entries.push(info)
+                resolved_count += 1
+            }
+            .None => {
+                entries.push(GithubRepoInfo { path: repo_name.clone(), web_url: "" })
+                warnings.push("github: could not resolve repository ${repo_name}")
+            }
+        }
+    }
+    let distinct = repos.len()
+    let fallbacks = distinct - resolved_count
+    tr.line("gh", "repos: ${distinct} distinct repo(s), ${resolved_count} resolved, ${fallbacks} fallback")
+
+    let created_now = now_rfc3339()
+    let events = Vec.new<Event>()
+    for raw in raw_events {
+        let repo_key = gh_repo_name(raw.value) ?? ""
+        let info = match gh_repo_index(repos, repo_key) {
+            .Some(idx) => entries.get_cloned(idx) ?? GithubRepoInfo { path: repo_key.clone(), web_url: "" }
+            .None => GithubRepoInfo { path: repo_key.clone(), web_url: "" }
+        }
+        events.push(gh_normalize(raw, info, created_now))
+    }
+
+    events.sort_by { a, b =>
+        if a.started_at < b.started_at { std.Ordering.Less }
+        else if a.started_at > b.started_at { std.Ordering.Greater }
+        else if a.id < b.id { std.Ordering.Less }
+        else if a.id > b.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let cursor: Option<str> = if events.len() > 0 {
+        let last_idx = events.len() - 1
+        match events.get_cloned(last_idx) {
+            Option.Some(last) => Option.Some(last.started_at)
+            Option.None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    tr.line("gh", "collect: ${events.len()} event(s)")
+
+    CollectOutcome {
+        events: events
+        cursor: cursor
+        warnings: warnings
+    }
+}
+
+priv fn gh_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+priv fn gh_trimmed_host(cfg: GithubConfig) -> Option<str> {
+    match cfg.host {
+        .Some(h) => {
+            let t = h.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn gh_run(cfg: GithubConfig, endpoint: str, tr: Trace) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CollectorError } {
+    let binary = cfg.binary
+    let host = gh_trimmed_host(cfg)
+    let host_prefix = match host {
+        .Some(h) => "--hostname ${h} "
+        .None => ""
+    }
+    tr.line("gh", "gh api ${host_prefix}${endpoint}")
+    let timer = std.time.Timer.start()
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "api")
+    if host is .Some(h) {
+        std.sys.arg(mut cmd, "--hostname")
+        std.sys.arg(mut cmd, h)
+    }
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, GH_TIMEOUT_MS * 1_000_000)
+
+    let out_res = try std.sys.Process.run_status(cmd)
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(e) => {
+            let elapsed = elapsed_secs(0, timer.elapsed_ns())
+            let msg = "failed to run '${binary}': ${e}"
+            tr.timed("gh", "${endpoint} failed: ${msg}", elapsed)
+            fail CollectorError { message: "github: ${msg}" }
+        }
+    }
+    if out.timed_out {
+        let elapsed = elapsed_secs(0, timer.elapsed_ns())
+        tr.timed("gh", "${endpoint} failed: timed out", elapsed)
+        fail CollectorError { message: "github: '${binary} api' failed: timed out" }
+    }
+    if !gh_exit_ok(out.status) {
+        let elapsed = elapsed_secs(0, timer.elapsed_ns())
+        let cleaned = clean_title(out.stderr, GH_STDERR_MAX)
+        let detail = if cleaned.len() > 0 {
+            cleaned
+        } else {
+            match out.status {
+                .Code { code } => "exit status ${code}"
+                .Signal { number } => "signal ${number}"
+                .Unknown => "unknown exit status"
+            }
+        }
+        tr.timed("gh", "${endpoint} failed: ${detail}", elapsed)
+        fail CollectorError { message: "github: '${binary} api' failed: ${detail}" }
+    }
+    let parsed_res = try std.json.Value.parse(out.stdout.trim())
+    let parsed = match parsed_res {
+        .Ok(v) => v
+        .Err(b) => {
+            let elapsed = elapsed_secs(0, timer.elapsed_ns())
+            let msg = "failed to parse JSON from '${endpoint}': ${std.json.Bad.format(b)}"
+            tr.timed("gh", "${endpoint} failed: ${msg}", elapsed)
+            fail CollectorError { message: "github: ${msg}" }
+        }
+    }
+    let elapsed = elapsed_secs(0, timer.elapsed_ns())
+    tr.timed("gh", "${endpoint} → ${out.stdout.len()} byte(s)", elapsed)
+    parsed
+}
+
+priv fn gh_fetch_events(cfg: GithubConfig, tr: Trace) -> Vec<std.json.Value>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CollectorError } {
+    let items = Vec.new<std.json.Value>()
+    for page in 1..=GH_MAX_PAGES {
+        let endpoint = "user/events?per_page=${GH_PER_PAGE}&page=${page}"
+        let value = gh_run(cfg, endpoint, tr)?
+        if !value.is_array() {
+            fail CollectorError { message: "github: events response for page ${page} is not a JSON array" }
+        }
+        let count = value.len()
+        for idx in 0..count {
+            if value.at_view(idx) is .Some(iv) {
+                items.push(iv.to_owned())
+            }
+        }
+        if count < GH_PER_PAGE { break }
+    }
+    items
+}
+
+priv fn gh_resolve_repos(
+    cfg: GithubConfig,
+    repos: Vec<str>,
+    tr: Trace,
+) -> Vec<Option<GithubRepoInfo>>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if repos.len() == 0 {
+        return Vec.new<Option<GithubRepoInfo>>()
+    }
+    let workers = if repos.len() < GH_MAX_REPO_WORKERS { repos.len() } else { GH_MAX_REPO_WORKERS }
+    std.tasks.for_n_bounded(repos.len(), workers) { i =>
+        let repo = repos.get_cloned(i) ?? ""
+        gh_lookup_repo(cfg, repo, tr)
+    }
+}
+
+priv fn gh_lookup_repo(cfg: GithubConfig, repo: str, tr: Trace) -> Option<GithubRepoInfo>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let endpoint = "repos/${repo}"
+    let res = try gh_run(cfg, endpoint, tr)
+    let value = match res {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if !value.is_object() { return .None }
+    let web_opt = gh_or(gh_p_str(value, "html_url"), gh_p_str(value, "web_url"))
+    let .Some(web_raw) = web_opt else { return .None }
+    if web_raw.len() == 0 { return .None }
+    let path = match gh_p_str(value, "full_name") {
+        .Some(f) => f
+        .None => gh_own(repo)
+    }
+    let web = redact_secrets(web_raw)
+    .Some(GithubRepoInfo { path: path, web_url: web })
+}
+
+priv fn gh_repo_index(repos: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..repos.len() {
+        let r = repos.get_cloned(i) ?? ""
+        if r == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gh_own(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+priv fn gh_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(x) => Option.Some(x.clone())
+        .None => match b {
+            .Some(y) => Option.Some(y.clone())
+            .None => Option.None
+        }
+    }
+}
+
+priv fn gh_str_value(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    let t = s.trim()
+    if t.len() == 0 { .None } else { .Some(t.clone()) }
+}
+
+priv fn gh_id_value(v: view std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) {
+        let t = s.trim()
+        if t.len() > 0 { return .Some(t.clone()) }
+        return .None
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some("${n}")
+    }
+    .None
+}
+
+priv fn gh_p_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn gh_p_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(child) => {
+            let .Some(s) = child.as_str() else { return .None }
+            let t = s.trim()
+            if t.len() == 0 { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
+}
+
+priv fn gh_p_u64(v: std.json.Value, key: str, default: u64) -> u64 {
+    let .Some(child) = v.get_view(key) else { return default }
+    if child.as_u64() is .Some(n) { return n }
+    if child.as_i64() is .Some(i) {
+        if i >= 0 { return i.to_u64() }
+    }
+    default
+}
+
+priv fn gh_p_bool(v: std.json.Value, key: str, default: bool) -> bool {
+    let .Some(child) = v.get_view(key) else { return default }
+    child.as_bool() ?? default
+}
+
+priv fn gh_repo_name(v: std.json.Value) -> Option<str> {
+    let repo = v.get("repo") ?? std.json.Value.Null
+    let name = gh_p_str(repo, "name") ?? return .None
+    .Some(name)
+}
+
+priv fn gh_strip_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() { gh_own(s) } else { s[..end].clone() }
+}
+
+priv fn gh_last_segment(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[i + 1..].clone() }
+    }
+    gh_own(path)
+}
+
+priv fn gh_join_url(web_opt: Option<str>, suffix: str) -> Option<str> {
+    match web_opt {
+        .Some(w) => .Some("${w}${suffix}")
+        .None => .None
+    }
+}
+
+priv fn gh_write_repo(
+    mut w: std.json.Writer,
+    repo: str,
+    project_path: str,
+    project_name: str,
+    web_opt: Option<str>,
+) {
+    w.field_str("repo", repo)
+    w.field_str("project_path", project_path)
+    w.field_str("project_name", project_name)
+    if web_opt is .Some(web) {
+        w.field_str("web_url", web)
+    }
+}
+
+priv fn gh_normalize(raw: GithubRawEvent, info: GithubRepoInfo, created_now: str) -> Event {
+    let value = raw.value
+    let event_type_raw = raw.event_type
+    let event_type = if event_type_raw.ends_with("Event") {
+        event_type_raw[..event_type_raw.len() - 5].clone()
+    } else {
+        event_type_raw.clone()
+    }
+
+    let repo_raw = gh_repo_name(value) ?? ""
+    let repo_display = redact_secrets(repo_raw)
+    let path_raw = if info.path.trim().len() > 0 { info.path.trim() } else { repo_raw }
+    let project_path = redact_secrets(path_raw)
+    let project_name = gh_last_segment(project_path)
+    let web_opt: Option<str> = if info.web_url.trim().len() > 0 {
+        let w = redact_secrets(info.web_url.trim())
+        .Some(gh_strip_trailing_slash(w))
+    } else {
+        .None
+    }
+
+    let kind = ""
+    let raw_title = ""
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    if event_type == "Push" {
+        kind = "github_push"
+        let payload = gh_p_get(value, "payload")
+        let ref_raw = gh_p_str(payload, "ref") ?? "HEAD"
+        let ref_name = redact_secrets(ref_raw)
+        let commits = gh_p_get(payload, "commits")
+        let commits_len = if commits.is_array() { commits.len() } else { 0 }
+        let size = gh_p_u64(payload, "size", commits_len)
+        let commit_count = if commits_len > 0 { commits_len } else { size }
+        let commit_title = ""
+        let commit_sha = ""
+        if commits_len > 0 {
+            let last = commits.at(commits_len - 1) ?? std.json.Value.Null
+            let msg = gh_p_str(last, "message") ?? ""
+            commit_title = one_line(redact_secrets(msg))
+            commit_sha = gh_p_str(last, "sha") ?? ""
+        }
+        let head = gh_p_str(payload, "head") ?? ""
+        let commit_to = if head.len() > 0 { redact_secrets(head) } else { commit_sha }
+        let url = if commit_to.len() > 0 {
+            gh_join_url(web_opt, "/commit/${commit_to}") ?? ""
+        } else {
+            gh_join_url(web_opt, "") ?? ""
+        }
+        raw_title = if commit_title.len() > 0 {
+            "pushed to ${project_path}:${ref_name} - ${commit_title}"
+        } else {
+            "pushed to ${project_path}:${ref_name}"
+        }
+        w.field_str("action", "pushed")
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        w.field_str("ref", ref_name)
+        w.field_u64("size", size)
+        w.field_u64("commit_count", commit_count)
+        w.field_str("commit_title", commit_title)
+        w.field_str("commit_to", commit_to)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "PullRequest" {
+        kind = "github_pr"
+        let payload = gh_p_get(value, "payload")
+        let action_raw = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        let pr = gh_p_get(payload, "pull_request")
+        let number = gh_p_u64(pr, "number", gh_p_u64(payload, "number", 0))
+        let pr_title_raw = gh_p_str(pr, "title") ?? ""
+        let pr_title = redact_secrets(pr_title_raw)
+        let html_raw = gh_p_str(pr, "html_url") ?? ""
+        let html_url = if html_raw.len() > 0 { redact_secrets(html_raw) } else { "" }
+        let merged = gh_p_bool(pr, "merged", false)
+        let action = if merged {
+            "merged"
+        } else if action_raw.len() == 0 {
+            "updated"
+        } else {
+            redact_secrets(action_raw)
+        }
+        let head = gh_p_get(pr, "head")
+        let base = gh_p_get(pr, "base")
+        let head_ref = redact_secrets(gh_p_str(head, "ref") ?? "")
+        let base_ref = redact_secrets(gh_p_str(base, "ref") ?? "")
+        let url = if html_url.len() > 0 {
+            html_url.clone()
+        } else {
+            gh_join_url(web_opt, "/pull/${number}") ?? ""
+        }
+        raw_title = if pr_title_raw.len() > 0 {
+            "${action} PR #${number}: ${pr_title_raw}"
+        } else {
+            "${action} PR #${number}"
+        }
+        w.field_str("action", action)
+        w.field_u64("number", number)
+        w.field_str("title", pr_title)
+        w.field_str("html_url", html_url)
+        w.field_bool("merged", merged)
+        w.field_str("head_ref", head_ref)
+        w.field_str("base_ref", base_ref)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "PullRequestReview" {
+        kind = "github_pr_review"
+        let payload = gh_p_get(value, "payload")
+        let action_raw = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        let action = if action_raw.len() == 0 { gh_own("created") } else { redact_secrets(action_raw) }
+        let review = gh_p_get(payload, "review")
+        let state = redact_secrets(gh_p_str(review, "state") ?? "")
+        let pr = gh_p_get(payload, "pull_request")
+        let number = gh_p_u64(pr, "number", gh_p_u64(payload, "number", 0))
+        let pr_title_raw = gh_p_str(pr, "title") ?? ""
+        let pr_title = redact_secrets(pr_title_raw)
+        let html_raw = gh_p_str(pr, "html_url") ?? ""
+        let html_url = if html_raw.len() > 0 { redact_secrets(html_raw) } else { "" }
+        let merged = gh_p_bool(pr, "merged", false)
+        let head = gh_p_get(pr, "head")
+        let base = gh_p_get(pr, "base")
+        let head_ref = redact_secrets(gh_p_str(head, "ref") ?? "")
+        let base_ref = redact_secrets(gh_p_str(base, "ref") ?? "")
+        let url = if html_url.len() > 0 {
+            html_url.clone()
+        } else {
+            gh_join_url(web_opt, "/pull/${number}") ?? ""
+        }
+        let state_suffix = if state.len() > 0 { " (${state})" } else { "" }
+        raw_title = if pr_title_raw.len() > 0 {
+            "${action} review on PR #${number}: ${pr_title_raw}${state_suffix}"
+        } else {
+            "${action} review on PR #${number}${state_suffix}"
+        }
+        w.field_str("action", action)
+        w.field_str("state", state)
+        w.field_u64("number", number)
+        w.field_str("title", pr_title)
+        w.field_str("html_url", html_url)
+        w.field_bool("merged", merged)
+        w.field_str("head_ref", head_ref)
+        w.field_str("base_ref", base_ref)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "Issues" {
+        kind = "github_issue"
+        let payload = gh_p_get(value, "payload")
+        let action_raw = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        let action = if action_raw.len() == 0 { gh_own("updated") } else { redact_secrets(action_raw) }
+        let issue = gh_p_get(payload, "issue")
+        let number = gh_p_u64(issue, "number", gh_p_u64(payload, "number", 0))
+        let title_raw = gh_p_str(issue, "title") ?? ""
+        let title = redact_secrets(title_raw)
+        let html_raw = gh_or(gh_p_str(issue, "html_url"), gh_p_str(issue, "url")) ?? ""
+        let html_url = if html_raw.len() > 0 { redact_secrets(html_raw) } else { "" }
+        let url = if html_url.len() > 0 {
+            html_url.clone()
+        } else {
+            gh_join_url(web_opt, "/issues/${number}") ?? ""
+        }
+        raw_title = if title_raw.len() > 0 {
+            "${action} issue #${number}: ${title_raw}"
+        } else {
+            "${action} issue #${number}"
+        }
+        w.field_str("action", action)
+        w.field_u64("number", number)
+        w.field_str("title", title)
+        w.field_str("html_url", html_url)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "IssueComment" {
+        kind = "github_issue_comment"
+        let payload = gh_p_get(value, "payload")
+        let action_raw = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        let action = if action_raw.len() == 0 { gh_own("created") } else { redact_secrets(action_raw) }
+        let comment = gh_p_get(payload, "comment")
+        let issue = gh_p_get(payload, "issue")
+        let number = gh_p_u64(issue, "number", gh_p_u64(payload, "number", 0))
+        let issue_title_raw = gh_p_str(issue, "title") ?? ""
+        let issue_title = redact_secrets(issue_title_raw)
+        let body_raw = gh_p_str(comment, "body") ?? ""
+        let body = redact_secrets(body_raw)
+        let comment_url = gh_p_str(comment, "html_url") ?? ""
+        let issue_url = gh_or(gh_p_str(issue, "html_url"), gh_p_str(issue, "url")) ?? ""
+        let html_raw = if comment_url.len() > 0 { comment_url } else { issue_url }
+        let html_url = if html_raw.len() > 0 { redact_secrets(html_raw) } else { "" }
+        let url = if html_url.len() > 0 {
+            html_url.clone()
+        } else {
+            gh_join_url(web_opt, "/issues/${number}") ?? ""
+        }
+        let title_text = if issue_title_raw.len() > 0 { issue_title_raw } else { one_line(body_raw) }
+        raw_title = if title_text.len() > 0 {
+            "${action} comment on issue #${number}: ${title_text}"
+        } else {
+            "${action} comment on issue #${number}"
+        }
+        w.field_str("action", action)
+        w.field_u64("number", number)
+        w.field_str("title", issue_title)
+        w.field_str("body", body)
+        w.field_str("html_url", html_url)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "Create" || event_type == "Delete" {
+        let is_create = event_type == "Create"
+        kind = if is_create { "github_create" } else { "github_delete" }
+        let payload = gh_p_get(value, "payload")
+        let ref_type_raw = gh_or(gh_p_str(payload, "ref_type"), gh_p_str(value, "ref_type")) ?? ""
+        let ref_raw = gh_or(gh_p_str(payload, "ref"), gh_p_str(value, "ref")) ?? ""
+        let ref_type = redact_secrets(ref_type_raw)
+        let ref_name = redact_secrets(ref_raw)
+        let action = if is_create { "created" } else { "deleted" }
+        raw_title = if ref_type.len() > 0 && ref_name.len() > 0 {
+            "${action} ${ref_type} ${ref_name}"
+        } else if ref_type.len() > 0 {
+            "${action} ${ref_type}"
+        } else if ref_name.len() > 0 {
+            "${action} ${ref_name}"
+        } else {
+            "${action} repository"
+        }
+        let url = gh_join_url(web_opt, "") ?? ""
+        w.field_str("action", action)
+        w.field_str("ref_type", ref_type)
+        w.field_str("ref", ref_name)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else if event_type == "Release" {
+        kind = "github_release"
+        let payload = gh_p_get(value, "payload")
+        let action_raw = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        let action = if action_raw.len() == 0 { gh_own("published") } else { redact_secrets(action_raw) }
+        let release = gh_p_get(payload, "release")
+        let tag = redact_secrets(gh_p_str(release, "tag_name") ?? "")
+        let name = redact_secrets(gh_p_str(release, "name") ?? "")
+        let html_raw = gh_p_str(release, "html_url") ?? ""
+        let html_url = if html_raw.len() > 0 { redact_secrets(html_raw) } else { "" }
+        let label = if tag.len() > 0 { tag.clone() } else { name.clone() }
+        raw_title = if label.len() == 0 {
+            "${action} release"
+        } else if tag.len() > 0 && name.len() > 0 && name != tag {
+            "${action} release ${label}: ${name}"
+        } else {
+            "${action} release ${label}"
+        }
+        let url = if html_url.len() > 0 {
+            html_url.clone()
+        } else if tag.len() > 0 {
+            gh_join_url(web_opt, "/releases/tag/${tag}") ?? ""
+        } else {
+            gh_join_url(web_opt, "") ?? ""
+        }
+        w.field_str("action", action)
+        w.field_str("tag_name", tag)
+        w.field_str("name", name)
+        w.field_str("html_url", html_url)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+        if url.len() > 0 { w.field_str("url", url) }
+    } else {
+        kind = "github_other"
+        let payload = gh_p_get(value, "payload")
+        let action = gh_or(gh_p_str(payload, "action"), gh_p_str(value, "action")) ?? ""
+        raw_title = if action.len() > 0 {
+            "${event_type}: ${action}"
+        } else {
+            event_type.clone()
+        }
+        w.field_str("event_type", event_type)
+        w.field_str("action", action)
+        gh_write_repo(mut w, repo_display, project_path, project_name, web_opt)
+    }
+
+    w.end_object()
+    let payload_json = w.finish()
+    let id_hash = sha256_hex("github|${raw.event_id}")
+    let short = id_hash[..16].clone()
+    let id = "evt_${short}"
+
+    Event {
+        id: id
+        source: "github"
+        kind: kind
+        started_at: format_rfc3339(raw.created_at)
+        ended_at: .None
+        project_id: .None
+        title: .Some(clean_title(raw_title, GH_TITLE_MAX))
+        payload_json: payload_json
+        confidence: 0.0
+        created_at: created_now.clone()
+    }
+}

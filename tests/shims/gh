@@ -1,0 +1,77 @@
+#!/bin/sh
+# Fake GitHub CLI for tests.
+#
+# Logs each invocation to $GH_SHIM_LOG (or <root>/calls.log), then serves JSON
+# fixtures from $GH_SHIM_FIXTURES (or <root>/fixtures/github, else
+# <root>/fixtures):
+#   events_p<N>.json      -> `gh api user/events?per_page=100&page=<N>`
+#   repo_<owner>_<repo>.json or repos/<owner>/<repo>.json -> `gh api repos/<owner>/<repo>`
+# Modes:
+#   $GH_SHIM_FIXTURES/error_mode (or GH_SHIM_ERROR=1) -> exit 1 with auth error
+#   $GH_SHIM_FIXTURES/slow_repos (or GH_SHIM_SLOW_REPOS=1) -> sleep 0.3 around
+#     repo lookups and record in-flight overlap counts in overlap.log
+set -u
+
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname -- "$dir")
+if [ -n "${GH_SHIM_FIXTURES:-}" ]; then
+  fixtures="$GH_SHIM_FIXTURES"
+elif [ -d "$root/fixtures/github" ]; then
+  fixtures="$root/fixtures/github"
+else
+  fixtures="$root/fixtures"
+fi
+log="${GH_SHIM_LOG:-$root/calls.log}"
+
+endpoint=""
+for arg in "$@"; do endpoint="$arg"; done
+printf '%s\n' "$*" >> "$log"
+
+if [ -n "${GH_SHIM_ERROR:-}" ] || [ -f "$fixtures/error_mode" ]; then
+  echo "${GH_SHIM_ERROR_MESSAGE:-HTTP 401: Bad credentials}" >&2
+  exit 1
+fi
+
+case "$endpoint" in
+  user/events*|/user/events*)
+    ep="${endpoint#/}"
+    page=$(printf '%s' "$ep" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
+    [ -n "$page" ] || page=1
+    f="$fixtures/events_p${page}.json"
+    if [ -f "$f" ]; then
+      cat "$f"
+    else
+      echo "api error: 401 Unauthorized" >&2
+      exit 1
+    fi
+    ;;
+  repos/*|/repos/*)
+    if [ -n "${GH_SHIM_SLOW_REPOS:-}" ] || [ -f "$fixtures/slow_repos" ]; then
+      touch "$fixtures/active_$$"
+      sleep 0.3
+      ls "$fixtures"/active_* 2>/dev/null | wc -l | tr -d ' ' >> "$fixtures/overlap.log"
+      rm -f "$fixtures/active_$$"
+    fi
+    ep="${endpoint#/}"
+    full="${ep#repos/}"
+    case "$full" in
+      *\?*) full="${full%%\?*}" ;;
+    esac
+    if [ -f "$fixtures/repos/${full}.json" ]; then
+      cat "$fixtures/repos/${full}.json"
+    else
+      safe=$(printf '%s' "$full" | tr '/' '_')
+      f="$fixtures/repo_${safe}.json"
+      if [ -f "$f" ]; then
+        cat "$f"
+      else
+        echo "404 Not Found" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  *)
+    echo "unexpected endpoint: $endpoint" >&2
+    exit 1
+    ;;
+esac
