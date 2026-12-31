@@ -137,8 +137,8 @@ test "zed fixture parses modern and legacy threads, tools, redaction and window"
 
         let cmds = zdt_kind(out.events, "command")
         assert cmds.len() == 1
-        assert zdt_title_of(cmds[0]) == "cargo test"
-        assert zdt_pstr(cmds[0], "command") == "cargo test"
+        assert zdt_title_of(cmds[0]) == "npm test"
+        assert zdt_pstr(cmds[0], "command") == "npm test"
         assert zdt_pstr(cmds[0], "tool") == "terminal"
         assert cmds[0].id == zdt_evt_id("zed|${modern_id}|m2|2")
 

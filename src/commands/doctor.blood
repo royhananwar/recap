@@ -257,13 +257,20 @@ pub fn doctor_run(
     out.push("\nAgent & IDE collectors:\n")
     let stores = recap.detect_agent_stores(cfg.clone())
     for store in stores {
-        let state = if store.found { "found".clone() } else { "not found".clone() }
-        let where = if store.paths.len() == 0 {
+        let where = if store.paths.len() > 0 {
+            recap.join_with(store.paths.clone(), ", ")
+        } else if store.key == "claude_desktop" && !std.os.macos() {
             "macOS only".clone()
         } else {
-            recap.join_with(store.paths.clone(), ", ")
+            "".clone()
         }
-        out.push("  ${store.title}: $state — $where\n")
+        if store.found {
+            out.push("  ${store.title}: found — $where\n")
+        } else if where.len() > 0 {
+            out.push("  ${store.title}: not found — $where\n")
+        } else {
+            out.push("  ${store.title}: not found\n")
+        }
     }
 
     // Collector state

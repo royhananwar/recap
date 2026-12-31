@@ -1,11 +1,10 @@
 namespace recap
 
-// Git history collector ported from src/collectors/git.rs.
+// Git history collector.
 // Shared discovery helpers (`git_root_for`, `discover_repos`,
-// `canonical_repo_root`, `origin_project_path`) mirror the Rust API while
-// paths are plain `str` values. `collect_git` assembles the candidate roots
-// (configured scan roots expanded + touched roots), `collect_git_roots`
-// mirrors Rust's `collect` core (explicit roots + touched).
+// `canonical_repo_root`, `origin_project_path`) use plain `str` paths.
+// `collect_git` assembles the candidate roots (configured scan roots expanded
+// + touched roots); `collect_git_roots` is the explicit-roots + touched core.
 
 priv const MAX_GIT_WORKERS: u64 = 8
 priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000
@@ -136,7 +135,7 @@ priv fn git_status_text(status: std.sys.Exit) -> str {
 
 /// Run `git -C <root> <args...>` via `env -u` so ambient repository variables
 /// cannot override `-C` (std.sys.Command exposes no env-mutation helper in
-/// Blood 0.0.28). Returns stdout on success or a Rust-compatible error text.
+/// Blood 0.0.28). Returns stdout on success or a short error text.
 fn git_run(root: str, args: [str]) -> Result<str, GitRunError> needs { std.sys.Process } {
     let sub = if args.len() > 0 { args[0].clone() } else { "command" }
     let cmd = std.sys.command("env")
@@ -467,8 +466,8 @@ priv fn branch_from_decorations(decorations: str) -> str {
 /// Collect git events for the window across candidate roots assembled from
 /// `cfg.scan_roots` (tilde-expanded, discovered up to depth 3) plus the
 /// caller-supplied `touched` repository roots (typically from
-/// `touched_repo_roots(events)`). Emits the candidate-repo trace line that
-/// Rust's `collect_range` emitted before calling `git::collect`.
+/// `touched_repo_roots(events)`). Emits the candidate-repo trace line before
+/// collecting.
 pub fn collect_git(
     cfg: GitConfig,
     req: CollectRequest,
@@ -515,9 +514,8 @@ fails { CollectorError } {
     collect_git_roots(req, filtered, touched, tr)?
 }
 
-/// Core collector mirroring Rust `git::collect(cfg, req, roots, touched)`:
-/// explicit candidate roots plus touched roots, parallel per-root scans, and
-/// deterministic merge in root order.
+/// Core collector: explicit candidate roots plus touched roots, parallel
+/// per-root scans, and deterministic merge in root order.
 pub fn collect_git_roots(
     req: CollectRequest,
     roots: Vec<str>,

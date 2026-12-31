@@ -43,7 +43,7 @@ pub fn confidence(top: f64, runner_up: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Small path / JSON / string helpers (Rust Path/serde_json parity)
+// Small path / JSON / string helpers
 // ---------------------------------------------------------------------------
 
 priv fn payload_of(payload_json: str) -> std.json.Value {
@@ -84,8 +84,8 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
-/// Lexical path-component count matching Rust `Path::components().count()` for
-/// the absolute paths used here (root component counts as one).
+/// Lexical path-component count for the absolute paths used here (root
+/// component counts as one).
 priv fn path_segments_count(path: str) -> u64 {
     let p = normalize_path(path)
     if p.len() == 0 { return 0 }
@@ -276,7 +276,7 @@ pub fn seed_projects(events: Vec<Event>, cfg: Config) -> Vec<Project>
 needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 fails { sql.Error } {
     // Working-directory signals only. File paths are too noisy to seed plain
-    // (non-git) projects from (they point into ~/.cargo, ~/.nvm, temp dirs, ...).
+    // (non-git) projects from (they point into ~/.cache, ~/.nvm, temp dirs, ...).
     let candidates: Vec<str> = []
     let dir_candidates: Vec<str> = []
     for event in events {

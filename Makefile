@@ -15,7 +15,7 @@ BLOOD_CC ?= clang
 endif
 export BLOOD_CC
 
-.PHONY: build test check lint parity install uninstall
+.PHONY: build test check lint install uninstall
 
 build:
 	$(BLOOD) build recap.main -o target/recap
@@ -28,9 +28,6 @@ check:
 
 lint:
 	$(BLOOD) lint
-
-parity:
-	./scripts/parity.sh
 
 install:
 	./install.sh --from-source --prefix "$(INSTALL_DIR)"

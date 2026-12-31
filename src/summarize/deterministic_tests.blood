@@ -35,7 +35,7 @@ test "commit_led_summary" {
     let events: Vec<recap.Event> = [
         det_mk_event("evt_1", "prompt", .Some("Fix the login redirect bug"), "{}", .Some("proj_a")),
         det_mk_event("evt_2", "file_write", .Some("/repo/src/login.rs"), "{\"file_path\":\"/repo/src/login.rs\"}", .Some("proj_a")),
-        det_mk_event("evt_3", "command", .Some("cargo test"), "{\"command\":\"cargo test\"}", .Some("proj_a")),
+        det_mk_event("evt_3", "command", .Some("npm test"), "{\"command\":\"npm test\"}", .Some("proj_a")),
         det_mk_event("evt_4", "git_commit", .Some("fix: login redirect"), "{}", .Some("proj_a")),
     ]
     let s = recap.summarize_session_rule(det_mk_session("ses_x", .Some("proj_a")), events, "recap")
@@ -44,7 +44,7 @@ test "commit_led_summary" {
     assert s.outcome == "Committed 1: fix: login redirect"
     assert s.project == "recap"
     assert s.files_touched.len() == 1 && s.files_touched[0] == "/repo/src/login.rs"
-    assert s.commands_run.len() == 1 && s.commands_run[0] == "cargo test"
+    assert s.commands_run.len() == 1 && s.commands_run[0] == "npm test"
     assert s.open_questions.len() == 0
     assert s.blockers.len() == 0
     assert s.confidence == 1.0

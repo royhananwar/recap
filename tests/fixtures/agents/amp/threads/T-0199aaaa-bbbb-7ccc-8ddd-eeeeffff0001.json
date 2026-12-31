@@ -49,7 +49,7 @@
           "id": "toolu_01",
           "name": "Bash",
           "input": {
-            "cmd": "cargo test",
+            "cmd": "npm test",
             "cwd": "/Users/dev/my%20project"
           }
         }

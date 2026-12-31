@@ -187,7 +187,7 @@ test "tool use mappings" {
                 {"type": "tool_use", "id": "call_edit", "name": "Edit", "input": {"file_path": "/repo/src/edit.rs"}},
                 {"type": "tool_use", "id": "call_multi", "name": "MultiEdit", "input": {"file_path": "/repo/src/multi.rs"}},
                 {"type": "tool_use", "id": "call_nb", "name": "NotebookEdit", "input": {"notebook_path": "/repo/nb.ipynb"}},
-                {"type": "tool_use", "id": "call_bash", "name": "Bash", "input": {"command": "cargo test"}},
+                {"type": "tool_use", "id": "call_bash", "name": "Bash", "input": {"command": "npm test"}},
                 {"type": "tool_use", "id": "call_glob", "name": "Glob", "input": {"pattern": "src/**/*.rs"}},
                 {"type": "tool_use", "id": "call_grep", "name": "Grep", "input": {"pattern": "TODO", "path": "src"}}
             ]"#,
@@ -221,8 +221,8 @@ test "tool use mappings" {
 
         let cmds = cc_by_kind(out.events, "command")
         assert cmds.len() == 1
-        assert cc_title_is(cmds[0], "cargo test")
-        assert cc_pstr(cc_payload(cmds[0]), "command") == "cargo test"
+        assert cc_title_is(cmds[0], "npm test")
+        assert cc_pstr(cc_payload(cmds[0]), "command") == "npm test"
         assert cc_pstr(cc_payload(cmds[0]), "tool_use_id") == "call_bash"
 
         let calls = cc_by_kind(out.events, "tool_call")

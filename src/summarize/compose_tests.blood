@@ -315,7 +315,7 @@ priv fn cpt_digest_check_daily(digest: view std.json.Value, body: str) -> str {
     if cpt_digest_session_array_len(digest, 0, 0, "files_touched") != 2 { return "daily files len" }
     if cpt_digest_session_array_str(digest, 0, 0, "files_touched", 0) != "auth.rs" { return "daily file 0" }
     if cpt_digest_session_array_str(digest, 0, 0, "files_touched", 1) != "session.rs" { return "daily file 1" }
-    if cpt_digest_session_array_str(digest, 0, 0, "commands_run", 0) != "cargo test" { return "daily command" }
+    if cpt_digest_session_array_str(digest, 0, 0, "commands_run", 0) != "npm test" { return "daily command" }
     if cpt_digest_session_array_str(digest, 0, 0, "activity", 0) != "accepted MR !7: Fix login timeout" { return "daily activity" }
     if cpt_digest_session_array_str(digest, 0, 0, "open_questions", 0) != "Should retries use backoff?" { return "daily question" }
     if cpt_digest_session_bool(digest, 0, 0, "discussion_only") { return "daily discussion_only" }
@@ -507,7 +507,7 @@ priv fn cpt_serve(listener: std.os.Fd, mode: str, expected: u64) needs { std.sys
 }
 
 // ---------------------------------------------------------------------------
-// Fixtures (ported from Rust compose tests)
+// Fixtures
 // ---------------------------------------------------------------------------
 
 priv fn cpt_summary(project: str, goal: str, outcome: str) -> SessionSummary {
@@ -556,7 +556,7 @@ priv fn cpt_compose_inputs() -> Vec<SessionInput> {
         outcome: "Committed 2: Handle session expiry in auth; Add login retry".clone()
         project: "billing-api".clone()
         files_touched: ["/repo/src/auth.rs".clone(), "/repo/src/session.rs".clone()]
-        commands_run: ["cargo test".clone()]
+        commands_run: ["npm test".clone()]
         open_questions: ["Should retries use backoff?".clone()]
         blockers: []
         confidence: 1.0
@@ -618,7 +618,7 @@ priv fn cpt_week_fixture() -> (WeekReport, Vec<SessionInput>) {
         outcome: "Committed 2: Handle session expiry in auth; Add login retry".clone()
         project: "billing-api".clone()
         files_touched: ["/repo/src/auth.rs".clone()]
-        commands_run: ["cargo test".clone()]
+        commands_run: ["npm test".clone()]
         open_questions: ["Should retries use backoff?".clone()]
         blockers: []
         confidence: 0.0

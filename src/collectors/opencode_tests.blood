@@ -246,7 +246,7 @@ test "v2_only_db_emits_expected_events" {
         insert_v2_message(path, "msg_u_old", "ses_v2", "user", 0, ms(2026, 12, 24, 23, 30), r#"{"text":"old prompt"}"#)?
         insert_v2_message(path, "msg_syn", "ses_v2", "system", 2, ms(2026, 12, 25, 9, 40), r#"{"text":"system noise"}"#)?
         insert_v2_message(path, "msg_a1", "ses_v2", "assistant", 3, ms(2026, 12, 25, 10, 0), r#"{"content":[]}"#)?
-        insert_v2_part(path, "prt_shell", "msg_a1", "ses_v2", 1, "tool", .Some("call_shell"), ms(2026, 12, 25, 10, 1), r#"{"type":"tool","id":"call_shell","name":"shell","state":{"status":"completed","input":{"command":"cargo test"}}}"#)?
+        insert_v2_part(path, "prt_shell", "msg_a1", "ses_v2", 1, "tool", .Some("call_shell"), ms(2026, 12, 25, 10, 1), r#"{"type":"tool","id":"call_shell","name":"shell","state":{"status":"completed","input":{"command":"npm test"}}}"#)?
         insert_v2_part(path, "prt_read", "msg_a1", "ses_v2", 2, "tool", .Some("call_read"), ms(2026, 12, 25, 10, 2), r#"{"type":"tool","id":"call_read","name":"read","state":{"status":"completed","input":{"filePath":"/work/recap/src/main.rs"}}}"#)?
         insert_v2_part(path, "prt_write", "msg_a1", "ses_v2", 3, "tool", .Some("call_write"), ms(2026, 12, 25, 10, 3), r#"{"type":"tool","id":"call_write","name":"write","state":{"status":"completed","input":{"path":"/work/recap/src/util.rs"}}}"#)?
         insert_v2_part(path, "prt_edit", "msg_a1", "ses_v2", 4, "tool", .Some("call_edit"), ms(2026, 12, 25, 10, 4), r#"{"type":"tool","id":"call_edit","name":"edit","state":{"status":"completed","input":{"filePath":"/work/recap/src/config.rs"}}}"#)?
@@ -297,8 +297,8 @@ test "v2_only_db_emits_expected_events" {
         let commands = find_kind(events, "command")
         assert commands.len() == 1
         let cmd = events[commands[0]]
-        assert cmd.title is .Some("cargo test")
-        assert payload_str(cmd, "command") == "cargo test"
+        assert cmd.title is .Some("npm test")
+        assert payload_str(cmd, "command") == "npm test"
         assert payload_str(cmd, "tool") == "shell"
         assert payload_str(cmd, "tool_use_id") == "call_shell"
 
@@ -416,7 +416,7 @@ test "legacy_only_db_emits_expected_events" {
         insert_legacy_message(path, "ml_u_old", "ses_legacy", "user", ms(2026, 12, 24, 23, 30))?
         insert_legacy_message(path, "ml_u_other", "ses_legacy_old", "user", ms(2026, 12, 24, 9, 30))?
         insert_legacy_part(path, "pl_prompt", "ml_u1", "ses_legacy", ms(2026, 12, 25, 9, 30), r#"{"type":"text","text":"Refactor the legacy parser"}"#)?
-        insert_legacy_part(path, "pl_bash", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 1), r#"{"type":"tool","tool":"bash","callID":"call_legacy_bash","state":{"status":"completed","input":{"command":"cargo build"}}}"#)?
+        insert_legacy_part(path, "pl_bash", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 1), r#"{"type":"tool","tool":"bash","callID":"call_legacy_bash","state":{"status":"completed","input":{"command":"npm run build"}}}"#)?
         insert_legacy_part(path, "pl_read", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 2), r#"{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"/work/legacy/src/lib.rs"}}}"#)?
         insert_legacy_part(path, "pl_write", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 3), r#"{"type":"tool","tool":"write","state":{"status":"completed","input":{"path":"/work/legacy/src/new.rs"}}}"#)?
         insert_legacy_part(path, "pl_glob", "ml_a1", "ses_legacy", ms(2026, 12, 25, 10, 4), r#"{"type":"tool","tool":"glob","state":{"status":"completed","input":{"pattern":"**/*.rs"}}}"#)?
@@ -443,8 +443,8 @@ test "legacy_only_db_emits_expected_events" {
         let commands = find_kind(events, "command")
         assert commands.len() == 1
         let cmd = events[commands[0]]
-        assert cmd.title is .Some("cargo build")
-        assert payload_str(cmd, "command") == "cargo build"
+        assert cmd.title is .Some("npm run build")
+        assert payload_str(cmd, "command") == "npm run build"
         assert payload_str(cmd, "tool_use_id") == "call_legacy_bash"
 
         let reads = find_kind(events, "file_read")

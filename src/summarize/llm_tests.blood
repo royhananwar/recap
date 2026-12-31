@@ -481,7 +481,7 @@ test "transport error is prefixed and redacted" {
     }
 }
 
-test "usage parsing and formatting matches rust contract" {
+test "usage parsing and formatting matches contract" {
     let u = try { recap.parse_chat_usage(USAGE_JSON)? } catch { _ => return }
     match u {
         .Some(parsed) => {

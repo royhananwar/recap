@@ -145,7 +145,7 @@ priv fn run_class(s: str, from: u64, kind: u64) -> u64 {
 
 /// End of a token pattern starting at `i`, if one of the fixed-prefix secret
 /// tokens (`sk-`, `ghp_`, `AKIA`, `xox?-`, `AIza`, `glpat-`, `npm_`, `pypi-`,
-/// JWT `eyJ...`) matches. Mirrors the first ten Rust redaction patterns.
+/// JWT `eyJ...`) matches. Covers the common secret patterns.
 priv fn bytes_startwith(s: str, i: u64, pat: str) -> bool {
     if i + pat.len() > s.len() { return false }
     for k in 0..pat.len() {

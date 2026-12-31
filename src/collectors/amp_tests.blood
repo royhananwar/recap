@@ -78,8 +78,8 @@ test "amp fixture parses thread messages timestamps tools and window" {
 
         let cmds = att_kind(out.events, "command")
         assert cmds.len() == 1
-        assert att_title_of(cmds[0]) == "cargo test"
-        assert att_pstr(cmds[0], "command") == "cargo test"
+        assert att_title_of(cmds[0]) == "npm test"
+        assert att_pstr(cmds[0], "command") == "npm test"
         assert att_pstr(cmds[0], "tool") == "Bash"
         assert cmds[0].id == att_evt_id("amp|${sid}|m1|1")
 

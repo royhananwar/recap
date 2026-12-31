@@ -635,8 +635,8 @@ pub fn render_raw(report: DailyReport, events: Map<str, Event>, timezone: str) -
     out
 }
 
-/// JSON export shape: identical to serde_json output of Rust `DailyReport`
-/// (generated_at is skipped, fields in declaration order, compact).
+/// JSON export shape for `DailyReport` (generated_at is skipped, fields in
+/// declaration order, compact).
 @derive(std.Json)
 pub struct DailyReportJson {
     pub date: str

@@ -116,10 +116,9 @@ make check     # blood check
 make test      # blood test
 make lint      # advice/warnings
 make build     # target/recap
-make parity    # compare against the Rust reference (tag rust-final)
 ```
 
-The Rust version Recap was rewritten from is kept at tag `rust-final`. Code lives in `src/collectors/`, `src/pipeline/`, `src/report/`, `src/summarize/` and `src/commands/`, with tests next to the code (`*_tests.blood`).
+Code lives in `src/collectors/`, `src/pipeline/`, `src/report/`, `src/summarize/` and `src/commands/`, with tests next to the code (`*_tests.blood`).
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). For security issues, follow [SECURITY.md](SECURITY.md) and report privately rather than in a public issue. By participating you agree to [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 

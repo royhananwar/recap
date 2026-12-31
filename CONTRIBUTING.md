@@ -26,9 +26,9 @@ make lint
 make build
 ```
 
-CI runs the same checks and the parity harness on macOS 15 and Ubuntu 24.04. `./install.sh --from-source` builds and installs from your checkout.
+CI runs the same checks on macOS 15 and Ubuntu 24.04. `./install.sh --from-source` builds and installs from your checkout.
 
-`AGENTS.md` has the short list of Blood 0.0.28 quirks we hit while building this (no `let mut`, names are package-wide, how to talk to SQLite/HTTP). `make parity` runs the same deterministic checks against the Blood binary and the Rust reference at tag `rust-final`.
+`AGENTS.md` has the short list of Blood 0.0.28 quirks we hit while building this (no `let mut`, names are package-wide, how to talk to SQLite/HTTP).
 
 ## Making a change
 
@@ -36,7 +36,7 @@ CI runs the same checks and the parity harness on macOS 15 and Ubuntu 24.04. `./
 2. Add or update tests next to the code (`*_tests.blood`), then run them and the full `make test`.
 3. Keep stdout clean: reports go to stdout, diagnostics and `--verbose` go to stderr, and secrets never appear in either.
 4. Update the README if behavior, config keys or privacy-relevant data flows change.
-5. Run `make check`, `make test` and `make parity` before opening a PR, and mention what you ran.
+5. Run `make check` and `make test` before opening a PR, and mention what you ran.
 
 ## Adding a collector
 

@@ -1,12 +1,12 @@
-/// LLM recap composition (daily, weekly, standup) ported from the Rust
-/// `summarize::llm` compose/digest/prompt/parse/repair/fallback pipeline.
+/// LLM recap composition (daily, weekly, standup): digest, prompt, parse,
+/// citation repair and deterministic fallback.
 namespace recap
 
 // ---------------------------------------------------------------------------
-// Prompts (verbatim from Rust src/summarize/llm.rs)
+// Prompts
 // ---------------------------------------------------------------------------
 
-pub const CP_COMPOSE_SYSTEM_PROMPT: str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
+pub const CP_COMPOSE_SYSTEM_PROMPT: str = r#"You write a developer's daily recap from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","projects":[{"project":"name","sessions":[{"session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":19,"commits":["subject",...],"files_touched":["main.blood",...],"commands_run":["npm test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
 
 Write the recap as a teammate would say it in standup: for each project, 1 to 4 short bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE and SUMMARISE what was actually accomplished, what is still in progress and what is blocked. Group related commits, files and activity into themes instead of listing them one by one; you may mention a commit count, a key file, a command, an MR or issue when it helps. Use ONLY facts present in the input — never invent numbers, names, files, tickets or outcomes; keep names, numbers and ticket/MR IDs accurate. Mention every blocker and open question in a bullet. If a project's sessions are unrelated, one bullet per session or theme is fine.
 
@@ -16,7 +16,7 @@ Reply with ONLY a JSON object: {"projects":[{"project":"<exact project name>","b
 
 pub const CP_COMPOSE_REPAIR_PROMPT: str = r#"Your previous reply was not a valid recap JSON object of the shape {"projects":[{"project":"<name>","bullets":[{"text":"...","sessions":["<session id>"]}]}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
-pub const CP_WEEK_SYSTEM_PROMPT: str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
+pub const CP_WEEK_SYSTEM_PROMPT: str = r#"You write a developer's weekly recap from structured activity facts. You receive one JSON object {"range_start":"YYYY-MM-DD","range_end":"YYYY-MM-DD","timezone":"...","projects":[{"project":"recap","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["main.blood",...],"commands_run":["npm test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]}.
 
 For each project write the weekly outcome as 1 to 4 standup-style bullets (each at most 160 characters, one line, plain text, no markdown) that COLLATE the week's sessions: group related commits, files and activity into themes, mention counts, names, files, commits or ticket/MR IDs only when accurate, and never invent facts. Also set a short theme phrase per project. List recurring blockers (at most 4; only ones present in the facts; omit or [] if none) and next-week items (at most 5; "continue" for unfinished or in-progress work, "follow_up" for open questions). Bullets must cite the session id(s) their facts came from, using the ids exactly as given in "session".
 
@@ -26,7 +26,7 @@ Reply with ONLY a JSON object: {"projects":[{"project":"<exact name>","theme":"<
 
 pub const CP_WEEK_REPAIR_PROMPT: str = r#"Your previous reply was not a valid weekly recap JSON object of the shape {"projects":[{"project":"<exact name>","theme":"<short theme phrase>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"recurring_blockers":["..."],"next_week":[{"text":"...","kind":"continue"|"follow_up"}]}. Reply again with ONLY that JSON object, one entry per input project, bullets as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
-pub const CP_STANDUP_SYSTEM_PROMPT: str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["llm.rs",...],"commands_run":["cargo test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
+pub const CP_STANDUP_SYSTEM_PROMPT: str = r#"You write a developer's standup update from structured activity facts. You receive one JSON object {"date":"YYYY-MM-DD","timezone":"...","yesterday":{"date":"YYYY-MM-DD","projects":[{"project":"name","sessions":[{"date":"2026-12-24","session":"5114d1c5","time":"06:27–07:15","goal":"...","outcome":"...","commit_count":3,"commits":["subject",...],"files_touched":["main.blood",...],"commands_run":["npm test",...],"activity":["pushed to ...","accepted MR !7: ..."],"blockers":["..."],"open_questions":["..."],"discussion_only":false,"prompts":["user ask or follow-up",...],"last_reply":"..."}]}]},"today":{"date":"YYYY-MM-DD","projects":[...]},"blockers":[{"project":"...","text":"..."}]}.
 
 For yesterday and today write 1 to 3 short standup-style bullets per project (each at most 140 characters, one line, plain text, no markdown) summarising what was done or is in progress, grouping related commits, files and activity into themes; omit a project's entry only if it had nothing meaningful. For blockers, mention each real blocker or open question (at most 5), phrased naturally, with the project it belongs to and the session ids it came from; if none, return an empty blockers array. Use ONLY the facts; never invent numbers, names, or ticket IDs; keep names and IDs accurate.
 
@@ -37,7 +37,7 @@ Reply with ONLY a JSON object: {"yesterday":[{"project":"<exact name>","bullets"
 pub const CP_STANDUP_REPAIR_PROMPT: str = r#"Your previous reply was not a valid standup JSON object of the shape {"yesterday":[{"project":"<exact name>","bullets":[{"text":"...","sessions":["<session id>"]}]}],"today":[...],"blockers":[{"text":"...","project":"<exact name>","sessions":["<session id>"]}]}. Reply again with ONLY that JSON object, one entry per relevant project per day, bullets/blockers as non-empty single-line strings citing valid session ids from the input — no markdown fences, no commentary."#;
 
 // ---------------------------------------------------------------------------
-// Limits (ported from Rust)
+// Limits
 // ---------------------------------------------------------------------------
 
 pub const CP_COMPOSE_MAX_SESSIONS_PER_PROJECT: u64 = 24
@@ -53,7 +53,7 @@ pub const CP_DIGEST_LAST_REPLY_MAX_CHARS: u64 = 400
 pub const CP_COMPOSE_MAX_TOKENS: u64 = 8000
 
 // ---------------------------------------------------------------------------
-// Digest JSON wire structs (mirror Rust build_digest / digest_projects_for)
+// Digest JSON wire structs
 // ---------------------------------------------------------------------------
 
 @derive(std.Json)
@@ -218,7 +218,7 @@ priv fn cp_input_local_date(ts: str, tz: time.TimeZone, fallback: str) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Digest builders (ported from Rust)
+// Digest builders
 // ---------------------------------------------------------------------------
 
 priv fn cp_evidence_event_ids(input: SessionInput) -> Vec<str> {
@@ -950,7 +950,7 @@ priv fn cp_validate_standup_citations(
 }
 
 // ---------------------------------------------------------------------------
-// Resolve citations to report bullets (Rust resolve_cited_bullets)
+// Resolve citations to report bullets
 // ---------------------------------------------------------------------------
 
 priv fn cp_resolve_cited_bullets(

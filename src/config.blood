@@ -665,7 +665,7 @@ priv fn push_opt_str(mut out: str, key: str, v: Option<str>) {
     if v is .Some(s) { out.push("$key = ${toml_quote(s)}\n") }
 }
 
-/// Serialize the resolved config as TOML (section order and keys as Rust).
+/// Serialize the resolved config as TOML (stable section order and keys).
 pub fn Config.to_toml(c: Config) -> str {
     let out = ""
     out.push("[general]\n")

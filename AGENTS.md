@@ -19,4 +19,3 @@ export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefau
 - No `let mut` (locals are mutable until borrowed); no `+` on `str`; no `if let` (use `is .Some(x)` or `let .Some(x) = v else { ... }`).
 - All files share namespace `recap`, so every top-level function/type name must be unique across the package — prefix private helpers.
 - Use the typed `sql` + `sql.sqlite` layer for the database, `http.ClientFetch` for HTTPS in main, and avoid `regex.Matcher` in native code paths (hand-parse instead).
-- The Rust implementation is preserved at tag `rust-final` and is the behavioral spec; it is not in the working tree.

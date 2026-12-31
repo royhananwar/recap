@@ -35,11 +35,11 @@
             "ToolUse": {
               "id": "toolu_1",
               "name": "terminal",
-              "raw_input": "{\"command\":\"cargo test\"}",
+              "raw_input": "{\"command\":\"npm test\"}",
               "input": {
                 "type": "json",
                 "value": {
-                  "command": "cargo test"
+                  "command": "npm test"
                 }
               },
               "is_input_complete": true

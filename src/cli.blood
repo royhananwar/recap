@@ -127,9 +127,7 @@ priv fn days_in_month(year: u64, month: u64) -> u64 {
     }
 }
 
-/// Strict `YYYY-MM-DD` check (real calendar date). The full date parser lives
-/// in util.blood; this mirrors Rust `util::parse_date(..).is_some()` for CLI
-/// preprocessing.
+/// Strict `YYYY-MM-DD` check (real calendar date) for CLI preprocessing.
 pub fn is_valid_date(s: str) -> bool {
     if s.len() != 10 { return false }
     if s.byte(4) != '-' || s.byte(7) != '-' { return false }
@@ -144,8 +142,8 @@ pub fn is_valid_date(s: str) -> bool {
     day <= days_in_month(year, month)
 }
 
-/// Rewrite a bare date in the first positional slot to `day <date>`, matching
-/// Rust `cli::preprocess_args`. `args` excludes the program name.
+/// Rewrite a bare date in the first positional slot to `day <date>`.
+/// `args` excludes the program name.
 pub fn preprocess_args(args: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0

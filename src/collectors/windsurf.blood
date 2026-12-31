@@ -114,7 +114,7 @@ priv fn ws_default_root() -> str needs { std.sys.Env, std.sys.Fs } {
     if ws_is_dir(mac) { return mac }
     let linux = std.path.join(home, ".config/Windsurf/User")
     if ws_is_dir(linux) { return linux }
-    mac
+    if std.os.linux() { linux } else { mac }
 }
 
 priv fn ws_user_dir(root: str) -> str needs { std.sys.Fs } {
