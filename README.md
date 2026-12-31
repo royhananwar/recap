@@ -2,6 +2,8 @@
 
 Reconstruct your workday from tools you already use. Recap reads local AI coding-agent and IDE sessions (Claude Code, OpenCode, GitHub Copilot CLI/Chat, Cursor, Windsurf, Claude Desktop, Codex CLI, Gemini CLI, Aider, Cline/Roo/Kilo, Continue, Amp, Zed), Git activity, and (opt-in) GitHub and GitLab activity, groups everything into work sessions, infers projects, and generates concise, evidence-backed daily, weekly and standup summaries — local-first by default, no API key needed, no LLM required.
 
+**Status (0.x):** validated on macOS 15+ (Apple Silicon) only. Recap is written in Blood 0.0.28, which is early pre-alpha and pinned in `package.blood` — expect occasional toolchain rough edges and breaking upstream changes. Tier 1 collectors (Claude Code, OpenCode, Copilot CLI/Chat, Cursor, Windsurf, Claude Desktop) are validated against real stores; Tier 2 collectors (Codex, Gemini, Aider, Cline/Roo/Kilo, Continue, Amp, Zed) are built from documented formats and fixture-tested only. See [SECURITY.md](SECURITY.md) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
 **This build is the Blood rewrite.** The CLI, store, collectors, pipeline, reports and LLM layer are written in [Blood](https://github.com/anomalyco/blood) 0.0.28 (pinned in `package.blood`) and compile to a single native binary. It keeps the same CLI surface, config path (`~/.config/recap/config.toml`) and SQLite schema as the previous Rust implementation, so existing history and configuration carry over unchanged. The last Rust commit is tagged `rust-final`.
 
 New in this rewrite: a GitHub (`gh`) collector, twelve local agent/IDE collectors, and a provider-agnostic OpenAI-compatible LLM layer — connect any endpoint with an endpoint URL and an API key, not just OpenCode Go.
