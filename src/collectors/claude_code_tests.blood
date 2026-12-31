@@ -1,0 +1,814 @@
+namespace recap
+
+priv fn cc_cfg_for(root: str) -> ClaudeCodeConfig {
+    ClaudeCodeConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cc_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-15T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-16T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn cc_jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cc_jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn cc_json_val(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? std.json.Value.Null
+}
+
+priv fn cc_make_line(
+    kind: str,
+    ts: str,
+    uuid: str,
+    sid: str,
+    role: str,
+    content: std.json.Value,
+    with_meta: bool,
+) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    b.push("type", cc_jstr(kind))
+    b.push("timestamp", cc_jstr(ts))
+    b.push("uuid", cc_jstr(uuid))
+    b.push("sessionId", cc_jstr(sid))
+    b.push("cwd", cc_jstr("/repo"))
+    b.push("gitBranch", cc_jstr("main"))
+    if with_meta { b.push("isMeta", cc_jbool(false)) }
+    let msg = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    msg.push("role", cc_jstr(role))
+    msg.push("content", content)
+    b.push("message", msg.finish())
+    b.finish().encode()
+}
+
+priv fn cc_user_line(ts: str, uuid: str, sid: str, text: str) -> str {
+    cc_make_line("user", ts, uuid, sid, "user", cc_jstr(text), true)
+}
+
+priv fn cc_user_blocks(ts: str, uuid: str, sid: str, blocks: std.json.Value) -> str {
+    cc_make_line("user", ts, uuid, sid, "user", blocks, false)
+}
+
+priv fn cc_assistant_line(ts: str, uuid: str, sid: str, blocks: std.json.Value) -> str {
+    cc_make_line("assistant", ts, uuid, sid, "assistant", blocks, false)
+}
+
+priv fn cc_write_jsonl(root: str, rel: str, lines: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(root, rel)
+    let parent = std.path.parent(p) ?? root.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    let body = ""
+    for i in 0..lines.len() {
+        if i > 0 { body.push("\n") }
+        body.push(lines[i])
+    }
+    if body.len() > 0 { body.push("\n") }
+    std.sys.Fs.write(p, std.bytes.of_str(body))?
+}
+
+priv fn cc_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cc_pget(p: std.json.Value, key: str) -> std.json.Value {
+    p.get(key) ?? std.json.Value.Null
+}
+
+priv fn cc_pstr(p: std.json.Value, key: str) -> str {
+    let v = cc_pget(p, key)
+    if v.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn cc_pbool_is(p: std.json.Value, key: str, want: bool) -> bool {
+    let v = cc_pget(p, key)
+    if v.as_bool() is .Some(b) { b == want } else { false }
+}
+
+priv fn cc_by_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn cc_title_is(ev: Event, want: str) -> bool {
+    ev.title is .Some(t) && t == want
+}
+
+priv fn cc_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn cc_event_with_title(events: Vec<Event>, title: str) -> Option<Event> {
+    for e in events {
+        if e.title is .Some(t) && t == title { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn cc_evt_id(source: str) -> str {
+    let h = recap.sha256_hex(source)
+    let short = h[..16].clone()
+    "evt_$short"
+}
+
+test "prompt string and text blocks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-prompt")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-1"
+        let lines: [str] = [
+            cc_user_line("2026-01-15T10:00:00Z", "u1", sid, "Fix the login bug"),
+            cc_user_blocks(
+                "2026-01-15T10:00:05Z",
+                "u2",
+                sid,
+                cc_json_val(r#"[{"type": "text", "text": "Also add a regression test"}]"#),
+            ),
+            cc_assistant_line(
+                "2026-01-15T10:00:10Z",
+                "a1",
+                sid,
+                cc_json_val(r#"[{"type": "text", "text": "Sure, working on it.\nSecond line"}]"#),
+            ),
+        ]
+        cc_write_jsonl(root, "proj/sess-1.jsonl", lines)?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 3
+        assert out.warnings.len() == 0
+
+        let prompts = cc_by_kind(out.events, "prompt")
+        assert prompts.len() == 2
+        assert cc_title_is(prompts[0], "Fix the login bug")
+        let p0 = cc_payload(prompts[0])
+        assert cc_pstr(p0, "text") == "Fix the login bug"
+        assert cc_pstr(p0, "session_id") == sid
+        assert cc_pstr(p0, "uuid") == "u1"
+        assert cc_pstr(p0, "cwd") == "/repo"
+        assert cc_pstr(p0, "git_branch") == "main"
+        assert cc_pstr(p0, "file").ends_with("sess-1.jsonl")
+
+        assert cc_title_is(prompts[1], "Also add a regression test")
+        assert cc_pstr(cc_payload(prompts[1]), "uuid") == "u2"
+
+        let texts = cc_by_kind(out.events, "assistant_text")
+        assert texts.len() == 1
+        assert cc_title_is(texts[0], "Sure, working on it. Second line")
+        assert cc_pstr(cc_payload(texts[0]), "text") == "Sure, working on it. Second line"
+        assert cc_pstr(cc_payload(texts[0]), "uuid") == "a1"
+    }
+}
+
+test "tool use mappings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-tools")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-tools"
+        let blocks = cc_json_val(
+            r#"[
+                {"type": "thinking", "thinking": "secret thoughts"},
+                {"type": "tool_use", "id": "call_read", "name": "Read", "input": {"file_path": "/repo/src/main.rs"}},
+                {"type": "tool_use", "id": "call_read2", "name": "Read", "input": {"path": "/repo/src/alt.rs"}},
+                {"type": "tool_use", "id": "call_write", "name": "Write", "input": {"file_path": "/repo/src/new.rs", "content": "x"}},
+                {"type": "tool_use", "id": "call_edit", "name": "Edit", "input": {"file_path": "/repo/src/edit.rs"}},
+                {"type": "tool_use", "id": "call_multi", "name": "MultiEdit", "input": {"file_path": "/repo/src/multi.rs"}},
+                {"type": "tool_use", "id": "call_nb", "name": "NotebookEdit", "input": {"notebook_path": "/repo/nb.ipynb"}},
+                {"type": "tool_use", "id": "call_bash", "name": "Bash", "input": {"command": "cargo test"}},
+                {"type": "tool_use", "id": "call_glob", "name": "Glob", "input": {"pattern": "src/**/*.rs"}},
+                {"type": "tool_use", "id": "call_grep", "name": "Grep", "input": {"pattern": "TODO", "path": "src"}}
+            ]"#,
+        )
+        let lines: [str] = [cc_assistant_line("2026-01-15T11:00:00Z", "a-tools", sid, blocks)]
+        cc_write_jsonl(root, "proj/tools.jsonl", lines)?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        // thinking block is skipped: 9 tool_use blocks emitted.
+        assert out.events.len() == 9
+        assert cc_by_kind(out.events, "assistant_text").len() == 0
+
+        let reads = cc_by_kind(out.events, "file_read")
+        assert reads.len() == 2
+        assert cc_title_is(reads[0], "/repo/src/main.rs")
+        assert cc_pstr(cc_payload(reads[0]), "file_path") == "/repo/src/main.rs"
+        assert cc_pstr(cc_payload(reads[0]), "tool_use_id") == "call_read"
+        assert cc_pstr(cc_payload(reads[0]), "tool") == "Read"
+        assert cc_pstr(cc_payload(reads[1]), "file_path") == "/repo/src/alt.rs"
+        assert cc_pstr(cc_payload(reads[1]), "tool_use_id") == "call_read2"
+
+        let writes = cc_by_kind(out.events, "file_write")
+        assert writes.len() == 4
+        assert cc_pstr(cc_payload(writes[0]), "file_path") == "/repo/src/new.rs"
+        assert cc_pstr(cc_payload(writes[0]), "tool_use_id") == "call_write"
+        assert cc_pstr(cc_payload(writes[1]), "file_path") == "/repo/src/edit.rs"
+        assert cc_pstr(cc_payload(writes[2]), "file_path") == "/repo/src/multi.rs"
+        assert cc_pstr(cc_payload(writes[3]), "file_path") == "/repo/nb.ipynb"
+        assert cc_pstr(cc_payload(writes[3]), "tool") == "NotebookEdit"
+
+        let cmds = cc_by_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert cc_title_is(cmds[0], "cargo test")
+        assert cc_pstr(cc_payload(cmds[0]), "command") == "cargo test"
+        assert cc_pstr(cc_payload(cmds[0]), "tool_use_id") == "call_bash"
+
+        let calls = cc_by_kind(out.events, "tool_call")
+        assert calls.len() == 2
+        assert cc_pstr(cc_payload(calls[0]), "tool") == "Glob"
+        assert cc_pstr(cc_payload(calls[0]), "tool_use_id") == "call_glob"
+        assert cc_title_of(calls[0]).starts_with("Glob ")
+        assert cc_pstr(cc_payload(calls[0]), "summary").contains("src/**/*.rs")
+        assert cc_title_of(calls[1]).starts_with("Grep ")
+
+        for ev in out.events {
+            let p = cc_payload(ev)
+            assert cc_pstr(p, "session_id") == sid
+            assert cc_pstr(p, "cwd") == "/repo"
+            assert cc_pstr(p, "git_branch") == "main"
+            assert cc_pstr(p, "uuid") == "a-tools"
+            assert ev.source == "claude_code"
+            assert ev.started_at == "2026-01-15T11:00:00Z"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+        }
+    }
+}
+
+test "tool error emitted and non error tool result ignored" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-err")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-err"
+        let blocks = cc_json_val(
+            r#"[
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_x",
+                    "is_error": true,
+                    "content": "Error: permission denied for /etc/passwd\nstack line 2"
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_ok",
+                    "is_error": false,
+                    "content": "ok output"
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_ok2",
+                    "content": "no is_error flag"
+                },
+                {"type": "text", "text": "Why did that fail?"}
+            ]"#,
+        )
+        let lines: [str] = [cc_user_blocks("2026-01-15T12:00:00Z", "u-err", sid, blocks)]
+        cc_write_jsonl(root, "proj/err.jsonl", lines)?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 2
+        let errs = cc_by_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert cc_title_is(errs[0], "Error: permission denied for /etc/passwd")
+        let p = cc_payload(errs[0])
+        assert cc_pstr(p, "tool_use_id") == "call_x"
+        assert cc_pstr(p, "error").contains("stack line 2")
+        assert cc_pstr(p, "session_id") == sid
+
+        let prompts = cc_by_kind(out.events, "prompt")
+        assert prompts.len() == 1
+        assert cc_title_is(prompts[0], "Why did that fail?")
+    }
+}
+
+test "tool error array content and long first line truncated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-err2")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let xs = std.text.repeat("x", 300)
+        let long = "Boom $xs"
+        let long_json = cc_jstr(long).encode()
+        let blocks_s = "[{\"type\": \"tool_result\", \"tool_use_id\": \"call_y\", \"is_error\": true, \"content\": [{\"type\": \"text\", \"text\": ${long_json}}, {\"type\": \"text\", \"text\": \"more\"}]}]"
+        let blocks = cc_json_val(blocks_s)
+        let lines: [str] = [cc_user_blocks("2026-01-15T12:05:00Z", "u-err2", "sess-err2", blocks)]
+        cc_write_jsonl(root, "proj/err2.jsonl", lines)?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        let title = cc_title_of(out.events[0])
+        assert std.text.char_count(title) <= 120
+        assert title.starts_with("Boom")
+        assert cc_pstr(cc_payload(out.events[0]), "error").contains("more")
+    }
+}
+
+test "ignores meta system progress thinking and malformed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-ignore")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let meta_user = cc_json_val(r#"{
+            "type": "user",
+            "timestamp": "2026-01-15T10:00:00Z",
+            "uuid": "meta",
+            "sessionId": "sess-ignore",
+            "isMeta": true,
+            "message": {"role": "user", "content": "Caveat: injected meta"}
+        }"#).encode()
+        let lines: [str] = [
+            meta_user,
+            cc_json_val(r#"{"type": "system", "timestamp": "2026-01-15T10:00:01Z", "uuid": "sys", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "progress", "timestamp": "2026-01-15T10:00:02Z", "uuid": "prog", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "file-history-snapshot", "timestamp": "2026-01-15T10:00:03Z", "uuid": "fhs", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "queue-operation", "timestamp": "2026-01-15T10:00:04Z", "uuid": "qo", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "last-prompt", "timestamp": "2026-01-15T10:00:05Z", "uuid": "lp", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "surprise", "timestamp": "2026-01-15T10:00:06Z", "uuid": "unk", "sessionId": "sess-ignore"}"#).encode(),
+            cc_json_val(r#"{"type": "assistant", "timestamp": "2026-01-15T10:00:07Z", "uuid": "think", "sessionId": "sess-ignore", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}]}}"#).encode(),
+            "this is not json at all",
+            "{\"type\": \"user\", broken",
+        ]
+        cc_write_jsonl(root, "proj/ignore.jsonl", lines)?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 1
+        assert out.warnings[0].contains("2 malformed")
+        assert out.cursor is .None
+    }
+}
+
+test "window filtering is half open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-win")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-win"
+        let lines: [str] = [
+            cc_user_line("2026-01-14T23:59:59Z", "u-before", sid, "before start"),
+            cc_user_line("2026-01-15T00:00:00Z", "u-start", sid, "at start"),
+            cc_user_line("2026-01-15T23:59:59Z", "u-late", sid, "before end"),
+            cc_user_line("2026-01-16T00:00:00Z", "u-end", sid, "at end (excluded)"),
+            cc_user_line("2026-01-17T00:00:00Z", "u-after", sid, "after end"),
+            // Offset timestamp: 2026-01-15T06:00:00+07:00 == 2026-01-14T23:00:00Z (excluded).
+            cc_user_line("2026-01-15T06:00:00+07:00", "u-offset", sid, "offset excluded"),
+            // Missing / bad timestamp lines are skipped.
+            cc_json_val(r#"{"type": "user", "uuid": "u-nots", "sessionId": "sess-win", "message": {"role": "user", "content": "no ts"}}"#).encode(),
+            cc_json_val(r#"{"type": "user", "timestamp": "not-a-timestamp", "uuid": "u-badts", "sessionId": "sess-win", "message": {"role": "user", "content": "bad ts"}}"#).encode(),
+        ]
+        cc_write_jsonl(root, "proj/win.jsonl", lines)?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        let texts: Vec<str> = Vec.new<str>()
+        for ev in out.events {
+            texts.push(cc_title_of(ev))
+        }
+        assert texts.len() == 2
+        assert texts[0] == "at start"
+        assert texts[1] == "before end"
+        assert out.cursor is .Some(c) && c == "2026-01-15T23:59:59Z"
+    }
+}
+
+test "subagent transcript is included" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-sub")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-parent"
+        let sub_session = cc_json_val(r#"{
+            "type": "user",
+            "timestamp": "2026-01-15T13:00:00Z",
+            "uuid": "sub-u1",
+            "sessionId": "sess-parent",
+            "cwd": "/repo",
+            "gitBranch": "main",
+            "isSidechain": true,
+            "message": {"role": "user", "content": "Explore the codebase"}
+        }"#).encode()
+        let sub_assistant = cc_assistant_line(
+            "2026-01-15T13:00:05Z",
+            "sub-a1",
+            sid,
+            cc_json_val(r#"[{"type": "tool_use", "id": "call_sub", "name": "Read", "input": {"file_path": "/repo/a.rs"}}]"#),
+        )
+        cc_write_jsonl(root, "proj/sess-parent.jsonl", [
+            cc_user_line("2026-01-15T12:30:00Z", "main-u1", sid, "Main prompt"),
+        ])?
+        cc_write_jsonl(root, "proj/sess-parent/subagents/agent-abc.jsonl", [
+            sub_session,
+            sub_assistant,
+        ])?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 3
+        let titles: Vec<str> = Vec.new<str>()
+        for ev in out.events {
+            titles.push(cc_title_of(ev))
+        }
+        assert titles.len() == 3
+        assert titles[0] == "Main prompt"
+        assert titles[1] == "Explore the codebase"
+        assert titles[2] == "/repo/a.rs"
+
+        let .Some(sub_prompt) = cc_event_with_title(out.events, "Explore the codebase") else { assert false }
+        assert cc_pstr(cc_payload(sub_prompt), "file").contains("subagents/agent-abc.jsonl")
+
+        let reads = cc_by_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert cc_pstr(cc_payload(reads[0]), "tool_use_id") == "call_sub"
+
+        // Main transcript events are not flagged; subagent transcript events are.
+        let .Some(main_prompt) = cc_event_with_title(out.events, "Main prompt") else { assert false }
+        assert cc_pbool_is(cc_payload(main_prompt), "is_subagent", false)
+        assert cc_pbool_is(cc_payload(sub_prompt), "is_subagent", true)
+        assert cc_pbool_is(cc_payload(reads[0]), "is_subagent", true)
+    }
+}
+
+test "subagent flag is per file and every payload has it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-flag")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-flag"
+        let assistant_blocks = cc_json_val(r#"[
+            {"type": "text", "text": "Every payload carries the flag."},
+            {"type": "tool_use", "id": "call_flag", "name": "Bash", "input": {"command": "ls"}},
+            {"type": "tool_use", "id": "call_flag_read", "name": "Read", "input": {"file_path": "/repo/x.rs"}}
+        ]"#)
+        cc_write_jsonl(root, "proj/sess-flag.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-main", sid, "Main prompt"),
+            cc_assistant_line("2026-01-15T10:00:01Z", "a-main", sid, assistant_blocks),
+        ])?
+        cc_write_jsonl(root, "proj/sess-flag/subagents/agent-a.jsonl", [
+            cc_user_line("2026-01-15T10:01:00Z", "u-sub", sid, "Sub prompt"),
+            cc_assistant_line("2026-01-15T10:01:01Z", "a-sub", sid, assistant_blocks),
+        ])?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 8
+        for ev in out.events {
+            let p = cc_payload(ev)
+            let is_sub_file = cc_pstr(p, "file").contains("/subagents/")
+            assert cc_pbool_is(p, "is_subagent", is_sub_file)
+        }
+    }
+}
+
+test "subagents filename does not mark transcript as subagent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-subname")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        cc_write_jsonl(root, "proj/subagents.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-f", "sess-f", "File named subagents"),
+        ])?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert cc_pbool_is(cc_payload(out.events[0]), "is_subagent", false)
+    }
+}
+
+test "event ids are deterministic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-det")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-det"
+        cc_write_jsonl(root, "proj/sess-det.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "uuid-det-1", sid, "Prompt"),
+            cc_assistant_line(
+                "2026-01-15T10:00:01Z",
+                "uuid-det-2",
+                sid,
+                cc_json_val(r#"[
+                    {"type": "thinking", "thinking": "x"},
+                    {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "/repo/x.rs"}},
+                    {"type": "text", "text": "Done"}
+                ]"#),
+            ),
+        ])?
+
+        let cfg = cc_cfg_for(root)
+        let first = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+        let second = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+        let ids1: Vec<str> = Vec.new<str>()
+        for ev in first.events { ids1.push(ev.id.clone()) }
+        let ids2: Vec<str> = Vec.new<str>()
+        for ev in second.events { ids2.push(ev.id.clone()) }
+        assert ids1.len() == ids2.len()
+        for i in 0..ids1.len() {
+            assert ids1[i] == ids2[i]
+        }
+
+        let expected_prompt = cc_evt_id("claude_code|${sid}|uuid-det-1|0")
+        let expected_read = cc_evt_id("claude_code|${sid}|uuid-det-2|1")
+        let expected_text = cc_evt_id("claude_code|${sid}|uuid-det-2|2")
+        assert ids1.len() == 3
+        assert ids1[0] == expected_prompt
+        assert ids1[1] == expected_read
+        assert ids1[2] == expected_text
+        for id in ids1 {
+            assert id.starts_with("evt_")
+            assert id.len() == 20
+        }
+    }
+}
+
+test "block index counts all blocks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-idx")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-idx"
+        cc_write_jsonl(root, "proj/idx.jsonl", [
+            cc_assistant_line(
+                "2026-01-15T10:00:00Z",
+                "uuid-idx",
+                sid,
+                cc_json_val(r#"[{"type": "thinking", "thinking": "skip me"}, {"type": "tool_use", "id": "call_idx", "name": "Bash", "input": {"command": "ls"}}]"#),
+            ),
+        ])?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        let expected = cc_evt_id("claude_code|${sid}|uuid-idx|1")
+        assert out.events[0].id == expected
+    }
+}
+
+test "redacts secrets everywhere" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-secret")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-secret"
+        let secret = "sk-test1234567890abcdefghijklmnop"
+        let lines: [str] = [
+            cc_user_line("2026-01-15T10:00:00Z", "u-sec-1", sid, "Use key sk-test1234567890abcdefghijklmnop to call the API"),
+            cc_assistant_line(
+                "2026-01-15T10:00:01Z",
+                "a-sec-2",
+                sid,
+                cc_json_val(r#"[
+                    {"type": "tool_use", "id": "call_bash", "name": "Bash",
+                     "input": {"command": "curl -H 'Authorization: Bearer sk-test1234567890abcdefghijklmnop' https://example.com"}},
+                    {"type": "tool_use", "id": "call_grep", "name": "Grep",
+                     "input": {"pattern": "sk-test1234567890abcdefghijklmnop"}}
+                ]"#),
+            ),
+            cc_user_blocks(
+                "2026-01-15T10:00:02Z",
+                "u-sec-3",
+                sid,
+                cc_json_val(r#"[{
+                    "type": "tool_result",
+                    "tool_use_id": "call_bash",
+                    "is_error": true,
+                    "content": "auth failed with token sk-test1234567890abcdefghijklmnop"
+                }]"#),
+            ),
+        ]
+        cc_write_jsonl(root, "proj/sec.jsonl", lines)?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 4
+        for ev in out.events {
+            let title = cc_title_of(ev)
+            assert !title.contains(secret)
+            assert !ev.payload_json.contains(secret)
+        }
+        assert cc_title_is(out.events[0], "Use key [REDACTED] to call the API")
+        assert cc_pstr(cc_payload(out.events[0]), "text").contains("[REDACTED]")
+    }
+}
+
+test "missing root returns error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-missing")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let missing = std.path.join(root, "does-not-exist")
+        let r = try { recap.collect_claude_code(cc_cfg_for(missing), cc_window(), recap.Trace.off())? }
+        match r {
+            .Err(err) => {
+                assert err.message.contains("not found")
+                assert err.message.contains("does-not-exist")
+            }
+            .Ok(_) => assert false
+        }
+
+        // A regular file where a directory is expected is also an error.
+        let file = std.path.join(root, "a-file")
+        std.sys.Fs.write(file, std.bytes.of_str("nope"))?
+        let r2 = try { recap.collect_claude_code(cc_cfg_for(file), cc_window(), recap.Trace.off())? }
+        assert r2 is .Err(_)
+    }
+}
+
+test "fallback session id and uuid are deterministic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-fallback")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let lines: [str] = [
+            cc_json_val(r#"{"type": "user", "timestamp": "2026-01-15T10:00:00Z", "message": {"role": "user", "content": "No session or uuid"}}"#).encode(),
+            cc_json_val(r#"{"type": "user", "timestamp": "2026-01-15T10:00:05Z", "message": {"role": "user", "content": "Second line, still none"}}"#).encode(),
+        ]
+        cc_write_jsonl(root, "proj/fallback-stem.jsonl", lines)?
+
+        let cfg = cc_cfg_for(root)
+        let first = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+        let second = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+        assert first.events.len() == 2
+        assert first.events[0].id == second.events[0].id
+        assert first.events[1].id == second.events[1].id
+        assert first.events[0].id != first.events[1].id
+        assert cc_pstr(cc_payload(first.events[0]), "session_id") == "fallback-stem"
+
+        let expected0 = cc_evt_id("claude_code|fallback-stem|fallback-stem#L0|0")
+        let expected1 = cc_evt_id("claude_code|fallback-stem|fallback-stem#L1|0")
+        assert first.events[0].id == expected0
+        assert first.events[1].id == expected1
+    }
+}
+
+test "events are sorted and cursor is latest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-sort")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-sort"
+        cc_write_jsonl(root, "proj/b.jsonl", [
+            cc_user_line("2026-01-15T15:00:00Z", "u-late", sid, "late"),
+        ])?
+        cc_write_jsonl(root, "proj/a.jsonl", [
+            cc_user_line("2026-01-15T09:00:00Z", "u-early", sid, "early"),
+            cc_user_line("2026-01-15T12:00:00Z", "u-mid", sid, "mid"),
+        ])?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 3
+        assert out.events[0].started_at == "2026-01-15T09:00:00Z"
+        assert out.events[1].started_at == "2026-01-15T12:00:00Z"
+        assert out.events[2].started_at == "2026-01-15T15:00:00Z"
+        assert out.cursor is .Some(c) && c == "2026-01-15T15:00:00Z"
+    }
+}
+
+test "empty root yields no events" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-empty")?
+        defer tmp.close_quiet()
+        let out = recap.collect_claude_code(cc_cfg_for(tmp.path()), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+    }
+}
+
+test "long titles are truncated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-long")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-long"
+        let long_prompt = std.text.repeat("p", 400)
+        let dd = std.text.repeat("d/", 100)
+        let long_path = "/repo/$dd"
+        let long_cmd = std.text.repeat("c", 400)
+        let long_text = std.text.repeat("t", 400)
+        let lp = cc_jstr(long_path).encode()
+        let lc = cc_jstr(long_cmd).encode()
+        let lt = cc_jstr(long_text).encode()
+        let blocks_s = "[{\"type\": \"tool_use\", \"id\": \"c1\", \"name\": \"Read\", \"input\": {\"file_path\": ${lp}}}, {\"type\": \"tool_use\", \"id\": \"c2\", \"name\": \"Bash\", \"input\": {\"command\": ${lc}}}, {\"type\": \"text\", \"text\": ${lt}}]"
+        cc_write_jsonl(root, "proj/long.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-long", sid, long_prompt),
+            cc_assistant_line("2026-01-15T10:00:01Z", "a-long", sid, cc_json_val(blocks_s)),
+        ])?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 4
+        let prompts = cc_by_kind(out.events, "prompt")
+        assert prompts.len() == 1
+        assert std.text.char_count(cc_title_of(prompts[0])) <= 200
+        let reads = cc_by_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert std.text.char_count(cc_title_of(reads[0])) <= 120
+        let cmds = cc_by_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert std.text.char_count(cc_title_of(cmds[0])) <= 120
+        let texts = cc_by_kind(out.events, "assistant_text")
+        assert texts.len() == 1
+        assert std.text.char_count(cc_title_of(texts[0])) <= 280
+        assert std.text.char_count(cc_pstr(cc_payload(texts[0]), "text")) <= 280
+    }
+}
+
+test "non jsonl files and nested dirs are handled" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-files")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sid = "sess-files"
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.write(std.path.join(proj, "notes.txt"), std.bytes.of_str("not a transcript\n"))?
+        std.sys.Fs.write(std.path.join(proj, "readme.json"), std.bytes.of_str("{}"))?
+        cc_write_jsonl(root, "proj/deep/nested/sess-files.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-files", sid, "Nested prompt"),
+        ])?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert cc_title_is(out.events[0], "Nested prompt")
+    }
+}
+
+test "prompt payload does not truncate but title does single line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-ws")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let prompt = "Line one\n\nLine   two\twith tabs"
+        cc_write_jsonl(root, "proj/ws.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-ws", "sess-ws", prompt),
+        ])?
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out.events.len() == 1
+        assert cc_title_is(out.events[0], "Line one Line two with tabs")
+        assert cc_pstr(cc_payload(out.events[0]), "text") == prompt
+    }
+}
+
+test "trace line reports counts and mtime skips" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-trace")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        cc_write_jsonl(root, "proj/fresh.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-fresh", "sess-trace", "Fresh prompt"),
+        ])?
+        cc_write_jsonl(root, "proj/old.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-old", "sess-trace", "Old prompt"),
+        ])?
+        let old_path = std.path.join(root, "proj/old.jsonl")
+        std.sys.Fs.set_times(old_path, .Omit, .At { value: std.time.Timestamp { ns: 0i64 } })?
+
+        let out = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.on())?
+        assert out.events.len() == 1
+        assert cc_title_is(out.events[0], "Fresh prompt")
+        let expected = "claude_code: ${root}: 2 jsonl file(s), 1 parsed, 1 skipped (mtime), 1 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_claude_code(cc_cfg_for(root), cc_window(), recap.Trace.off())?
+        assert out2.events.len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "root resolution honors CLAUDE_CONFIG_DIR and home fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cc-root")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let claude_dir = std.path.join(base, "claude-cfg")
+        cc_write_jsonl(claude_dir, "projects/proj/env.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-env", "sess-env", "Env prompt"),
+        ])?
+
+        let patch = std.sys.EnvPatch.new().set("CLAUDE_CONFIG_DIR", claude_dir)?
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.Clock.Live, std.sys.Stdio.Null } {
+            let cfg = ClaudeCodeConfig { enabled: true, path: .None }
+            let out = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+            assert out.events.len() == 1
+            assert cc_title_is(out.events[0], "Env prompt")
+        }
+
+        let fake_home = std.path.join(base, "home")
+        cc_write_jsonl(fake_home, ".claude/projects/proj/home.jsonl", [
+            cc_user_line("2026-01-15T10:00:00Z", "u-home", "sess-home", "Home prompt"),
+        ])?
+        let patch2 = std.sys.EnvPatch.new().set("HOME", fake_home)?.unset("CLAUDE_CONFIG_DIR")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch2), std.sys.Clock.Live, std.sys.Stdio.Null } {
+            let cfg = ClaudeCodeConfig { enabled: true, path: .None }
+            let out = recap.collect_claude_code(cfg, cc_window(), recap.Trace.off())?
+            assert out.events.len() == 1
+            assert cc_title_is(out.events[0], "Home prompt")
+        }
+    }
+}
