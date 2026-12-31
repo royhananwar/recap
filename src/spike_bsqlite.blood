@@ -1,0 +1,396 @@
+/// M0 Task 0.3 spike: read/write the existing Recap SQLite database through
+/// both the direct `bsqlite` API and the typed `sql` / `sql.sqlite` layer.
+namespace recap.spike_bsqlite
+
+/// Exact v1 schema DDL from the rewrite plan (§3.2 / src/db.rs MIGRATIONS[0]).
+priv const V1_MIGRATION_SQL: str = """
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL,
+    started_at TEXT NOT NULL, ended_at TEXT, project_id TEXT, title TEXT,
+    payload_json TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
+    project_id TEXT, summary_json TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS session_events (
+    session_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, event_id));
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT,
+    aliases_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS summaries (
+    id TEXT PRIMARY KEY, period_start TEXT NOT NULL, period_end TEXT NOT NULL,
+    kind TEXT NOT NULL, markdown TEXT NOT NULL, model TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS collector_state (
+    source TEXT PRIMARY KEY, last_cursor TEXT, last_run_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_events_started_at ON events(started_at);
+CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_session_events_event ON session_events(event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_root ON projects(root_path) WHERE root_path IS NOT NULL;
+"""
+
+/// Path of the real Recap database relative to $HOME.
+priv const REAL_DB_REL: str = ".local/share/recap/recap.db"
+
+/// Copy `source` into `dest_dir/recap.db` without opening the original with
+/// SQLite/bsqlite. Returns the copy's path.
+priv fn snapshot_copy(source: str, dest_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dest = std.path.join(dest_dir, "recap.db")
+    let _ = std.sys.Fs.copy_file(source, dest)?
+    dest
+}
+
+/// Copy $HOME/.local/share/recap/recap.db into `dest_dir`, or return `.None`
+/// when no real database is present on this machine.
+priv fn copy_real_db_if_present(dest_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.len() == 0 { return .None }
+    let source = std.path.join(home, REAL_DB_REL)
+    let dest = std.path.join(dest_dir, "recap.db")
+    match (try std.sys.Fs.copy_file(source, dest)) {
+        .Ok(_) => .Some(dest),
+        .Err(e) => {
+            if e.kind is .NotFound { .None } else { fail e }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct bsqlite API
+// ---------------------------------------------------------------------------
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(cell) = rs.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    let .Some(v) = cell.as_i64() else { fail bsqlite.Error.Corrupt }
+    v
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { bsqlite.Error } {
+    let .Some(cell) = rs.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    if cell.is_null() { return .None }
+    match cell.as_str() {
+        .Some(s) => .Some(s),
+        .None => fail bsqlite.Error.Corrupt,
+    }
+}
+
+priv fn cell_real(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 fails { bsqlite.Error } {
+    let .Some(cell) = rs.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    match cell.as_f64() {
+        .Some(v) => v,
+        .None => {
+            // SQLite may keep an integer in a REAL-affinity column after arithmetic; accept it.
+            match cell.as_i64() {
+                .Some(i) => i.to_f64(),
+                .None => fail bsqlite.Error.Corrupt,
+            }
+        }
+    }
+}
+
+/// `PRAGMA user_version` via a read-only bsqlite connection.
+priv fn bsqlite_user_version(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("PRAGMA user_version")?
+    cell_i64(rs, 0, 0)?
+}
+
+/// A single text PRAGMA value (for example `PRAGMA journal_mode`) via a
+/// read-only bsqlite connection.
+priv fn bsqlite_pragma_text(path: str, pragma: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("PRAGMA $pragma")? // never used with untrusted pragma
+    match cell_text(rs, 0, 0)? {
+        .Some(s) => s,
+        .None => fail bsqlite.Error.Corrupt,
+    }
+}
+
+/// `SELECT count(*) FROM events` via a read-only bsqlite connection.
+priv fn bsqlite_event_count(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT count(*) FROM events")?
+    cell_i64(rs, 0, 0)?
+}
+
+/// `SELECT count(*) FROM sqlite_master` via a read-only bsqlite connection.
+priv fn bsqlite_schema_count(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT count(*) FROM sqlite_master")?
+    cell_i64(rs, 0, 0)?
+}
+
+/// Run the exact v1 migration DDL on an existing database through a bsqlite
+/// writer. On an already-v1 database every statement is a no-op; returns the
+/// final statement outcome's change count.
+priv fn bsqlite_run_v1_ddl_noop(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let outcome = db.exec(V1_MIGRATION_SQL)?
+    outcome.changes
+}
+
+priv struct RawEventProbe {
+    pub found: bool,
+    pub ended_at: Option<str>,
+    pub project_id: Option<str>,
+    pub title: Option<str>,
+    pub confidence: f64,
+}
+
+/// Read nullable columns through the raw bsqlite `RowSet`/`OwnedVal` API.
+priv fn bsqlite_probe_event(path: str, id: str) -> RawEventProbe needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    bsqlite_probe_event_in(mut db, id)?
+}
+
+priv fn bsqlite_probe_event_in(mut db: bsqlite.Database, id: str) -> RawEventProbe needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT ended_at, project_id, title, confidence FROM events WHERE id = ?",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+    if rs.is_empty() {
+        return RawEventProbe {
+            found: false,
+            ended_at: .None,
+            project_id: .None,
+            title: .None,
+            confidence: 0.0,
+        }
+    }
+    RawEventProbe {
+        found: true,
+        ended_at: cell_text(rs, 0, 0)?,
+        project_id: cell_text(rs, 0, 1)?,
+        title: cell_text(rs, 0, 2)?,
+        confidence: cell_real(rs, 0, 3)?,
+    }
+}
+
+/// Create a fresh fixture database with the v1 schema and user_version = 1.
+priv fn create_v1_fixture(path: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(V1_MIGRATION_SQL)?
+    let _ = db.exec("PRAGMA user_version = 1")?
+}
+
+priv struct TxRoundtrip {
+    pub inserted: i64,
+    pub updated: i64,
+    pub deleted: i64,
+    pub title_after_update: Option<str>,
+    pub kept_count_in_tx: i64,
+    pub rows_after_commit: i64,
+}
+
+const UPSERT_EVENT_SQL: str =
+    "INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET source = excluded.source, kind = excluded.kind, started_at = excluded.started_at, ended_at = excluded.ended_at, project_id = excluded.project_id, title = excluded.title, payload_json = excluded.payload_json, confidence = excluded.confidence"
+
+/// Insert two rows, update one, delete the other inside one bsqlite
+/// `transaction_immediate`, and return the observed counts.
+priv fn bsqlite_tx_roundtrip(path: str, id_a: str, id_b: str) -> TxRoundtrip needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> TxRoundtrip {
+        let inserted_a = tx.exec_params(UPSERT_EVENT_SQL, [
+            bsqlite.OwnedVal.text(id_a),
+            bsqlite.OwnedVal.text("codex"),
+            bsqlite.OwnedVal.text("prompt"),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:00Z"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("proj-spike"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("{\"text\":\"spike A\"}"),
+            bsqlite.OwnedVal.Real(0.75),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:01Z"),
+        ])?
+        let inserted_b = tx.exec_params(UPSERT_EVENT_SQL, [
+            bsqlite.OwnedVal.text(id_b),
+            bsqlite.OwnedVal.text("cursor"),
+            bsqlite.OwnedVal.text("tool_call"),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:02Z"),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:05Z"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("Spike B"),
+            bsqlite.OwnedVal.text("{\"tool\":\"read_file\"}"),
+            bsqlite.OwnedVal.Real(1.0),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:02Z"),
+        ])?
+        let updated = tx.exec_params(
+            "UPDATE events SET title = ?, ended_at = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text("Spike A updated"), bsqlite.OwnedVal.text("2026-12-31T09:10:00Z"), bsqlite.OwnedVal.text(id_a)],
+        )?
+        let probe = bsqlite_probe_event_in(mut tx, id_a)?
+        let deleted = tx.exec_params("DELETE FROM events WHERE id = ?", [bsqlite.OwnedVal.text(id_b)])?
+        let rs = tx.query("SELECT count(*) FROM events")?
+        let kept = cell_i64(rs, 0, 0)?
+        TxRoundtrip {
+            inserted: inserted_a + inserted_b,
+            updated: updated,
+            deleted: deleted,
+            title_after_update: probe.title,
+            kept_count_in_tx: kept,
+            rows_after_commit: kept,
+        }
+    })?
+}
+
+/// Run a transaction that inserts a row and then fails; returns whether the
+/// row is absent after rollback.
+priv fn bsqlite_tx_rollback_demo(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let failed = try db.transaction(|mut tx: bsqlite.Database| {
+        let _ = tx.exec_params(UPSERT_EVENT_SQL, [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text("codex"),
+            bsqlite.OwnedVal.text("prompt"),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:00Z"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("{}"),
+            bsqlite.OwnedVal.Real(0.0),
+            bsqlite.OwnedVal.text("2026-12-31T09:00:01Z"),
+        ])?
+        fail bsqlite.Error.Constraint
+    })
+    if !(failed is .Err(.Constraint)) { fail bsqlite.Error.Corrupt }
+    let rs = db.query_params("SELECT count(*) FROM events WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    cell_i64(rs, 0, 0)? == 0
+}
+
+/// Write into a WAL-mode database through bsqlite, then close it so bsqlite
+/// checkpoints and removes the sidecars.
+priv fn bsqlite_wal_write(path: str, value: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("CREATE TABLE wal_probe(k INTEGER PRIMARY KEY, v TEXT NOT NULL)")?
+    let _ = db.exec_params("INSERT INTO wal_probe(k, v) VALUES (?, ?)", [
+        bsqlite.OwnedVal.Int(1),
+        bsqlite.OwnedVal.text(value),
+    ])?
+}
+
+/// Read the WAL probe value after reopening with a fresh bsqlite connection.
+priv fn bsqlite_wal_read(path: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT v FROM wal_probe WHERE k = 1")?
+    if rs.is_empty() { return .None }
+    cell_text(rs, 0, 0)?
+}
+
+priv fn bsqlite_wal_journal_mode(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    bsqlite_pragma_text(path, "journal_mode")?
+}
+
+// ---------------------------------------------------------------------------
+// Typed sql / sql.sqlite layer
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct EventRow {
+    pub id: str,
+    pub source: str,
+    pub kind: str,
+    pub started_at: str,
+    pub ended_at: Option<str>,
+    pub project_id: Option<str>,
+    pub title: Option<str>,
+    pub payload_json: str,
+    pub confidence: f64,
+    pub created_at: str,
+}
+
+priv fn sql_count_events() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM events", [])?
+}
+
+priv fn sql_user_version() -> i64 needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_i64("user_version")?
+}
+
+priv fn sql_journal_mode() -> str needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_str("journal_mode")?
+}
+
+priv fn sql_get_event(id: str) -> Option<EventRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at FROM events WHERE id = ${id}".query_opt<EventRow>()?
+}
+
+priv fn sql_require_event(id: str) -> EventRow needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at FROM events WHERE id = ${id}".query_one<EventRow>()?
+}
+
+priv fn sql_run_v1_ddl_noop() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(V1_MIGRATION_SQL)?
+}
+
+priv struct SqlTxProof {
+    pub inserted: i64,
+    pub updated: i64,
+    pub deleted: i64,
+    pub title_after_update: Option<str>,
+    pub rows_in_tx: i64,
+}
+
+/// Insert/update/delete inside a `sql.tx_write` transaction with bound params.
+priv fn sql_tx_roundtrip(id_a: str, id_b: str) -> SqlTxProof needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> SqlTxProof {
+        let a = tx.exec(
+            sql"INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at) VALUES (${id_a}, ${"codex"}, ${"prompt"}, ${"2026-12-31T10:00:00Z"}, ${sql.null()}, ${"proj-spike"}, ${sql.null()}, ${"{}"}, ${0.5f64}, ${"2026-12-31T10:00:01Z"})",
+        )?
+        let b = tx.exec(
+            sql"INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at) VALUES (${id_b}, ${"cursor"}, ${"tool_call"}, ${"2026-12-31T10:00:02Z"}, ${"2026-12-31T10:00:05Z"}, ${sql.null()}, ${"SQL B"}, ${"{}"}, ${1.0f64}, ${"2026-12-31T10:00:02Z"})",
+        )?
+        let updated = tx.exec(
+            sql"UPDATE events SET title = ${"SQL A updated"}, ended_at = ${"2026-12-31T10:10:00Z"} WHERE id = ${id_a}",
+        )?
+        let title = tx.scalar_opt<str>(sql"SELECT title FROM events WHERE id = ${id_a}")?
+        let deleted = tx.exec(sql"DELETE FROM events WHERE id = ${id_b}")?
+        let rows = tx.scalar<i64>(sql"SELECT count(*) FROM events")?
+        SqlTxProof {
+            inserted: a + b,
+            updated: updated,
+            deleted: deleted,
+            title_after_update: title,
+            rows_in_tx: rows,
+        }
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// sqlite3 CLI reference comparison
+// ---------------------------------------------------------------------------
+
+/// Whether `sqlite3` is runnable on PATH.
+priv fn has_sqlite3() -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "sqlite3")
+    std.sys.arg(mut cmd, "-version")
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => out.status is std.sys.Exit.Code { code: 0 },
+        .Err(_) => false,
+    }
+}
+
+/// Run one SQL statement through the stock `sqlite3` CLI and return trimmed stdout.
+priv fn sqlite3_scalar(path: str, sql_text: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "sqlite3")
+    std.sys.arg(mut cmd, "-batch")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, sql_text)
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
