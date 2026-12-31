@@ -12,3 +12,8 @@
 *.db-shm
 .DS_Store
 /target
+
+# Test fixtures may be SQLite databases (copilot chat, zed, ...)
+!tests/fixtures/**
+!tests/fixtures/**/*.db
+!tests/fixtures/**/*.sqlite
