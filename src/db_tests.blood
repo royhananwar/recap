@@ -1,0 +1,572 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn sample_event(id: str, ts: str) -> Event needs { std.sys.Clock } {
+    Event {
+        id: own_text(id),
+        source: "claude_code",
+        kind: "prompt",
+        started_at: own_text(ts),
+        ended_at: .None,
+        project_id: .None,
+        title: .Some("hello"),
+        payload_json: "{}",
+        confidence: 0.0,
+        created_at: now_rfc3339(),
+    }
+}
+
+priv fn sample_session(id: str, started: str, ended: str, event_ids: [str]) -> Session needs { std.sys.Clock } {
+    let ids: Vec<str> = []
+    for ev_id in event_ids {
+        ids.push(own_text(ev_id))
+    }
+    Session {
+        id: own_text(id),
+        started_at: own_text(started),
+        ended_at: own_text(ended),
+        project_id: .None,
+        summary: .None,
+        created_at: now_rfc3339(),
+        event_ids: ids,
+    }
+}
+
+priv fn row_count(table: str, filter: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM $table $filter", [])?
+}
+
+priv fn has_alias(p: Project, alias: str) -> bool {
+    for a in p.aliases {
+        if a == alias {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Migrations
+// ---------------------------------------------------------------------------
+
+test "migrations_set_schema_version" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        assert db_schema_version()? == 1
+        for t in ["events", "sessions", "session_events", "projects", "summaries", "collector_state"] {
+            let n = sql"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ${t}".scalar<i64>()?
+            assert n == 1
+        }
+    }
+}
+
+test "migrations_are_idempotent_on_reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("db-reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "recap.db")
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                db_migrate()?
+                assert db_schema_version()? == 1
+            }
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            db_migrate()?
+            assert db_schema_version()? == 1
+        }
+    }
+}
+
+test "migration from v0 creates schema and rejects newer versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("db-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "v0.db")
+
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert db_schema_version()? == 0
+            db_migrate()?
+            assert db_schema_version()? == 1
+            for t in ["events", "sessions", "session_events", "projects", "summaries", "collector_state"] {
+                let n = sql"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ${t}".scalar<i64>()?
+                assert n == 1
+            }
+        }
+        // Version persists on reopen, and migration is a no-op.
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert db_schema_version()? == 1
+            db_migrate()?
+            assert db_schema_version()? == 1
+            // A newer schema version is rejected with a clear DbError.
+            sql.sqlite.Sqlite.pragma_exec("user_version = 2")?
+            assert db_schema_version()? == 2
+            let rejected = try { db_migrate()?; false } catch { DbError { .. } => true, _ => ? }
+            assert rejected
+            assert db_schema_version()? == 2
+        }
+    }
+}
+
+test "v1 fixture schema on a temp file round-trips nullable fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("db-v1-fixture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "fixture.db")
+
+        // Create the v1 fixture schema directly (independent of db_migrate).
+        provide { sql.sqlite.Open(path, .{}) } {
+            sql.exec_script(V1_MIGRATION_SQL)?
+            sql.sqlite.Sqlite.pragma_exec("user_version = 1")?
+            assert db_schema_version()? == 1
+        }
+
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert db_schema_version()? == 1
+            db_migrate()?
+            assert db_schema_version()? == 1
+
+            // Insert an event with all nullable columns NULL.
+            let ev = Event {
+                id: "evt_null",
+                source: "codex",
+                kind: "prompt",
+                started_at: "2026-12-31T08:00:00Z",
+                ended_at: .None,
+                project_id: .None,
+                title: .None,
+                payload_json: "{}",
+                confidence: 0.0,
+                created_at: "2026-12-31T08:00:01Z",
+            }
+            db_upsert_event(ev)?
+            let got = db_get_event("evt_null")?
+            assert got is .Some
+            if got is .Some(row) {
+                assert row.id == "evt_null"
+                assert row.source == "codex"
+                assert row.kind == "prompt"
+                assert row.started_at == "2026-12-31T08:00:00Z"
+                assert row.ended_at is .None
+                assert row.project_id is .None
+                assert row.title is .None
+                assert row.payload_json == "{}"
+                assert row.confidence == 0.0
+                assert row.created_at == "2026-12-31T08:00:01Z"
+            }
+
+            // Update with nullable project id and confidence, then re-upsert
+            // with non-null ended_at/title.
+            db_update_event_project("evt_null", .Some("proj_x"), 0.75)?
+            let got2 = db_get_event("evt_null")?
+            if got2 is .Some(row) {
+                assert row.project_id is .Some
+                if row.project_id is .Some(pid) { assert pid == "proj_x" }
+                assert row.confidence == 0.75
+            } else {
+                assert false
+            }
+
+            let ev2 = Event {
+                id: "evt_null",
+                source: "codex",
+                kind: "tool_call",
+                started_at: "2026-12-31T08:00:00Z",
+                ended_at: .Some("2026-12-31T08:05:00Z"),
+                project_id: .None,
+                title: .Some("Read file"),
+                payload_json: "{\"tool\":\"read_file\"}",
+                confidence: 1.0,
+                created_at: "2026-12-31T08:00:01Z",
+            }
+            db_upsert_event(ev2)?
+            let got3 = db_get_event("evt_null")?
+            if got3 is .Some(row) {
+                assert row.kind == "tool_call"
+                assert row.ended_at is .Some
+                if row.ended_at is .Some(e) { assert e == "2026-12-31T08:05:00Z" }
+                assert row.project_id is .None
+                assert row.title is .Some
+                if row.title is .Some(t) { assert t == "Read file" }
+                assert row.payload_json == "{\"tool\":\"read_file\"}"
+                assert row.confidence == 1.0
+                // created_at is preserved on conflict.
+                assert row.created_at == "2026-12-31T08:00:01Z"
+            } else {
+                assert false
+            }
+            assert db_count_events_between("2026-12-31T00:00:00Z", "2027-01-01T00:00:00Z")? == 1
+            assert db_count_events_between("2026-12-31T08:01:00Z", "2027-01-01T00:00:00Z")? == 0
+        }
+
+        // Reopen and verify persistence.
+        provide { sql.sqlite.Open(path, .{}) } {
+            let got = db_get_event("evt_null")?
+            if got is .Some(row) {
+                assert row.title is .Some
+                if row.title is .Some(t) { assert t == "Read file" }
+                assert row.ended_at is .Some
+                if row.ended_at is .Some(e) { assert e == "2026-12-31T08:05:00Z" }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+test "event_upsert_is_idempotent_and_windowed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = sample_event("evt_a", "2026-12-25T01:00:00Z")
+        let b = sample_event("evt_b", "2026-12-25T03:00:00Z")
+        assert db_upsert_events([a.clone(), b.clone()])? == 2
+        assert db_upsert_events([a.clone()])? == 1
+        let rows = db_events_between("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")?
+        assert rows.len() == 2
+        assert rows[0].id == "evt_a"
+        assert rows[1].id == "evt_b"
+        let narrow = db_events_between("2026-12-25T00:00:00Z", "2026-12-25T02:00:00Z")?
+        assert narrow.len() == 1
+        assert narrow[0].id == "evt_a"
+    }
+}
+
+test "count_events_by_source is grouped and ordered" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = sample_event("evt_a", "2026-12-25T01:00:00Z")
+        let b = Event {
+            id: "evt_b",
+            source: "opencode",
+            kind: "prompt",
+            started_at: "2026-12-25T02:00:00Z",
+            ended_at: .None,
+            project_id: .None,
+            title: .None,
+            payload_json: "{}",
+            confidence: 0.0,
+            created_at: "2026-12-25T02:00:00Z",
+        }
+        let c = Event {
+            id: "evt_c",
+            source: "claude_code",
+            kind: "prompt",
+            started_at: "2026-12-25T03:00:00Z",
+            ended_at: .None,
+            project_id: .None,
+            title: .None,
+            payload_json: "{}",
+            confidence: 0.0,
+            created_at: "2026-12-25T03:00:00Z",
+        }
+        let _ = db_upsert_events([a, b, c])?
+        let counts = db_count_events_by_source()?
+        assert counts.len() == 2
+        assert counts[0].0 == "claude_code"
+        assert counts[0].1 == 2
+        assert counts[1].0 == "opencode"
+        assert counts[1].1 == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+test "projects_resolve_by_root_name_and_alias" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let p = db_upsert_project_by_root("/x/billing-api", "billing-api")?
+        assert db_upsert_project_by_root("/x/billing-api", "other")?.id == p.id
+        let by_name = db_find_project("billing-api")?
+        assert by_name is .Some
+        if by_name is .Some(found) { assert found.id == p.id }
+        let by_upper = db_find_project("BILLING-API")?
+        assert by_upper is .Some
+        if by_upper is .Some(found) { assert found.id == p.id }
+        let by_id = db_find_project(p.id)?
+        assert by_id is .Some
+        if by_id is .Some(found) { assert found.id == p.id }
+
+        let renamed = db_rename_project("billing-api", "Billing API")?
+        assert renamed.name == "Billing API"
+        assert has_alias(renamed, "billing-api")
+        let old = db_find_project("billing-api")?
+        assert old is .Some
+        if old is .Some(found) { assert found.id == p.id }
+
+        let with_alias = db_add_alias(p.id, "acme/billing")?
+        assert has_alias(with_alias, "acme/billing")
+        let by_alias = db_find_project("acme/billing")?
+        assert by_alias is .Some
+        if by_alias is .Some(found) { assert found.id == p.id }
+
+        // Idempotent
+        let again = db_add_alias(p.id, "acme/billing")?
+        let occurrences: u64 = 0
+        for a in again.aliases {
+            if a == "acme/billing" {
+                occurrences += 1
+            }
+        }
+        assert occurrences == 1
+
+        // List ordering (case-insensitive name, then id).
+        let all = db_list_projects()?
+        assert all.len() == 1
+        assert all[0].id == p.id
+    }
+}
+
+test "find_project_by_root matches exact and missing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let p = db_upsert_project_by_root("/x/a", "alpha")?
+        let found = db_find_project_by_root("/x/a")?
+        assert found is .Some
+        if found is .Some(row) { assert row.id == p.id }
+        // Nonexistent root is not found and does not fail.
+        let missing = db_find_project_by_root("/x/does-not-exist")?
+        assert missing is .None
+    }
+}
+
+test "alias_conflicts_with_other_projects_are_rejected" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let _ = db_upsert_project_by_root("/x/a", "alpha")?
+        let b = db_upsert_project_by_root("/x/b", "beta")?
+        let clash1 = try { db_add_alias(b.id, "alpha")?; false } catch { DbError { .. } => true, _ => ? }
+        assert clash1
+        assert db_find_project("nope")? is .None
+        let missing = try { db_add_alias("nope", "zzz")?; false } catch { DbError { .. } => true, _ => ? }
+        assert missing
+        let empty = try { db_add_alias(b.id, "   ")?; false } catch { DbError { .. } => true, _ => ? }
+        assert empty
+    }
+}
+
+test "duplicate root names disambiguate with parent or hash suffix" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let p1 = db_upsert_project_by_root("/work/api", "api")?
+        assert p1.name == "api"
+        assert has_alias(p1, "api") == false
+        let p2 = db_upsert_project_by_root("/personal/api", "api")?
+        assert p2.name == "personal-api"
+        assert has_alias(p2, "api") == false
+        assert p2.id != p1.id
+        let p3 = db_upsert_project_by_root("/other/personal/api", "api")?
+        assert p3.id != p2.id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+test "sessions_are_replaced_by_range_and_loaded_with_events" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        let events = [
+            sample_event("evt_1", "2026-12-25T01:00:00Z"),
+            sample_event("evt_2", "2026-12-25T01:05:00Z"),
+        ]
+        let _ = db_upsert_events(events)?
+        let summary = SessionSummary {
+            goal: "g",
+            outcome: "",
+            project: "",
+            files_touched: [],
+            commands_run: [],
+            open_questions: [],
+            blockers: [],
+            confidence: 0.0,
+        }
+        let s = Session {
+            id: "ses_abc",
+            started_at: "2026-12-25T01:00:00Z",
+            ended_at: "2026-12-25T01:05:00Z",
+            project_id: .Some("proj_x"),
+            summary: .Some(summary),
+            created_at: now_rfc3339(),
+            event_ids: ["evt_1", "evt_2"],
+        }
+        db_replace_sessions_for_range("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z", [s])?
+        let loaded = db_sessions_between("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")?
+        assert loaded.len() == 1
+        assert loaded[0].id == "ses_abc"
+        assert loaded[0].project_id is .Some
+        if loaded[0].project_id is .Some(pid) { assert pid == "proj_x" }
+        assert loaded[0].event_ids.len() == 2
+        assert loaded[0].event_ids[0] == "evt_1"
+        assert loaded[0].event_ids[1] == "evt_2"
+        assert loaded[0].summary is .Some
+        if loaded[0].summary is .Some(sum) { assert sum.goal == "g" }
+
+        // Replace with empty set clears overlapping sessions.
+        let empty: Vec<Session> = []
+        db_replace_sessions_for_range("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z", empty)?
+        assert db_sessions_between("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z")?.len() == 0
+        assert row_count("session_events", "")? == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summaries and collector state
+// ---------------------------------------------------------------------------
+
+test "summaries_roundtrip_and_collector_state_upserts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        db_upsert_summary("sum_1", "daily", "a", "b", "# hi", .None)?
+        db_upsert_summary("sum_1", "daily", "a", "b", "# hi2", .Some("deterministic"))?
+        let markdown = db_get_summary("sum_1")?
+        assert markdown is .Some
+        if markdown is .Some(m) { assert m == "# hi2" }
+        let model = sql"SELECT model FROM summaries WHERE id = ${"sum_1"}".scalar_opt<str>()?
+        assert model is .Some
+        if model is .Some(m) { assert m == "deterministic" }
+        assert db_get_summary("missing")? is .None
+
+        db_set_collector_state("claude_code", .Some("c1"))?
+        db_set_collector_state("claude_code", .Some("c2"))?
+        let st = db_collector_states()?
+        assert st.len() == 1
+        assert st[0].0 == "claude_code"
+        assert st[0].1 is .Some
+        if st[0].1 is .Some(c) { assert c == "c2" }
+        assert st[0].2 is .Some
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Purge
+// ---------------------------------------------------------------------------
+
+test "purge_before_deletes_old_rows_and_is_idempotent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        db_migrate()?
+        let cutoff = "2026-12-01T00:00:00Z"
+
+        let old1 = sample_event("evt_old1", "2026-11-30T10:00:00Z")
+        let old2 = sample_event("evt_old2", "2026-11-30T23:30:00Z")
+        let new = sample_event("evt_new", "2026-12-02T10:00:00Z")
+        let _ = db_upsert_events([old1, old2, new])?
+
+        db_replace_sessions_for_range(
+            "2026-11-01T00:00:00Z",
+            "2026-12-31T00:00:00Z",
+            [
+                // Ended before the cutoff with an old event.
+                sample_session(
+                    "ses_old_ended",
+                    "2026-11-30T10:00:00Z",
+                    "2026-11-30T11:30:00Z",
+                    ["evt_old1"],
+                ),
+                // Crosses the cutoff but only held an old event -> no events left.
+                sample_session(
+                    "ses_dangling",
+                    "2026-11-30T23:00:00Z",
+                    "2026-12-01T01:00:00Z",
+                    ["evt_old2"],
+                ),
+                // Fresh session: kept with its event link.
+                sample_session(
+                    "ses_new",
+                    "2026-12-02T10:00:00Z",
+                    "2026-12-02T11:00:00Z",
+                    ["evt_new"],
+                ),
+                // Never had events -> removed as empty.
+                sample_session(
+                    "ses_empty",
+                    "2026-12-02T11:00:00Z",
+                    "2026-12-02T12:00:00Z",
+                    [],
+                ),
+                // Ended before cutoff yet links a fresh event: the fresh event
+                // stays, but the session and its orphaned link go.
+                sample_session(
+                    "ses_stale",
+                    "2026-11-30T11:00:00Z",
+                    "2026-11-30T12:00:00Z",
+                    ["evt_new"],
+                ),
+            ],
+        )?
+
+        db_upsert_summary("sum_old", "daily", "2026-11-30T00:00:00Z", "2026-11-30T23:59:59Z", "# old", .None)?
+        db_upsert_summary("sum_exact", "daily", "2026-11-30T00:00:00Z", cutoff, "# exact", .None)?
+        db_upsert_summary("sum_new", "daily", "2026-12-02T00:00:00Z", "2026-12-02T23:59:59Z", "# new", .None)?
+
+        let counts = db_purge_before(cutoff)?
+        assert counts == PurgeCounts {
+            events: 2,
+            sessions: 4,
+            summaries: 2,
+            // 2 links to old events + 1 orphaned link of ses_stale.
+            session_events: 3,
+        }
+
+        // Remaining state.
+        assert row_count("events", "")? == 1
+        let got_new = db_get_event("evt_new")?
+        assert got_new is .Some
+        if got_new is .Some(row) { assert row.id == "evt_new" }
+        let sessions = db_sessions_between("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")?
+        assert sessions.len() == 1
+        assert sessions[0].id == "ses_new"
+        assert sessions[0].event_ids.len() == 1
+        assert sessions[0].event_ids[0] == "evt_new"
+        assert row_count("session_events", "")? == 1
+        assert row_count("session_events", "WHERE session_id = 'ses_new' AND event_id = 'evt_new'")? == 1
+        assert db_get_summary("sum_old")? is .None
+        assert db_get_summary("sum_exact")? is .None
+        let sum_new = db_get_summary("sum_new")?
+        assert sum_new is .Some
+        if sum_new is .Some(m) { assert m == "# new" }
+
+        // Idempotent: a second purge deletes nothing.
+        let again = db_purge_before(cutoff)?
+        assert again == PurgeCounts { events: 0, sessions: 0, summaries: 0, session_events: 0 }
+        assert row_count("events", "")? == 1
+        assert row_count("sessions", "")? == 1
+        assert row_count("session_events", "")? == 1
+        assert row_count("summaries", "")? == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path permissions helper
+// ---------------------------------------------------------------------------
+
+test "db file is owner only" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("db-perms")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(std.r#test.TempDir.path(tmp), "sub")
+        let path = std.path.join(dir, "recap.db")
+        db_prepare_path(path)?
+        {
+            provide { sql.sqlite.Open(path, .{}) } {
+                db_migrate()?
+            }
+        }
+        let mode = std.sys.Fs.lstat(path)?.mode.to_u64() & 0o777
+        assert mode == 0o600
+        let dmode = std.sys.Fs.lstat(dir)?.mode.to_u64() & 0o777
+        assert dmode == 0o700
+    }
+}
