@@ -1,21 +1,23 @@
 # Recap
 
-Reconstruct your workday from tools you already use. Recap reads local Claude Code and OpenCode sessions, Git activity, and (opt-in) GitLab activity, groups them into work sessions, infers projects, and generates concise, evidence-backed daily summaries — local-first by default, no API key needed, no LLM required (optional LLM phrasing via OpenCode Go when you add a key).
+Reconstruct your workday from tools you already use. Recap reads local AI coding-agent and IDE sessions (Claude Code, OpenCode, GitHub Copilot CLI/Chat, Cursor, Windsurf, Claude Desktop, Codex CLI, Gemini CLI, Aider, Cline/Roo/Kilo, Continue, Amp, Zed), Git activity, and (opt-in) GitHub and GitLab activity, groups everything into work sessions, infers projects, and generates concise, evidence-backed daily, weekly and standup summaries — local-first by default, no API key needed, no LLM required.
 
-This build covers **Phase 1 (M1–M6)**: CLI, config, SQLite store, Claude Code + OpenCode + Git collectors, GitLab activity via `glab` (opt-in, narrowed M3), project inference, sessionization, deterministic daily/weekly/standup reports with evidence IDs, optional OpenCode Go LLM-composed recaps, timeline, export, purge, doctor, and the installer. Chrome history, Jira and Lark are deferred — see `docs/PRD-DELTA.md` for every divergence from the PRD.
+**This build is the Blood rewrite.** The CLI, store, collectors, pipeline, reports and LLM layer are written in [Blood](https://github.com/anomalyco/blood) 0.0.28 (pinned in `package.blood`) and compile to a single native binary. It keeps the same CLI surface, config path (`~/.config/recap/config.toml`) and SQLite schema as the previous Rust implementation, so existing history and configuration carry over unchanged. The last Rust commit is tagged `rust-final`.
+
+New in this rewrite: a GitHub (`gh`) collector, twelve local agent/IDE collectors, and a provider-agnostic OpenAI-compatible LLM layer — connect any endpoint with an endpoint URL and an API key, not just OpenCode Go.
 
 ## Install
 
-**Requirements:** macOS, `git`, and Rust (`cargo`/`rustc` via [rustup](https://rustup.rs)). Optional: [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab activity, `make` (Xcode Command Line Tools).
+**Requirements:** macOS 15+ on Apple Silicon, Xcode Command Line Tools (git + make), the Blood toolchain 0.0.28, and a Clang 17+ C compiler for linking (Xcode's clang; CommandLineTools clang 16 cannot link some Blood 0.0.28 code). Optional: [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab activity, [`gh`](https://cli.github.com) for GitHub activity.
 
 ```bash
-# 1. Rust (skip if `cargo --version` already works)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
+# 1. Blood toolchain (installs to ~/.blood)
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
 
 # 2. Get Recap (private repo — authenticate with glab, SSH, or a GitLab PAT)
 glab repo clone royhananwar/recap && cd recap     # with glab installed + `glab auth login`
 # or: git clone git@gitlab.com:royhananwar/recap.git && cd recap
-# or: git clone https://gitlab.com/royhananwar/recap.git  (username + personal access token)
 
 # 3. Build + install to ~/.local/bin/recap (no sudo needed)
 make install
@@ -23,7 +25,14 @@ recap --version
 recap doctor
 ```
 
-`make install` runs `./install.sh`, which builds with `cargo build --release --locked` and installs the binary with mode `0755` into `~/.local/bin` (make sure that directory is on your `PATH`; the installer warns otherwise). To install elsewhere:
+`make install` runs `./install.sh`: it builds with `blood build recap.main -o target/recap` and installs the binary with mode `0755` into `~/.local/bin`. The installer checks for the Blood toolchain (`~/.blood/bin/blood` or `$PATH`) and sets `BLOOD_CC` to Xcode's clang 17 when available. If linking fails with an undefined `_inline-asm` symbol, export `BLOOD_CC` to a Clang 17+ and rebuild:
+
+```bash
+export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+make install
+```
+
+To install elsewhere:
 
 ```bash
 make install INSTALL_DIR=/usr/local/bin     # any directory on your PATH
@@ -37,19 +46,24 @@ make uninstall                              # removes the binary only
 make uninstall UNINSTALL_ARGS=--purge       # also deletes ~/.config/recap and ~/.local/share/recap
 ```
 
-`make build`, `make test` and `make check` wrap the cargo commands. Running `./target/release/recap` without installing also works.
+`make build`, `make test`, `make check` and `make lint` wrap the Blood commands.
 
 ## Try it on a work laptop
 
-A complete first-run path on a fresh macOS machine (nothing leaves the laptop unless you enable GitLab or the LLM — see [Privacy](#privacy)):
+A complete first-run path on a fresh macOS machine (nothing leaves the laptop unless you enable GitHub/GitLab or connect an LLM — see [Privacy](#privacy)):
 
 ```bash
 # 1. Tools
-xcode-select --install                       # git + make
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
+xcode-select --install
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Optional: GitLab activity via your existing glab login
-brew install glab && glab auth login         # use `glab auth login --hostname gitlab.company.com` for self-hosted
+# 2. Optional network collectors: GitLab + GitHub via your existing CLI logins
+brew install glab && glab auth login         # use `--hostname gitlab.company.com` for self-hosted
+brew install gh && gh auth login              # GitHub events (including private repos) via your login
+# then enable them in ~/.config/recap/config.toml:
+#   [collectors.gitlab] enabled = true
+#   [collectors.github] enabled = true
 
 # 3. Install (private repo: `glab repo clone` after `glab auth login`, or git clone via SSH/PAT)
 glab repo clone royhananwar/recap && cd recap
@@ -57,14 +71,13 @@ make install                                 # → ~/.local/bin/recap
 export PATH="$HOME/.local/bin:$PATH"         # add to ~/.zshrc if not already there
 
 # 4. Check what Recap can see
-recap doctor                                 # config path, DB, resolved Claude/OpenCode/GitLab paths, glab version
+recap doctor                                 # config, DB, collectors, binaries, LLM key source
 
-# 5. Optional: let OpenCode Go write the human-language recaps (otherwise everything stays deterministic)
-recap llm connect                            # paste your OpenCode Go API key (hidden input)
-recap llm status                             # provider, model, key source, usage meters
+# 5. Optional: let an LLM write the human-language recaps
+recap llm connect                            # endpoint (default OpenCode Go) + API key; model is auto-discovered
 
 # 6. First collection + report
-recap reindex --since 2026-12-01             # one collector pass for the range (deterministic, no LLM calls)
+recap reindex --since 2026-12-01             # one collector pass for the range
 recap today                                  # today's report; try `recap today --raw`, `--json`, `--verbose`, `--no-llm`
 recap week                                   # weekly report: themes, outcomes, recurring blockers, next week
 recap standup                                # yesterday / today / blockers
@@ -72,15 +85,18 @@ recap standup                                # yesterday / today / blockers
 
 ### Work-laptop checklist
 
-- **`recap doctor` first.** It prints the resolved paths for Claude Code, OpenCode, GitLab and every repo under `scan_roots`, plus the DB path and collector state. Missing sources are reported there and never break a run — collectors that fail become `warning:` lines on stderr.
-- **Claude Code data** lives at `$CLAUDE_CONFIG_DIR/projects` when that variable is set, otherwise `~/.claude/projects`. If your work setup uses a custom Claude config directory, export `CLAUDE_CONFIG_DIR` before running `recap` (or set `[collectors.claude_code] path`).
-- **OpenCode data** is auto-detected from `$OPENCODE_DB`, config path, `$XDG_DATA_HOME/opencode/opencode.db`, `~/.local/share/opencode/opencode.db`, and macOS Application Support locations. If none is found, set `[collectors.opencode] path = "…/opencode.db"`.
+- **`recap doctor` first.** It prints the resolved paths for every collector, plus the DB path, collector state and events per source. Missing sources are reported there and never break a run — collectors that fail become `warning:` lines on stderr; absent agent/IDE stores are a quiet skip.
+- **Agent/IDE collectors are on by default** (local reads only) and each accepts an optional `path` override in `[collectors.<name>]`: `copilot` (`~/.copilot/session-state`), `copilot_chat` (VS Code `workspaceStorage/*/chatSessions` + `globalStorage/github.copilot-chat`), `cursor` (`~/.cursor` + Cursor `state.vscdb`), `windsurf` (Windsurf `state.vscdb`), `claude_desktop` (`~/Library/Application Support/Claude/local-agent-mode-sessions`), `codex` (`~/.codex`), `gemini` (`~/.gemini`), `aider` (`~/.aider.*`), `cline` (Cline/Roo Code/Kilo Code tasks in VS Code-family storage), `continue` (`~/.continue`), `amp` (`~/.local/share/amp`), `zed` (Zed threads). Stores that do not exist are skipped.
+- **Claude Code data** lives at `$CLAUDE_CONFIG_DIR/projects` when set, otherwise `~/.claude/projects`.
+- **OpenCode data** is auto-detected from `$OPENCODE_DB`, config path, `$XDG_DATA_HOME/opencode/opencode.db`, `~/.local/share/opencode/opencode.db`, and macOS Application Support locations.
 - **Repos:** put your work code under `~/Code`, `~/Projects` (defaults) or set `[collectors.git] scan_roots = ["~/work", …]`. Repos are only scanned for commits in the window; untouched dirty repos are not reported.
-- **Self-hosted GitLab:** `glab auth login --hostname gitlab.company.com`, then set `[collectors.gitlab] host = "gitlab.company.com"` and `enabled = true`. Recap only calls `glab api` as your user — it never stores tokens or reads repository contents.
+- **GitHub:** set `[collectors.github] enabled = true`. Recap calls `gh api /user/events` (your authenticated events, private repos included) and `gh api repos/<full_name>` for metadata — it never stores tokens or reads repository contents. Self-hosted: `gh auth login --hostname ghe.example.com` and `[collectors.github] host = "ghe.example.com"`.
+- **GitLab:** set `[collectors.gitlab] enabled = true` (and `host` for self-hosted). Uses `glab api events` + `glab api projects/<id>`.
+- **LLM providers:** `recap llm connect` asks for an endpoint (press Enter for OpenCode Go, or paste any OpenAI-compatible base/full URL) and an API key, then discovers models from `GET {base}/models` and lets you pick one. See [LLM providers](#llm-providers) below.
 - **Timezone:** set `[general] timezone = "Asia/Jakarta"` (any IANA name) if the laptop's system timezone isn't the one your workday should be grouped in. Reports use local days in that zone.
-- **Company policy on AI/network:** with the default config (`provider = "deterministic"`, `gitlab.enabled = false`) Recap makes **zero network calls**. `--no-llm` forces deterministic output on any run; `recap llm disconnect` removes a stored key. For a fully local phrasing model use `provider = "local"` with an OpenAI-compatible endpoint such as Ollama (`endpoint = "http://localhost:11434/v1"`, `model = "…"`).
+- **Company policy on AI/network:** with the default config (`provider = "deterministic"`, `github.enabled = false`, `gitlab.enabled = false`) Recap makes **zero network calls**. `--no-llm` forces deterministic output on any run; `recap llm disconnect` removes the stored key for the configured endpoint. For a fully local model use any OpenAI-compatible endpoint such as Ollama (`endpoint = "http://localhost:11434/v1"`, `model = "…"`).
 - **Data stays in your user account:** config `~/.config/recap/config.toml`, database `~/.local/share/recap/recap.db` (owner-only permissions, WAL). `recap purge --before <date>` deletes older activity; `make uninstall UNINSTALL_ARGS=--purge` removes everything.
-- **If a report looks empty:** run `recap doctor`, confirm the day/timezone, make sure the tools were actually used that day (Recap reads history windows, not the whole machine), and try `recap reindex --since <date>` to backfill.
+- **If a report looks empty:** run `recap doctor`, confirm the day/timezone, make sure the tools were actually used that day, and try `recap reindex --since <date>` to backfill.
 
 ## Usage
 
@@ -105,46 +121,68 @@ recap projects                  # list inferred/seeded projects
 recap project alias billing-api acme/billing
 recap project rename proj_123 "Billing API"
 
-recap reindex                   # rebuild the last 30 days (idempotent; one collector pass, no LLM calls)
+recap reindex                   # rebuild the last 30 days (idempotent; one collector pass)
 recap reindex --since 2026-12-01 --until 2026-12-25
 recap purge --before 2026-11-01 # delete events, sessions and summaries older than a date
 recap doctor                    # resolved source paths, DB status, collector state
-recap config                    # effective configuration
+recap config                    # effective configuration as TOML
+
+recap llm connect               # endpoint + API key → discover and pick a model
+recap llm connect --model gpt-x --endpoint https://api.example.com/v1
+recap llm status                # provider, endpoint host, model, key source
+recap llm disconnect            # remove the stored key for the configured endpoint
 ```
 
-Range commands (`week`, `timeline`, `reindex`, ranged `export`) run every collector **once** for the whole range, so GitLab/Claude/OpenCode are queried a single time. `week` and `standup` build their deterministic reports first and, when an LLM provider is connected, compose the human-language recap in one call each — the same collated-facts + evidence-preserving + deterministic-fallback model as `today` (with an 8000-token compose budget). Deterministic providers and `--no-llm` never call a model; `export` of a single day uses the LLM recap when enabled. `purge --before <date>` deletes activity strictly before local midnight of that date in the configured timezone.
+Range commands (`week`, `timeline`, `reindex`, ranged `export`) run every collector **once** for the whole range. `week` and `standup` build their deterministic reports first and, when an LLM provider is connected, compose the human-language recap in one call each — the same collated-facts + evidence-preserving + deterministic-fallback model as `today` (with an 8000-token compose budget on OpenCode Go / 3000 on local endpoints). Deterministic providers and `--no-llm` never call a model. `purge --before <date>` deletes activity strictly before local midnight of that date in the configured timezone.
 
 Global flags: `--raw`, `--project <name>`, `--no-llm`, `--json`, `--verbose` (`-v`), `--since <date>`, `--until <date>`.
 
+### Verbose trace
+
 `--verbose` (`-v`) traces what happens while a report is generated, on **stderr only** (stdout stays the clean report; nothing extra is printed without the flag):
 
-- **Pipeline trace** — `config:` (resolved config), `range:`, `collect:` per collector (events found, timings, failures/warnings), `claude_code:` (files scanned/parsed/skipped, events), `opencode:` (resolved DB path, read-only vs snapshot copy, events), `glab:` (each `glab api` endpoint called with host prefix, bytes returned, timing, errors — e.g. `glab: glab api events?after=…&before=…&per_page=100&page=1`, `glab: glab api projects/90700960`), `git:` (per repo: commits in window, dirty/clean/skipped status), `db:` (window/day loads, event upserts, session replacement with link counts, saved summaries), `infer:` (seed projects, inference assigned/unassigned counts + timing, session inheritance), `sessionize:` (session count and per-session project/events/time range), `summarize:`, `report:` (project/bullet counts for the day), plus command-specific lines for `week:`, `standup:`, `timeline:`, `reindex:`, `export:`.
+- **Pipeline trace** — `config:`, `range:`, `collect:` per collector (events, warnings, failures, timings), `claude_code:`, `opencode:`, `glab:` (each `glab api` endpoint, bytes, timing, errors), `gh:` (each `gh api` endpoint, bytes, timing, errors; `gh: events: …`, `gh: repos: …`), one trace prefix per agent collector (`copilot:`, `copilot_chat:`, `cursor:`, `windsurf:`, `claude_desktop:`, `codex:`, `gemini:`, `aider:`, `cline:`, `continue:`, `amp:`, `zed:` — store paths, session/event counts, quiet "store not found"), `git:` (candidate repos, per-repo commits + clean/dirty/skipped), `db:` (loads, upserts, session replacement, saved summaries), `infer:` (seed projects, assigned/unassigned, session inheritance), `sessionize:` (session count + per-session project/events/time range), `summarize:`, `report:`, plus `week:`, `standup:`, `timeline:`, `reindex:`, `export:` lines. Concurrent collectors produce one `collect: agent collectors ran concurrently (N enabled) (Xs)` line.
 - **LLM recap trace** — `llm: provider …`, `llm: compose: N project(s), M session(s) of facts …`, a token/cost line after every successful call (including repair retries), `llm: compose ok in X.XXs …`, or the exact fallback reason when a call fails. Example token line:
   `llm: tokens: 1,876 in · 412 out (cached 256, reasoning 0) · cost $0.000000 · Go allowance $0.000520 · billing go`
-  (cost is what is charged to balance — 0 within Go limits; `Go allowance` is how much counted toward the Go plan's monthly limit; `list` appears when it differs; numbers come straight from the API `usage` block and are omitted if a provider does not send them).
+  (cost is what is charged to balance — 0 within Go limits; `Go allowance` is how much counted toward the Go plan's monthly limit; `list` appears when it differs; generic OpenAI-compatible providers show the token segments only when the API returns usage, and cost only when returned).
 - When no LLM is used it says why (`--no-llm`, deterministic, or disabled provider). Trace lines never contain prompt text, file contents, or secrets — only counts, paths, endpoints and timings.
 
 `[summarizer] provider = "disabled"` switches to timeline-only output (no session summaries or report bullets).
 
-**Optional LLM recap — OpenCode Go (M5):** summaries are deterministic by default. Add an OpenCode Go API key once and Recap hands the model the whole day's collated facts, so it writes the daily recap in human language itself:
+## LLM providers
+
+Summaries are deterministic by default. Recap can send the whole day's (or week's / standup's) collated facts to **any OpenAI-compatible Chat Completions API** and let the model write the human-language recap. OpenCode Go is simply the default preset. You only need an endpoint and an API key.
 
 ```bash
-recap llm connect                 # paste your key (hidden input; piped input works too)
-recap llm status                  # provider, model, key source, Go usage meters (5h / weekly / monthly)
-recap today                       # phrased summaries (deterministic text if anything fails)
-recap today --no-llm              # force deterministic output for this run
-recap today --verbose             # show LLM activity on stderr (provider, per-call timings, fallbacks)
-recap llm disconnect              # remove the stored key, back to deterministic
+recap llm connect       # 1) endpoint (Enter = OpenCode Go; or https://host/v1) 2) API key 3) pick a model
+recap llm status        # provider, endpoint host, model, key source (never the key)
+recap today             # phrased recap; deterministic text if anything fails
+recap today --no-llm    # force deterministic output for this run
+recap today --verbose   # LLM activity on stderr (provider, timings, tokens/cost, fallbacks)
+recap llm disconnect    # remove the stored key for the configured endpoint
 ```
 
-- **Model:** `deepseek-v4.1-flash` by default (zero data retention, no training, Chat Completions). Change it by editing `[summarizer] model` in `~/.config/recap/config.toml`, or `recap llm connect --model <id>` on connect.
-- **Key storage:** macOS Keychain (service `recap-opencode-go`), or `OPENCODE_API_KEY` in the environment; a `0600` key file in `~/.config/recap/` is used when Keychain is unavailable (`RECAP_KEYCHAIN_DISABLE=1` disables Keychain). The key never appears in config.toml, logs, or output.
-- **How it's used:** the deterministic pipeline always runs first (sessions, summaries, evidence). With a provider enabled, Recap sends **one request per report** containing the collated facts per project — each session's `goal`/`outcome`, commit subjects, files touched, commands, GitLab activity, blockers, open questions, `discussion_only` flag, up to 4 top-level user prompt excerpts, last assistant reply excerpt and time range — and asks for the recap itself: 1–4 short standup-style bullets per project that group related commits/files into themes. Discussion and decision-only sessions (questions, research, plans with no commits or edits) are first-class recap content: their prompts and last reply are included so the model writes bullets for them even with zero commits, and the prompt instructions require decisions from the user to be captured explicitly. This applies to `today` (one day of facts), `week` (all sessions of the week grouped by project, with date per session, plus themes, recurring blockers and next-week items) and `standup` (yesterday + today sessions plus blockers). The model returns JSON bullets with the session IDs they came from; Recap validates the citations, attaches the matching session + event evidence IDs, and replaces the deterministic bullets with the composed ones. Anything the model leaves out or gets wrong falls back to deterministic text. Compose calls use an 8000-token output budget on OpenCode Go (3000 on local endpoints).
-- **What is sent:** only those structured facts (per project: session ids, date/time ranges, goal/outcome text, a `discussion_only` flag, up to 4 top-level user prompt excerpts (redacted, ≤160 chars each), the last assistant reply excerpt (redacted, ≤400 chars), up to 12 commit subjects, up to 10 file basenames, up to 5 commands, up to 8 GitLab activity titles, blockers, questions; week/standup digests cap at 28 sessions per project). No raw transcripts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` and `x-opencode-session` as OpenCode Go requires. Reasoning is disabled (`reasoning_effort: "none"`) so the model answers directly.
-- **Fallback:** any failure (no key, 401/403, 429 limits, timeout, bad JSON twice) prints one `warning: llm: …` line and keeps the deterministic report; commands never fail because of the LLM. `--no-llm` skips the call entirely. `week --verbose` and `standup --verbose` print the same `llm:` compose lines on stderr (provider, digest size, timings, repair retries, fallback reason).
-- **Config:** `[summarizer] provider = "opencode-go"` (or `"local"` for any OpenAI-compatible endpoint such as Ollama/LM Studio with `endpoint` + `model`), `endpoint`, `model`, optional `api_key_env`. `provider = "deterministic"` (default) never makes network calls.
+- **Connect flow:** `recap llm connect` prompts for an endpoint (default OpenCode Go `https://opencode.ai/inference/go/openai/v1`; a base like `https://api.example.com/v1` or a full `…/chat/completions` URL both work), then the API key (hidden input; piped via `--key-stdin` works too), then calls `GET {base}/models`: a single model is selected automatically, several models show a numbered picker, `--model <id>` skips the picker, and a server without `/models` prompts for a model id. The chosen model is validated with a tiny chat call and saved to `[summarizer]` (`provider`, `endpoint`, `model`); the key is never written to config.
+- **OpenCode Go preset:** default `deepseek-v4.1-flash`, `reasoning_effort: "none"`, `User-Agent: recap/0.1.0`, `x-opencode-session`, 8000-token compose budget, and Go usage parsing (`cost`, `Go allowance`, `list`, `billing`).
+- **Generic endpoints (OpenAI, OpenRouter, Groq, DeepSeek, Mistral, Together, Ollama, LM Studio, vLLM, gateways):** Recap sends the portable Chat Completions body (`model`, `messages`, `max_tokens`) with `Authorization: Bearer <key>`; if a server rejects `max_tokens` in favour of `max_completion_tokens`, Recap retries once with that field. Content may be a string or content-parts array; standard OpenAI usage fields are parsed and shown when present. Compose budget is 3000 tokens on local endpoints.
+- **Key storage per endpoint:** `RECAP_LLM_API_KEY` in the environment first; then (OpenCode Go preset only) `api_key_env` / `OPENCODE_API_KEY`; then macOS Keychain (service `recap-opencode-go` for the preset; `recap-llm-<host>-<hash8>` for custom endpoints); then a `0600` file (`~/.config/recap/opencode-go.key` for the preset, `~/.config/recap/llm-keys/<slug>.key` otherwise). Existing OpenCode Go keys keep working with zero reconfiguration. `RECAP_KEYCHAIN_DISABLE=1` disables Keychain.
+- **How it's used:** the deterministic pipeline always runs first (sessions, summaries, evidence). With a provider enabled, Recap sends **one request per report** containing the collated facts per project — each session's `goal`/`outcome`, commit subjects, files touched, commands, GitLab/GitHub activity, blockers, open questions, `discussion_only` flag, up to 4 top-level user prompt excerpts, last assistant reply excerpt and time range — and asks for the recap: 1–4 short standup-style bullets per project that group related commits/files into themes. Discussion and decision-only sessions (questions, research, plans with no commits or edits) are first-class recap content: their prompts and last reply are included so the model writes bullets for them even with zero commits, and the prompt requires decisions from the user to be captured explicitly. The model returns JSON bullets with the session IDs they came from; Recap validates the citations, attaches the matching session + event evidence IDs, and replaces the deterministic bullets with the composed ones. Anything the model leaves out or gets wrong falls back to deterministic text. This applies to `today`, `week` (plus themes, recurring blockers, next-week items) and `standup` (yesterday + today + blockers).
+- **What is sent:** only those structured facts (per project: session ids, date/time ranges, goal/outcome text, a `discussion_only` flag, up to 4 top-level user prompt excerpts (redacted, ≤160 chars each), the last assistant reply excerpt (redacted, ≤400 chars), up to 12 commit subjects, up to 10 file basenames, up to 5 commands, up to 8 GitHub/GitLab activity titles, blockers, questions; week/standup digests cap at 28 sessions per project). No raw transcripts, file contents, or event payloads. Requests use `User-Agent: recap/<version>` (`x-opencode-session` on OpenCode Go). Reasoning is disabled on OpenCode Go (`reasoning_effort: "none"`) so the model answers directly.
+- **Fallback:** any failure (no key, 401/403, 404 wrong path, 429 limits, timeout, bad JSON twice) prints one `warning: llm: …` line and keeps the deterministic report; commands never fail because of the LLM.
+- **Config:** `[summarizer] provider = "opencode-go"` (preset) or `"local"` / `"openai-compatible"` (any endpoint), `endpoint`, `model`, `fallback`, optional `api_key_env`. `"deterministic"` (default) never makes network calls.
 
-**M3 (GitLab):** GitLab activity is collected through your existing `glab` CLI login (`glab api events` + `glab api projects/<id>`), producing `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events that appear as `GitLab: …` bullets under each project. It is **opt-in** because it uses the network:
+## GitHub and GitLab
+
+**GitHub** (`gh`, opt-in — network calls): `[collectors.github] enabled = true`. Recap calls `gh api /user/events` (your authenticated events feed, paginated; private-repo activity included) and `gh api repos/<full_name>` (parallel lookups, cached, 4 workers) to produce `github_push`, `github_pr`, `github_review`, `github_issue`, `github_issue_comment`, `github_create`, `github_delete` and `github_release` events, shown as `GitHub: …` bullets under each project. Repo name → project matching uses the `owner/repo` path (also learned from a GitHub `origin` remote), or any manual `recap project alias`. `recap doctor` shows the resolved `gh` binary, version, host and auth hint.
+
+```toml
+[collectors.github]
+enabled = true
+# host = "github.com"   # omit to use gh's default host; bare hostname only
+# binary = "gh"
+```
+
+**GitLab** (`glab`, opt-in — network calls): `[collectors.gitlab] enabled = true`. Uses `glab api events` + `glab api projects/<id>` (parallel lookups, 4 workers) to produce `gitlab_push`, `gitlab_mr`, `gitlab_issue`, `gitlab_comment` and `gitlab_other` events (`GitLab: …` bullets). Projects are matched via the repo's `origin` remote path (learned as an alias, e.g. `royhananwar/ledgerly`) or manual aliases.
 
 ```toml
 [collectors.gitlab]
@@ -153,20 +191,46 @@ enabled = true
 # binary = "glab"
 ```
 
-Projects are matched to GitLab via the repo's `origin` remote path (learned automatically as an alias, e.g. `royhananwar/ledgerly`) or any manual `recap project alias`. Chrome history and Jira are not part of this build (Chrome is deferred; Jira needs further design).
+Chrome history and Jira are not part of this build (Chrome is deferred; Jira needs further design).
+
+## Agent and IDE collectors
+
+All local-only and enabled by default; missing stores are skipped quietly. Each reads its app's own history store read-only (SQLite stores are snapshot-copied when locked) and emits normalized events (`prompt`, `assistant_text`, `file_read`, `file_write`, `command`, `tool_call`/`tool_error`) with the native session id preserved, so sessions map to real chats.
+
+| Collector (`[collectors.<name>]`) | Default store (macOS) | Validated on real data |
+|---|---|---|
+| `claude_code` | `~/.claude/projects/**/*.jsonl` (or `$CLAUDE_CONFIG_DIR/projects`) | yes |
+| `opencode` | `~/.local/share/opencode/opencode.db` (or `$OPENCODE_DB`, XDG, Application Support) — v2 + legacy schemas | yes |
+| `copilot` | `~/.copilot/session-state/<uuid>/` (GitHub Copilot CLI) | yes |
+| `copilot_chat` | `~/Library/Application Support/Code/User/workspaceStorage/*/chatSessions/*.json` + `globalStorage/github.copilot-chat` | yes |
+| `cursor` | `~/.cursor` (projects, ai-tracking DB) + Cursor `User/{workspaceStorage,globalStorage}/state.vscdb` | yes |
+| `windsurf` | `~/Library/Application Support/Windsurf/User/**/state.vscdb` | yes |
+| `claude_desktop` | `~/Library/Application Support/Claude/local-agent-mode-sessions` | yes |
+| `codex` | `~/.codex/sessions/**/*.jsonl` + `history.jsonl` | fixture |
+| `gemini` | `~/.gemini/tmp/*/chats/*.json` | fixture |
+| `aider` | `~/.aider.chat.history.md`, `~/.aider.input.history` | fixture |
+| `cline` | VS Code-family `globalStorage/{claude-dev,roo-cline,kilo-code}/tasks/<id>/…` across Code/Cursor/Windsurf/VSCodium | fixture |
+| `continue` | `~/.continue/sessions/*.json` | fixture |
+| `amp` | `~/.local/share/amp/threads/*.json` | fixture |
+| `zed` | `~/Library/Application Support/Zed/threads` | fixture |
+
+Each section accepts `enabled = false` and an optional `path = "…"` overrides the store root. JetBrains AI/Junie are not collected (no reliable structured local history).
 
 ## How it works
 
 1. A command computes a UTC window for the requested local day(s) in the configured timezone.
-2. Enabled collectors read local history for that window (in parallel, failures isolated):
+2. Enabled collectors read history for that window **concurrently** (failures isolated; results applied in a fixed order so output stays deterministic):
    - **Claude Code** — JSONL transcripts under `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), including `<session>/subagents/*.jsonl`. Prompts, assistant text excerpts, tool calls (read/edit/command/other), failed tool results.
-   - **OpenCode** — the SQLite DB (`$OPENCODE_DB`, `$XDG_DATA_HOME/opencode/opencode.db`, `~/.local/share/opencode/opencode.db`, or macOS Application Support). Opens read-only and falls back to a temp snapshot copy when locked. Supports both the legacy (`session`/`message`/`part`) and v2 (`session_v2`/`session_message`/`session_part`) schemas.
-   - **Git** — repositories of projects touched in the window plus repos under `scan_roots`. Commits in the window (`git_commit`); a dirty-tree snapshot (`git_status`) is emitted only for repos you actually touched in the window or that have commits in the window, and only when the requested day contains the present (historical days never get a fabricated snapshot). Linked worktrees collapse into the main repository.
-   - **GitLab** (opt-in) — `glab api` events feed for the window: pushes (`gitlab_push`), merge requests (`gitlab_mr`), issues (`gitlab_issue`), comments (`gitlab_comment`) and other project activity (`gitlab_other`), with project path, URL and action details. Failures (no `glab`, auth, network) are isolated warnings.
+   - **OpenCode** — the SQLite DB (auto-detected). Opens read-only and falls back to a temp snapshot copy when locked. Supports both the legacy (`session`/`message`/`part`) and v2 (`session_v2`/`session_message`/`session_part`) schemas.
+   - **Agent/IDE collectors** — Copilot CLI/Chat, Cursor, Windsurf, Claude Desktop, Codex, Gemini, Aider, Cline/Roo/Kilo, Continue, Amp, Zed (see table above).
+   - **Git** — repositories of projects touched in the window plus repos under `scan_roots` (parallel per-repo scans). Commits in the window (`git_commit`); a dirty-tree snapshot (`git_status`) is emitted only for repos you actually touched in the window or that have commits in the window, and only when the requested day contains the present (historical days never get a fabricated snapshot). Linked worktrees collapse into the main repository.
+   - **GitHub** (opt-in) — `gh api` events feed for the window: pushes, pull requests, reviews, issues, comments, create/delete, releases; repo metadata lookups in parallel.
+   - **GitLab** (opt-in) — `glab api` events feed for the window: pushes, merge requests, issues, comments and other project activity; project lookups in parallel.
 3. Events are stored in SQLite (`~/.local/share/recap/recap.db`, WAL mode, owner-only permissions) with deterministic IDs, so re-running never duplicates anything.
 4. Projects are seeded from git roots, agent working directories, and `scan_roots`; each repo's `origin` remote path is learned as an alias. Events are scored against projects using the PRD weights (cwd/project folder 5, git root 5, GitLab project path 5, git remote 4, edited file 4, branch 3, title 3, search query 2, doc domain 1). Confidence is `top / (top + runner_up)`; events are assigned only at ≥ 0.6.
 5. Events are grouped into sessions per project (new session after `session_gap_minutes` of inactivity, default 25).
 6. A deterministic summarizer builds a structured session summary (`goal`, `outcome`, `project`, `files_touched`, `commands_run`, `open_questions`, `blockers`, `confidence`) and a daily report grouped by project (Completed / In progress / Loose ends). Every bullet carries the session and event IDs behind it. Discussion/decision-only sessions (no commits, file edits or tool activity — just questions, research, plans and choices) are first-class content: the deterministic summarizer uses the user's first prompt as the goal instead of the session title, appends a trailing user prompt (e.g. "let's go with X") to the outcome, and the LLM prompt rules require such sessions to be written up even with zero commits.
+7. When a provider is connected (and `--no-llm` is not set), the collated facts are sent in one call and the validated bullets replace the deterministic text; any failure keeps the deterministic report.
 
 ## Configuration
 
@@ -192,6 +256,11 @@ enabled = false                    # opt-in: makes network calls via `glab api`
 # host = "gitlab.com"              # omit for glab's default host; bare hostname only
 # binary = "glab"
 
+[collectors.github]
+enabled = false                    # opt-in: makes network calls via `gh api`
+# host = "github.com"              # omit for gh's default host; bare hostname only
+# binary = "gh"
+
 [collectors.git]
 enabled = true
 scan_roots = ["~/Code", "~/Projects"]
@@ -205,52 +274,89 @@ work_domains = ["github.com", "mail.google.com", "docs.google.com"]
 exclude_domains = ["localhost", "127.0.0.1"]
 work_hours_only = false
 
+# Agent/IDE collectors (local-only, on by default; optional `path` overrides the store root)
+[collectors.copilot]       # GitHub Copilot CLI (~/.copilot/session-state)
+enabled = true
+[collectors.copilot_chat]  # VS Code Copilot Chat (chatSessions JSON)
+enabled = true
+[collectors.cursor]
+enabled = true
+[collectors.windsurf]
+enabled = true
+[collectors.claude_desktop]
+enabled = true
+[collectors.codex]
+enabled = true
+[collectors.gemini]
+enabled = true
+[collectors.aider]
+enabled = true
+[collectors.cline]         # Cline + Roo Code + Kilo Code
+enabled = true
+[collectors.continue]
+enabled = true
+[collectors.amp]
+enabled = true
+[collectors.zed]
+enabled = true
+
 [summarizer]
-provider = "deterministic"         # deterministic | disabled | opencode-go | local
+provider = "deterministic"         # deterministic | disabled | opencode-go | local | openai-compatible
 endpoint = "https://opencode.ai/inference/go/openai/v1"
-model = "deepseek-v4.1-flash"      # used when provider = "opencode-go"
+model = "deepseek-v4.1-flash"      # OpenCode Go default; any model id for custom endpoints
 fallback = "deterministic"
 # api_key_env = "OPENCODE_API_KEY" # optional override of the env var holding the key
 ```
 
-- `recap llm connect` patches `provider`, `endpoint`, `model` and `fallback` for you (comments in the rest of the file are preserved); `recap llm disconnect` sets `provider = "deterministic"`.
-- Change the LLM model by editing `[summarizer] model` (read on every run) or with `recap llm connect --model <id>`.
-- `provider = "disabled"` switches reports to a timeline-only view; `local` targets any OpenAI-compatible endpoint (`endpoint` + `model`, optional `api_key_env`, no Keychain use).
-- `~/.config/recap/opencode-go.key` (0600) is only used when macOS Keychain is disabled/unavailable; `OPENCODE_API_KEY` in the environment takes precedence over both.
+- `recap llm connect` patches `provider`, `endpoint`, `model` and `fallback` for you (comments in the rest of the file are preserved); `recap llm disconnect` removes the stored key for that endpoint.
+- For a custom endpoint set `endpoint` to its base or full `/chat/completions` URL, `model` to the model id, and `provider = "local"` (or `"openai-compatible"`); `recap llm connect` does this interactively.
+- `provider = "disabled"` switches reports to a timeline-only view.
+- `~/.config/recap/opencode-go.key` (0600) is only used when macOS Keychain is disabled/unavailable; `OPENCODE_API_KEY` (or `RECAP_LLM_API_KEY`) in the environment takes precedence.
 
-Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR` (isolated config/data dirs), `CLAUDE_CONFIG_DIR`, `OPENCODE_DB`, `XDG_DATA_HOME`, `RECAP_LOG` (log filter, default `warn`). Testing/self-host hooks: `RECAP_OPENCODE_GO_BASE` (alternate Go-compatible base URL), `RECAP_KEYCHAIN_DISABLE=1`.
+Environment overrides: `RECAP_CONFIG_DIR`, `RECAP_DATA_DIR` (isolated config/data dirs), `CLAUDE_CONFIG_DIR`, `OPENCODE_DB`, `XDG_DATA_HOME`, `RECAP_LOG` (log filter, default `warn`). Testing/self-host hooks: `RECAP_OPENCODE_GO_BASE` (alternate Go-compatible base URL), `RECAP_LLM_API_KEY`, `RECAP_KEYCHAIN_DISABLE=1`.
 
 ## Privacy
 
-- No network calls are made unless the opt-in GitLab collector is enabled (`[collectors.gitlab] enabled = true`) or an LLM phrasing provider is connected (`[summarizer] provider = "opencode-go" | "local"`).
+- No network calls are made unless the opt-in GitHub/GitLab collectors are enabled (`[collectors.github] enabled = true`, `[collectors.gitlab] enabled = true`) or an LLM provider is connected (`[summarizer] provider = "opencode-go" | "local" | "openai-compatible"`).
 - Recap reads only what it needs from each source:
-  - Claude Code: only `user`/`assistant` transcript lines; `thinking` blocks, system prompts, tool definitions, and model parameters are ignored.
-  - OpenCode: `project`, sessions, messages, and tool/text parts; credentials and other tables are never read.
-  - Git: `git log` (metadata + changed files), `git status`, and the `origin` remote URL.
-  - GitLab (opt-in): only your own activity events via `glab api` — no repository contents; the `glab` CLI supplies the credentials from its own keyring/config, Recap never stores tokens.
-  - LLM phrasing (opt-in, OpenCode Go): only structured summaries (goal, outcome, project, session date/time, `discussion_only` flag, up to 4 top-level user prompt excerpts (redacted, ≤160 chars each) and the last assistant reply excerpt (redacted, ≤400 chars) so discussion/decision-only sessions are captured, short file/command lists, blockers, open questions; for today/week/standup composed recaps) are sent to `https://opencode.ai/inference/go`. No raw transcripts, payloads, or file contents. The API key is stored in macOS Keychain (or env / 0600 key file), never in config.toml or logs; `recap llm disconnect` removes it, `--no-llm` disables phrasing per run.
+  - **Claude Code:** only `user`/`assistant` transcript lines; `thinking` blocks, system prompts, tool definitions, and model parameters are ignored.
+  - **OpenCode:** `project`, sessions, messages, and tool/text parts; credentials and other tables are never read.
+  - **Agent/IDE collectors:** only the conversation/session history of each app (prompts, replies, tool calls, file paths/commands in them); stores are opened read-only or copied to a temp snapshot first; app caches, credentials and unrelated data are never read.
+  - **Git:** `git log` (metadata + changed files), `git status`, and the `origin` remote URL.
+  - **GitHub (opt-in):** only your own events via `gh api /user/events` and repo metadata via `gh api repos/<full_name>` — no repository contents; the `gh` CLI supplies credentials from its own keyring/config, Recap never stores tokens.
+  - **GitLab (opt-in):** only your own activity events via `glab api` — no repository contents; the `glab` CLI supplies the credentials, Recap never stores tokens.
+  - **LLM (opt-in):** only structured summaries (goal, outcome, project, session date/time, `discussion_only` flag, up to 4 top-level user prompt excerpts (redacted, ≤160 chars each) and the last assistant reply excerpt (redacted, ≤400 chars) so discussion/decision-only sessions are captured, short file/command lists, blockers, open questions; for today/week/standup composed recaps) are sent to your configured endpoint. No raw transcripts, payloads, or file contents. API keys are stored in macOS Keychain (or env / 0600 key file), never in config.toml or logs; `recap llm disconnect` removes the key for the configured endpoint, `--no-llm` disables LLM calls per run.
   - Chrome and Jira are not read at all in this build.
 - Common secrets (API keys, tokens, bearer headers, passwords, URL credentials, private keys) are redacted from stored titles/payloads and from rendered output.
 - Chrome history, cookies, passwords, form data, downloads, and private browsing are never touched.
-- **What leaves the machine:** only two opt-in paths — (1) `glab api` calls to your GitLab host when `[collectors.gitlab] enabled = true`, sending only your own events feed request; (2) one HTTPS request per composed report to your configured LLM endpoint (`opencode.ai` for `opencode-go`, or your own `local` endpoint) with structured facts only. Nothing else is ever sent.
+- **What leaves the machine:** only three opt-in paths — (1) `gh api` calls to GitHub when `[collectors.github] enabled = true`; (2) `glab api` calls to your GitLab host when `[collectors.gitlab] enabled = true`; (3) one HTTPS request per composed report to your configured LLM endpoint with structured facts only. Nothing else is ever sent.
 - **Data retention:** `recap purge --before <date>` deletes events, sessions and summaries older than that local date (printed counts; `--json` for scripts). Deleting `~/.local/share/recap/recap.db*` also resets everything; the DB is recreated on the next run.
 
 ## Development
 
+This repository is a Blood package (`package.blood`, pinned to toolchain 0.0.28). Apple clang 16 from CommandLineTools cannot link some generated code (`_inline-asm`); use Xcode's clang 17 via `BLOOD_CC`:
+
 ```bash
-make test                       # 351 tests: unit + end-to-end CLI integration (isolated temp HOME/env, mock LLM server)
-cargo test --test cli           # CLI integration tests only
-make check                      # cargo check (warning-free)
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+make test                       # blood test (unit + fixture + shim tests; 400+ tests)
+make check                      # blood check
+make lint                       # blood lint
+make build                      # blood build recap.main -o target/recap
 ```
 
-Layout: `src/collectors/{claude_code,opencode,gitlab,git}.rs`, `src/pipeline/{project,sessionize}.rs`, `src/summarize/{deterministic,llm}.rs`, `src/report/{daily,weekly}.rs`, `src/commands/*.rs`, `tests/cli.rs` + `tests/common/mod.rs`.
+Blood ground rules discovered in the M0 spikes live in `docs/plans/m0-spike-*.md` and `AGENTS.md` (use the typed `sql`/`sql.sqlite` layer for the DB, `http.ClientFetch` for HTTPS, avoid `regex.Matcher` in native paths, names are package-wide, no `let mut`). The Rust implementation remains available at tag `rust-final` until cutover.
+
+Layout: `src/collectors/*.blood` (Claude Code, OpenCode, Git, GitLab, GitHub, Copilot CLI/Chat, Cline, Cursor, Windsurf, Claude Desktop, Codex, Gemini, Aider, Continue, Amp, Zed), `src/pipeline/{project,sessionize}.blood`, `src/summarize/{deterministic,llm,compose}.blood`, `src/report/{daily,weekly,standup}.blood`, `src/commands/*.blood`, `src/{main,cli,config,db,models,trace,util}.blood`, tests beside each module (`*_tests.blood`), `spikes/` (M0 proof code), `tests/shims/` + `tests/fixtures/`.
 
 Design/status docs:
 
-- `docs/plans/2026-12-25-recap-m1-m2-design.md` + `…-m1-m2.md` — foundation, collectors, inference, daily deterministic reports
-- `docs/plans/2026-12-25-recap-m3-gitlab-design.md` + `…-m3-gitlab.md` — M3 (narrowed): GitLab via `glab`
+- `docs/plans/2026-12-31-recap-blood-rewrite.md` — Blood rewrite design + M0–M7 implementation plan (GitHub, all agent collectors, generic LLM layer)
+- `docs/plans/m0-spike-{bsqlite,http,concurrency}.md` — toolchain proofs and gotchas
+- `docs/plans/2026-12-25-recap-m1-m2-design.md` + `…-m1-m2.md` — original foundation, collectors, inference, daily deterministic reports
+- `docs/plans/2026-12-25-recap-m3-gitlab-design.md` + `…-m3-gitlab.md` — GitLab via `glab`
 - `docs/plans/2026-12-25-recap-m5-opencode-go-design.md` + `…-m5-opencode-go.md` — OpenCode Go LLM recap composition
-- `docs/plans/2026-12-25-recap-m4-m6-design.md` — M4 (week/standup/export), M6 (purge), quality debt
+- `docs/plans/2026-12-25-recap-m4-m6-design.md` — week/standup/export, purge, quality debt
 - `docs/PRD-DELTA.md` — what was built vs. PRD v0.2 (M3 narrowed, Chrome/Jira/Lark deferred, config/privacy deltas, limitations)
 
 ## License
