@@ -146,41 +146,49 @@ priv fn run_class(s: str, from: u64, kind: u64) -> u64 {
 /// End of a token pattern starting at `i`, if one of the fixed-prefix secret
 /// tokens (`sk-`, `ghp_`, `AKIA`, `xox?-`, `AIza`, `glpat-`, `npm_`, `pypi-`,
 /// JWT `eyJ...`) matches. Mirrors the first ten Rust redaction patterns.
+priv fn bytes_startwith(s: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > s.len() { return false }
+    for k in 0..pat.len() {
+        if s.byte(i + k) != pat.byte(k) { return false }
+    }
+    true
+}
+
 priv fn token_end(s: str, i: u64) -> Option<u64> {
     let rest = s.len() - i
-    if rest >= 3 && s[i..i + 3] == "sk-" {
+    if rest >= 3 && bytes_startwith(s, i, "sk-") {
         let e = run_class(s, i + 3, 0)
         if e - (i + 3) >= 16 { return .Some(e) }
     }
-    if rest >= 4 && s.byte(i + 3) == '_' && (s[i..i + 3] == "ghp" || s[i..i + 3] == "gho" || s[i..i + 3] == "ghu" || s[i..i + 3] == "ghs" || s[i..i + 3] == "ghr") {
+    if rest >= 4 && s.byte(i + 3) == '_' && (bytes_startwith(s, i, "ghp") || bytes_startwith(s, i, "gho") || bytes_startwith(s, i, "ghu") || bytes_startwith(s, i, "ghs") || bytes_startwith(s, i, "ghr")) {
         let e = run_class(s, i + 4, 1)
         if e - (i + 4) >= 20 { return .Some(e) }
     }
-    if rest >= 5 && s[i..i + 3] == "xox" && s.byte(i + 4) == '-' && (s.byte(i + 3) == 'b' || s.byte(i + 3) == 'a' || s.byte(i + 3) == 'p' || s.byte(i + 3) == 'r' || s.byte(i + 3) == 's') {
+    if rest >= 5 && bytes_startwith(s, i, "xox") && s.byte(i + 4) == '-' && (s.byte(i + 3) == 'b' || s.byte(i + 3) == 'a' || s.byte(i + 3) == 'p' || s.byte(i + 3) == 'r' || s.byte(i + 3) == 's') {
         let e = run_class(s, i + 5, 3)
         if e - (i + 5) >= 10 { return .Some(e) }
     }
-    if rest >= 4 && s[i..i + 4] == "AKIA" {
+    if rest >= 4 && bytes_startwith(s, i, "AKIA") {
         let e = run_class(s, i + 4, 2)
         if e - (i + 4) == 16 && (e == s.len() || !is_word(s.byte(e))) { return .Some(e) }
     }
-    if rest >= 4 && s[i..i + 4] == "AIza" {
+    if rest >= 4 && bytes_startwith(s, i, "AIza") {
         let e = run_class(s, i + 4, 0)
         if e - (i + 4) >= 30 { return .Some(e) }
     }
-    if rest >= 6 && s[i..i + 6] == "glpat-" {
+    if rest >= 6 && bytes_startwith(s, i, "glpat-") {
         let e = run_class(s, i + 6, 0)
         if e - (i + 6) >= 16 { return .Some(e) }
     }
-    if rest >= 4 && s[i..i + 4] == "npm_" {
+    if rest >= 4 && bytes_startwith(s, i, "npm_") {
         let e = run_class(s, i + 4, 1)
         if e - (i + 4) >= 30 { return .Some(e) }
     }
-    if rest >= 5 && s[i..i + 5] == "pypi-" {
+    if rest >= 5 && bytes_startwith(s, i, "pypi-") {
         let e = run_class(s, i + 5, 0)
         if e - (i + 5) >= 20 { return .Some(e) }
     }
-    if rest >= 3 && s[i..i + 3] == "eyJ" {
+    if rest >= 3 && bytes_startwith(s, i, "eyJ") {
         let a = run_class(s, i, 0)
         if a - i >= 11 && a < s.len() && s.byte(a) == '.' {
             let b = run_class(s, a + 1, 0)
@@ -198,7 +206,7 @@ priv fn redact_tokens(s: str) -> str {
     let i: u64 = 0
     let last: u64 = 0
     while i < s.len() {
-        let boundary = i == 0 || !is_word(s.byte(i - 1))
+        let boundary = (i == 0 || !is_word(s.byte(i - 1))) && s.is_char_boundary(i)
         if boundary {
             if token_end(s, i) is .Some(e) {
                 out.push(s[last..i])
@@ -390,7 +398,7 @@ priv fn redact_url_credentials(s: str) -> str {
     let i: u64 = 0
     let last: u64 = 0
     while i + 3 <= s.len() {
-        if s[i..i + 3] == "://" {
+        if bytes_startwith(s, i, "://") {
             // Scheme must start with a letter just before `://`.
             let scheme_start_ok = i > 0 && lower_byte(s.byte(i - 1)) >= 'a' && lower_byte(s.byte(i - 1)) <= 'z'
             let auth_start = i + 3

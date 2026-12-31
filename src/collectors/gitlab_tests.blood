@@ -1,0 +1,637 @@
+namespace recap
+
+priv struct GlTestEnv {
+    shim: str
+    fixtures: str
+    log_path: str
+}
+
+priv fn gl_test_shim_script() -> str {
+    r#"#!/bin/sh
+dir=$(dirname "$0")
+root=$(dirname "$dir")
+fix="$root/fixtures"
+log="$root/calls.log"
+endpoint=""
+for arg in "$@"; do endpoint="$arg"; done
+printf '%s\n' "$*" >> "$log"
+case "$endpoint" in
+  events*)
+    page=""
+    case "$endpoint" in
+      *"&page=1"*) page=1 ;;
+      *"&page=2"*) page=2 ;;
+      *"&page=3"*) page=3 ;;
+      *"&page=4"*) page=4 ;;
+      *"&page=5"*) page=5 ;;
+    esac
+    f="$fix/events_p$page.json"
+    if [ -f "$f" ]; then cat "$f"; else echo "api error: 401 Unauthorized" >&2; exit 1; fi
+    ;;
+  projects/*)
+    if [ -f "$fix/slow_projects" ]; then
+      touch "$fix/active_$$"
+      sleep 0.3
+      ls "$fix"/active_* 2>/dev/null | wc -l | tr -d ' ' >> "$fix/overlap.log"
+      rm -f "$fix/active_$$"
+    fi
+    pid=$(printf '%s' "$endpoint" | sed 's|^projects/||')
+    f="$fix/project_$pid.json"
+    if [ -f "$f" ]; then cat "$f"; else echo "404 Project Not Found" >&2; exit 1; fi
+    ;;
+  *)
+    echo "unexpected endpoint: $endpoint" >&2
+    exit 1
+    ;;
+esac
+"#
+}
+
+priv fn gl_test_make(root: str) -> GlTestEnv
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    let fixtures = std.path.join(root, "fixtures")
+    std.sys.Fs.create_dir(bin)?
+    std.sys.Fs.create_dir(fixtures)?
+    let shim = std.path.join(bin, "glab")
+    std.sys.write_text(shim, gl_test_shim_script())?
+    let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", shim.clone()]))?
+    let ok = match chmod.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    assert ok
+    GlTestEnv {
+        shim: shim
+        fixtures: fixtures
+        log_path: std.path.join(root, "calls.log")
+    }
+}
+
+priv fn gl_test_fixture(env: GlTestEnv, name: str, content: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(env.fixtures, name), content)?
+}
+
+priv fn gl_test_cfg(env: GlTestEnv) -> GitlabConfig {
+    GitlabConfig { enabled: true, binary: env.shim.clone(), host: Option.None }
+}
+
+priv fn gl_test_req() -> CollectRequest fails { std.Malformed } {
+    CollectRequest {
+        start: std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+        end: std.time.parse_rfc3339("2026-12-26T00:00:00Z")?
+    }
+}
+
+priv fn gl_test_calls(env: GlTestEnv) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(env.log_path)?
+    text.lines()
+}
+
+priv fn gl_test_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn gl_test_p_str(p: std.json.Value, key: str) -> str {
+    match p.get_view(key) {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn gl_test_p_i64(p: std.json.Value, key: str) -> i64 {
+    match p.get_view(key) {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+}
+
+priv fn gl_test_p_has(p: std.json.Value, key: str) -> bool {
+    p.get_view(key).is_some()
+}
+
+priv fn gl_test_events_of_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+priv fn gl_test_find_action(events: Vec<Event>, kind: str, action: str) -> Option<Event> {
+    for e in events {
+        if e.kind == kind {
+            let p = gl_test_payload(e.clone())
+            if gl_test_p_str(p, "action") == action {
+                return .Some(e.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn gl_test_count_contains(calls: Vec<str>, needle: str) -> u64 {
+    let n: u64 = 0
+    for c in calls {
+        if c.contains(needle) { n += 1 }
+    }
+    n
+}
+
+priv fn gl_test_project_fixture(path: str, web: str) -> str {
+    "{\"path_with_namespace\":\"${path}\",\"web_url\":\"${web}\"}"
+}
+
+test "gitlab maps every event kind and filters the window" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glmaps")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "project_42.json", gl_test_project_fixture("royhananwar/recap", "https://gitlab.com/royhananwar/recap"))?
+        gl_test_fixture(env, "events_p1.json", r#"[
+          {"id":9001,"action_name":"pushed to","target_type":"Project","target_title":"recap","project_id":42,"created_at":"2026-12-25T09:00:00.000Z","push_data":{"commit_count":2,"ref":"main","commit_title":"feat: gitlab collector","commit_to":"abc123def","ref_type":"branch","action":"pushed"}},
+          {"id":9002,"action_name":"pushed new","target_type":"Project","target_title":"recap","project_id":42,"created_at":"2026-12-25T09:05:00.000Z","push_data":{"commit_count":1,"commit_title":"initial","commit_to":"def456","ref_type":"branch","action":"created"}},
+          {"id":9003,"action_name":"opened","target_type":"MergeRequest","target_id":700,"target_iid":7,"target_title":"Add gitlab collector","project_id":42,"created_at":"2026-12-25T09:10:00.000Z"},
+          {"id":9004,"action_name":"accepted","target_type":"MergeRequest","target_id":700,"target_iid":7,"target_title":"Add gitlab collector","project_id":42,"created_at":"2026-12-25T09:15:00.000Z"},
+          {"id":9005,"action_name":"closed","target_type":"MergeRequest","target_id":701,"target_iid":8,"target_title":"   ","project_id":42,"created_at":"2026-12-25T09:20:00.000Z"},
+          {"id":9006,"action_name":"opened","target_type":"Issue","target_id":800,"target_iid":12,"target_title":"Bug in report","project_id":42,"created_at":"2026-12-25T09:30:00.000Z"},
+          {"id":9007,"action_name":"commented on","target_type":"Note","target_id":900,"target_iid":3,"target_title":"Looks good to me","project_id":42,"created_at":"2026-12-25T09:40:00.000Z"},
+          {"id":9008,"action_name":"commented","target_type":"DiffNote","target_title":"nit: rename","project_id":42,"created_at":"2026-12-25T09:45:00.000Z"},
+          {"id":9009,"action_name":"created","target_type":"Project","target_id":42,"target_title":"recap","project_id":42,"created_at":"2026-12-25T09:50:00.000Z"},
+          {"id":9013,"action_name":"created","target_type":"Project","target_id":42,"target_title":"recap","project_id":42,"created_at":"2026-12-25T00:00:00.000Z"},
+          {"id":9010,"action_name":"pushed to","target_type":"Project","target_title":"recap","project_id":42,"created_at":"2026-12-24T23:59:59.000Z","push_data":{"commit_count":1,"ref":"main","commit_to":"aaa"}},
+          {"id":9011,"action_name":"opened","target_type":"Issue","target_iid":13,"target_title":"late","project_id":42,"created_at":"2026-12-26T00:00:00.000Z"},
+          {"action_name":"opened","target_type":"Issue","target_iid":14,"target_title":"no id","project_id":42,"created_at":"2026-12-25T10:00:00.000Z"},
+          {"id":9012,"action_name":"opened","target_type":"Issue","target_iid":15,"target_title":"no time","project_id":42}
+        ]"#)?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        let events = outcome.events
+        assert outcome.warnings.len() == 0
+        assert events.len() == 10
+        assert outcome.cursor is .Some("2026-12-25T09:50:00Z")
+
+        let prev_time = ""
+        for e in events {
+            assert e.source == "gitlab"
+            assert e.ended_at is .None
+            assert e.project_id is .None
+            assert e.confidence == 0.0
+            assert e.id.starts_with("evt_")
+            assert e.id.len() == 20
+            assert e.created_at.len() > 0
+            assert e.started_at >= prev_time
+            prev_time = e.started_at.clone()
+        }
+        let first = events.get_cloned(0) ?? Event { id: "", source: "", kind: "", started_at: "", ended_at: .None, project_id: .None, title: .None, payload_json: "", confidence: 0.0, created_at: "" }
+        assert first.started_at == "2026-12-25T00:00:00Z"
+
+        let ids = Vec.new<str>()
+        for e in events { ids.push(e.id.clone()) }
+        ids.sort()
+        let prev_id = ""
+        for id in ids {
+            assert id != prev_id
+            prev_id = id.clone()
+        }
+
+        for e in events {
+            let t = e.title ?? ""
+            assert !t.contains("late")
+            assert !t.contains("no id")
+            assert !t.contains("no time")
+        }
+
+        // Push events
+        let pushes = gl_test_events_of_kind(events, "gitlab_push")
+        assert pushes.len() == 2
+        let .Some(pushed_to) = gl_test_find_action(events, "gitlab_push", "pushed_to") else { assert false; return }
+        assert pushed_to.title is .Some("pushed to royhananwar/recap:main — feat: gitlab collector")
+        let pp = gl_test_payload(pushed_to)
+        assert gl_test_p_i64(pp, "project_id") == 42
+        assert gl_test_p_str(pp, "project_path") == "royhananwar/recap"
+        assert gl_test_p_str(pp, "project_name") == "recap"
+        assert gl_test_p_str(pp, "ref") == "main"
+        assert gl_test_p_i64(pp, "commit_count") == 2
+        assert gl_test_p_str(pp, "commit_title") == "feat: gitlab collector"
+        assert gl_test_p_str(pp, "commit_to") == "abc123def"
+        assert gl_test_p_str(pp, "url") == "https://gitlab.com/royhananwar/recap/-/commit/abc123def"
+        assert pushed_to.started_at == "2026-12-25T09:00:00Z"
+
+        let .Some(pushed_new) = gl_test_find_action(events, "gitlab_push", "pushed_new") else { assert false; return }
+        assert pushed_new.title is .Some("pushed to royhananwar/recap:HEAD — initial")
+        let pn = gl_test_payload(pushed_new)
+        assert gl_test_p_str(pn, "ref") == "HEAD"
+        assert gl_test_p_i64(pn, "commit_count") == 1
+        assert gl_test_p_str(pn, "url") == "https://gitlab.com/royhananwar/recap/-/commit/def456"
+
+        // Merge requests
+        let mrs = gl_test_events_of_kind(events, "gitlab_mr")
+        assert mrs.len() == 3
+        let .Some(opened) = gl_test_find_action(events, "gitlab_mr", "opened") else { assert false; return }
+        assert opened.title is .Some("opened MR !7: Add gitlab collector")
+        let op = gl_test_payload(opened)
+        assert gl_test_p_i64(op, "iid") == 7
+        assert gl_test_p_str(op, "project_path") == "royhananwar/recap"
+        assert gl_test_p_str(op, "url") == "https://gitlab.com/royhananwar/recap/-/merge_requests/7"
+        let .Some(accepted) = gl_test_find_action(events, "gitlab_mr", "accepted") else { assert false; return }
+        assert accepted.title is .Some("accepted MR !7: Add gitlab collector")
+        let .Some(closed) = gl_test_find_action(events, "gitlab_mr", "closed") else { assert false; return }
+        assert closed.title is .Some("closed MR !8")
+        let cp = gl_test_payload(closed)
+        assert gl_test_p_i64(cp, "iid") == 8
+
+        // Issue
+        let issues = gl_test_events_of_kind(events, "gitlab_issue")
+        assert issues.len() == 1
+        let issue = issues.get_cloned(0) ?? opened
+        assert issue.title is .Some("opened issue #12: Bug in report")
+        let ip = gl_test_payload(issue)
+        assert gl_test_p_i64(ip, "iid") == 12
+        assert gl_test_p_str(ip, "action") == "opened"
+        assert gl_test_p_str(ip, "url") == "https://gitlab.com/royhananwar/recap/-/issues/12"
+
+        // Comments
+        let comments = gl_test_events_of_kind(events, "gitlab_comment")
+        assert comments.len() == 2
+        let note = comments.get_cloned(0) ?? opened
+        assert note.title is .Some("commented on Note: Looks good to me")
+        let np = gl_test_payload(note)
+        assert gl_test_p_str(np, "action") == "commented_on"
+        assert gl_test_p_str(np, "project_path") == "royhananwar/recap"
+        let diff_note = comments.get_cloned(1) ?? opened
+        assert diff_note.title is .Some("commented on DiffNote: nit: rename")
+        let dnp = gl_test_payload(diff_note)
+        assert gl_test_p_str(dnp, "action") == "commented"
+        assert gl_test_p_str(dnp, "noteable_type") == "DiffNote"
+
+        // Other
+        let others = gl_test_events_of_kind(events, "gitlab_other")
+        assert others.len() == 2
+        for other in others {
+            assert other.title is .Some("created Project: recap")
+            let p = gl_test_payload(other)
+            assert gl_test_p_str(p, "action") == "created"
+            assert gl_test_p_str(p, "target_type") == "Project"
+            assert gl_test_p_i64(p, "target_id") == 42
+            assert gl_test_p_str(p, "target_title") == "recap"
+            assert gl_test_p_str(p, "project_path") == "royhananwar/recap"
+            assert gl_test_p_str(p, "project_name") == "recap"
+        }
+
+        // Deterministic rerun
+        let again = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert again.events.len() == events.len()
+        for i in 0..events.len() {
+            let .Some(a) = events.get_cloned(i) else { assert false; continue }
+            let .Some(b) = again.events.get_cloned(i) else { assert false; continue }
+            assert a.id == b.id
+            assert a.title == b.title
+            assert a.payload_json == b.payload_json
+            assert a.started_at == b.started_at
+        }
+    }
+}
+
+test "gitlab paginates until short page and uses widened dates" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glpages")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+
+        let page1 = "["
+        for i in 0..100u64 {
+            if i > 0 { page1.push(",") }
+            page1.push("{\"id\":${1000 + i},\"action_name\":\"created\",\"target_type\":\"Project\",\"target_title\":\"p${i}\",\"created_at\":\"2026-12-25T10:00:00.000Z\"}")
+        }
+        page1.push("]")
+        gl_test_fixture(env, "events_p1.json", page1)?
+
+        let page2 = "["
+        for i in 0..3u64 {
+            if i > 0 { page2.push(",") }
+            page2.push("{\"id\":${2000 + i},\"action_name\":\"created\",\"target_type\":\"Project\",\"target_title\":\"q${i}\",\"created_at\":\"2026-12-25T11:00:00.000Z\"}")
+        }
+        page2.push("]")
+        gl_test_fixture(env, "events_p2.json", page2)?
+
+        // Page 3 would be visible if requested.
+        let page3 = "["
+        for i in 0..500u64 {
+            if i > 0 { page3.push(",") }
+            page3.push("{\"id\":${3000 + i},\"action_name\":\"created\",\"target_type\":\"Project\",\"target_title\":\"p3\",\"created_at\":\"2026-12-25T12:00:00.000Z\"}")
+        }
+        page3.push("]")
+        gl_test_fixture(env, "events_p3.json", page3)?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert outcome.events.len() == 103
+        assert outcome.cursor is .Some("2026-12-25T11:00:00Z")
+
+        let calls = gl_test_calls(env)?
+        let event_calls = Vec.new<str>()
+        for c in calls {
+            if c.contains("events?") { event_calls.push(c.clone()) }
+        }
+        assert event_calls.len() == 2
+        assert (event_calls.get_cloned(0) ?? "").contains("page=1")
+        assert (event_calls.get_cloned(1) ?? "").contains("page=2")
+        for c in event_calls {
+            assert c.contains("after=2026-12-24&before=2026-12-27&per_page=100")
+        }
+        for c in calls {
+            assert !c.contains("page=3")
+            assert !c.contains("projects/")
+        }
+    }
+}
+
+test "gitlab resolves each project once and uses project urls" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glprojects")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "project_42.json", gl_test_project_fixture("group/app", "https://gitlab.example.com/group/app"))?
+        gl_test_fixture(env, "project_43.json", gl_test_project_fixture("group/other", "https://gitlab.example.com/group/other/"))?
+        gl_test_fixture(env, "events_p1.json", r#"[
+          {"id":1,"action_name":"opened","target_type":"MergeRequest","target_iid":1,"target_title":"First","project_id":42,"created_at":"2026-12-25T09:00:00.000Z"},
+          {"id":2,"action_name":"accepted","target_type":"MergeRequest","target_iid":1,"target_title":"First","project_id":42,"created_at":"2026-12-25T09:05:00.000Z"},
+          {"id":3,"action_name":"pushed to","target_type":"Project","target_title":"app","project_id":42,"created_at":"2026-12-25T09:10:00.000Z","push_data":{"commit_count":1,"ref":"main","commit_to":"c0ffee"}},
+          {"id":4,"action_name":"opened","target_type":"Issue","target_iid":3,"target_title":"Second project issue","project_id":43,"created_at":"2026-12-25T09:15:00.000Z"}
+        ]"#)?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert outcome.warnings.len() == 0
+        assert outcome.events.len() == 4
+        let calls = gl_test_calls(env)?
+        assert gl_test_count_contains(calls, "projects/42") == 1
+        assert gl_test_count_contains(calls, "projects/43") == 1
+
+        let .Some(mr) = gl_test_find_action(outcome.events, "gitlab_mr", "opened") else { assert false; return }
+        let mp = gl_test_payload(mr)
+        assert gl_test_p_str(mp, "url") == "https://gitlab.example.com/group/app/-/merge_requests/1"
+        assert gl_test_p_str(mp, "project_path") == "group/app"
+
+        let pushes = gl_test_events_of_kind(outcome.events, "gitlab_push")
+        let .Some(push) = pushes.get_cloned(0) else { assert false; return }
+        let pp = gl_test_payload(push)
+        assert gl_test_p_str(pp, "url") == "https://gitlab.example.com/group/app/-/commit/c0ffee"
+
+        let issues = gl_test_events_of_kind(outcome.events, "gitlab_issue")
+        let .Some(issue) = issues.get_cloned(0) else { assert false; return }
+        let ip = gl_test_payload(issue)
+        assert gl_test_p_str(ip, "url") == "https://gitlab.example.com/group/other/-/issues/3"
+        assert gl_test_p_str(ip, "project_path") == "group/other"
+    }
+}
+
+test "gitlab project resolution failure warns once and falls back to target title" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glfallback")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "events_p1.json", r#"[
+          {"id":11,"action_name":"opened","target_type":"MergeRequest","target_iid":4,"target_title":"Fallback MR","project_id":99,"created_at":"2026-12-25T09:00:00.000Z"},
+          {"id":12,"action_name":"closed","target_type":"MergeRequest","target_iid":4,"target_title":"Fallback MR","project_id":99,"created_at":"2026-12-25T09:10:00.000Z"}
+        ]"#)?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert outcome.events.len() == 2
+        assert outcome.warnings.len() == 1
+        assert (outcome.warnings.get_cloned(0) ?? "") == "gitlab: could not resolve project 99"
+        let calls = gl_test_calls(env)?
+        assert gl_test_count_contains(calls, "projects/99") == 1
+
+        for e in outcome.events {
+            let p = gl_test_payload(e)
+            assert gl_test_p_str(p, "project_path") == "Fallback MR"
+            assert gl_test_p_str(p, "project_name") == "Fallback MR"
+            assert !gl_test_p_has(p, "url")
+        }
+        let .Some(opened) = gl_test_find_action(outcome.events, "gitlab_mr", "opened") else { assert false; return }
+        assert opened.title is .Some("opened MR !4: Fallback MR")
+    }
+}
+
+test "gitlab resolves distinct projects concurrently with deterministic results" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glconc")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        let ids = [7i64, 42i64, 43i64, 44i64]
+        let body = "["
+        for i in 0..ids.len() {
+            let pid = ids[i]
+            if i > 0 { body.push(",") }
+            gl_test_fixture(env, "project_${pid}.json", gl_test_project_fixture("group/p${pid}", "https://gitlab.example.com/group/p${pid}"))?
+            body.push("{\"id\":${100 + pid.to_u64()},\"action_name\":\"opened\",\"target_type\":\"Issue\",\"target_iid\":${pid},\"target_title\":\"Issue for ${pid}\",\"project_id\":${pid},\"created_at\":\"2026-12-25T09:00:00.000Z\"}")
+        }
+        body.push("]")
+        gl_test_fixture(env, "events_p1.json", body)?
+        gl_test_fixture(env, "slow_projects", "slow")?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert outcome.warnings.len() == 0
+        assert outcome.events.len() == 4
+        for i in 0..ids.len() {
+            let pid = ids[i]
+            let found = false
+            for j in 0..outcome.events.len() {
+                let .Some(ev) = outcome.events.get_cloned(j) else { continue }
+                let p = gl_test_payload(ev)
+                if gl_test_p_i64(p, "project_id") == pid {
+                    assert gl_test_p_str(p, "project_path") == "group/p${pid}"
+                    assert gl_test_p_str(p, "url") == "https://gitlab.example.com/group/p${pid}/-/issues/${pid}"
+                    found = true
+                }
+            }
+            assert found
+        }
+        let calls = gl_test_calls(env)?
+        for pid in ids {
+            assert gl_test_count_contains(calls, "projects/${pid}") == 1
+        }
+        let overlap_text = std.sys.Fs.read_text(std.path.join(env.fixtures, "overlap.log"))?
+        let lines = overlap_text.lines()
+        assert lines.len() == 4
+        let saw_overlap = false
+        for line in lines {
+            let n = std.num.parse_u64(line.trim()) ?? 0u64
+            if n >= 2 { saw_overlap = true }
+        }
+        assert saw_overlap
+
+        let again = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert again.events.len() == 4
+        for i in 0..outcome.events.len() {
+            let .Some(a) = outcome.events.get_cloned(i) else { assert false; continue }
+            let .Some(b) = again.events.get_cloned(i) else { assert false; continue }
+            assert a.id == b.id
+            assert a.payload_json == b.payload_json
+        }
+    }
+}
+
+test "gitlab unresolved projects warn in sorted id order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glsorted")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "events_p1.json", r#"[
+          {"id":21,"action_name":"opened","target_type":"Issue","target_iid":1,"target_title":"Big id","project_id":99,"created_at":"2026-12-25T09:00:00.000Z"},
+          {"id":22,"action_name":"opened","target_type":"Issue","target_iid":2,"target_title":"Small id","project_id":7,"created_at":"2026-12-25T09:10:00.000Z"}
+        ]"#)?
+
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())?
+        assert outcome.events.len() == 2
+        assert outcome.warnings.len() == 2
+        assert (outcome.warnings.get_cloned(0) ?? "") == "gitlab: could not resolve project 7"
+        assert (outcome.warnings.get_cloned(1) ?? "") == "gitlab: could not resolve project 99"
+    }
+}
+
+test "gitlab non-zero exit returns error with stderr" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glerr")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        let res = try collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("401 Unauthorized")
+        assert err.message.contains("api' failed:")
+        assert err.message.starts_with("gitlab: ")
+    }
+}
+
+test "gitlab missing binary returns error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glmissing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "no-such-glab")
+        let cfg = GitlabConfig { enabled: true, binary: missing, host: Option.None }
+        let res = try collect_gitlab(cfg, gl_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("gitlab: failed to run")
+        assert err.message.contains("no-such-glab")
+    }
+}
+
+test "gitlab host flag is passed before endpoint only when configured" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glhost")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "events_p1.json", "[]")?
+
+        let mut_cfg = gl_test_cfg(env)
+        mut_cfg.host = .Some("gitlab.com")
+        let _ = collect_gitlab(mut_cfg, gl_test_req()?, Trace.off())?
+        let calls = gl_test_calls(env)?
+        assert calls.len() == 1
+        let c0 = calls.get_cloned(0) ?? ""
+        let tokens = c0.split(" ")
+        assert (tokens.get_cloned(0) ?? "") == "api"
+        let host_idx: u64 = 0
+        let endpoint_idx: u64 = 0
+        let found_host = false
+        let found_endpoint = false
+        let host_value_ok = false
+        let i: u64 = 0
+        for tok in tokens {
+            if tok == "--hostname" {
+                let next = tokens.get_cloned(i + 1) ?? ""
+                if next == "gitlab.com" { host_value_ok = true }
+                host_idx = i
+                found_host = true
+            }
+            if tok.starts_with("events?") {
+                endpoint_idx = i
+                found_endpoint = true
+            }
+            i += 1
+        }
+        assert found_host
+        assert found_endpoint
+        assert host_value_ok
+        assert host_idx < endpoint_idx
+
+        // Host None -> no --hostname flag.
+        std.sys.write_text(env.log_path, "")?
+        let cfg_none = gl_test_cfg(env)
+        let _ = collect_gitlab(cfg_none, gl_test_req()?, Trace.off())?
+        let calls_none = gl_test_calls(env)?
+        assert calls_none.len() == 1
+        assert !(calls_none.get_cloned(0) ?? "").contains("--hostname")
+
+        // Whitespace-only host is treated as unset.
+        std.sys.write_text(env.log_path, "")?
+        let mut_cfg_blank = gl_test_cfg(env)
+        mut_cfg_blank.host = .Some("   ")
+        let _ = collect_gitlab(mut_cfg_blank, gl_test_req()?, Trace.off())?
+        let calls_blank = gl_test_calls(env)?
+        assert calls_blank.len() == 1
+        assert !(calls_blank.get_cloned(0) ?? "").contains("--hostname")
+    }
+}
+
+test "gitlab non-array events response is an error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glnonarray")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "events_p1.json", "{\"message\":\"401 Unauthorized\"}")?
+        let res = try collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("not a JSON array")
+    }
+}
+
+test "gitlab invalid json is an error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("glbadjson")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "events_p1.json", "not json at all")?
+        let res = try collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.off())
+        let .Err(err) = res else { assert false; return }
+        assert err.message.contains("failed to parse JSON")
+    }
+}
+
+test "gitlab trace lines report endpoints, counts and timings" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+      provide { std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.with_prefix("gltrace")?
+        defer tmp.close_quiet()
+        let env = gl_test_make(tmp.path())?
+        gl_test_fixture(env, "project_42.json", gl_test_project_fixture("group/app", "https://gitlab.example.com/group/app"))?
+        gl_test_fixture(env, "events_p1.json", r#"[
+          {"id":501,"action_name":"opened","target_type":"Issue","target_iid":1,"target_title":"One","project_id":42,"created_at":"2026-12-25T09:00:00.000Z"}
+        ]"#)?
+        let outcome = collect_gitlab(gl_test_cfg(env), gl_test_req()?, Trace.on())?
+        assert outcome.events.len() == 1
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("glab: glab api events?after=2026-12-24&before=2026-12-27&per_page=100&page=1\n")
+        assert text.contains("glab: events?after=2026-12-24&before=2026-12-27&per_page=100&page=1 → ")
+        assert text.contains(" byte(s) (")
+        assert text.contains("glab: glab api projects/42\n")
+        assert text.contains("glab: projects/42 → ")
+        assert text.contains("glab: events: 1 item(s) fetched, 1 in window\n")
+        assert text.contains("glab: projects: 1 distinct id(s), 1 resolved, 0 fallback\n")
+        assert text.contains("glab: collect: 1 event(s)\n")
+        assert !text.contains("  ")
+      }
+    }
+}
