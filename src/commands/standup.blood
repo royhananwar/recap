@@ -16,7 +16,17 @@ pub fn standup_run(
     opts: QueryOpts,
     today: std.time.Date,
     tr: Trace,
-) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+) -> () needs {
+    sql.Db,
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { AppError } {
     let dates_r = recap.standup_dates(today)
     let .Some(dates) = dates_r else {
         fail AppError { message: "date underflow for ${recap.format_date(today)}" }
@@ -41,9 +51,11 @@ pub fn standup_run(
     let tz_name = cfg.resolved_timezone_name()
     let y_result = recap.summarize_day_from_db(cfg.clone(), yesterday, tr, true)?
     let y_report = y_result.0
+    let y_inputs = y_result.1
     let y_events = y_result.2
     let t_result = recap.summarize_day_from_db(cfg.clone(), today_d, tr, true)?
     let t_report = t_result.0
+    let t_inputs = t_result.1
     let t_events = t_result.2
 
     let y_projects = y_report.projects.clone()
@@ -66,6 +78,17 @@ pub fn standup_run(
         y_projects,
         t_projects,
     )
+    if recap.provider_uses_llm(cfg.clone(), opts.no_llm) {
+        let provider = recap.provider_from_config(cfg.clone())
+        report = recap.compose_standup(
+            cfg.clone(),
+            provider,
+            report,
+            y_inputs,
+            t_inputs,
+            tr,
+        )
+    }
     cmd_su_trace_report(report, tr)
 
     if opts.json {

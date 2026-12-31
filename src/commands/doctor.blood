@@ -129,69 +129,19 @@ priv fn cmd_doc_push_agent(
     }
 }
 
-/// Legacy config-only API key source label for `doctor` (no secret printed).
-/// TODO(llm): swap for the llm module's per-endpoint key store status once wired.
-priv fn cmd_doc_key_label(cfg: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let provider = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
-    let env_name: Option<str> = .None
-    if cfg.summarizer.api_key_env is .Some(raw) {
-        let trimmed = raw.trim()
-        if trimmed.len() > 0 {
-            env_name = .Some(trimmed.clone())
-        }
-    }
-    if env_name is .None && provider == "opencode-go" {
-        env_name = .Some("OPENCODE_API_KEY".clone())
-    }
-    if env_name is .Some(name) {
-        if std.sys.Env.var(name) is .Some(value) {
-            if value.trim().len() > 0 {
-                return .Some("env $name")
-            }
-        }
-    }
-    if provider == "opencode-go" {
-        let disabled = false
-        if std.sys.Env.var("RECAP_KEYCHAIN_DISABLE") is .Some(v) {
-            if v.trim() == "1" { disabled = true }
-        }
-        if !disabled {
-            let account = "recap".clone()
-            if std.sys.Env.var("USER") is .Some(user) {
-                let u = user.trim()
-                if u.len() > 0 { account = u.clone() }
-            }
-            let cmd = std.sys.command("security")
-            std.sys.arg(mut cmd, "find-generic-password")
-            std.sys.arg(mut cmd, "-s")
-            std.sys.arg(mut cmd, "recap-opencode-go")
-            std.sys.arg(mut cmd, "-a")
-            std.sys.arg(mut cmd, account)
-            std.sys.arg(mut cmd, "-w")
-            let r = try { std.sys.Process.run_status(cmd)? }
-            if r is .Ok(out) {
-                if cmd_doc_exit_ok(out.status) && out.stdout.trim().len() > 0 {
-                    return .Some("macOS Keychain (service recap-opencode-go)".clone())
-                }
-            }
-        }
-        let key_path = std.path.join(recap.config_dir(), "opencode-go.key")
-        if std.sys.Fs.exists(key_path) catch { _ => false } {
-            let key_text = std.sys.Fs.read_text(key_path) catch { _ => "" }
-            if key_text.trim().len() > 0 {
-                return .Some("key file ~/.config/recap/opencode-go.key".clone())
-            }
-        }
-    }
-    .None
-}
-
 /// `recap doctor`: inspect config, source paths and database status.
 pub fn doctor_run(
     cfg: Config,
     cfg_path: str,
     cfg_created: bool,
-) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Host } fails { AppError } {
+) -> () needs {
+    sql.Db,
+    sql.sqlite.Sqlite,
+    std.sys.Host,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { AppError } {
     let out = ""
     out.push("recap ${recap.VERSION}\n")
     let state = if cfg_created { "created default".clone() } else { "existing".clone() }
@@ -299,12 +249,15 @@ pub fn doctor_run(
     } else {
         out.push("  provider: $provider\n")
     }
-    let model = recap.DEFAULT_MODEL.clone()
+    let model = recap.OPENCODE_GO_DEFAULT_MODEL.clone()
     if cfg.summarizer.model is .Some(m) {
-        if m.trim().len() > 0 { model = m.clone() }
+        if m.trim().len() > 0 { model = m.trim().clone() }
     }
     out.push("  model: $model\n")
-    let key_label = cmd_doc_key_label(cfg.clone()) ?? "not found (deterministic fallback)"
+    let key_label = match recap.resolve_api_key(cfg.clone()) {
+        .Some(info) => recap.KeySource.label(info.source)
+        .None => "not found (deterministic fallback)".clone()
+    }
     out.push("  api key: $key_label\n")
 
     // Agent collectors (present stores only; missing stores are quiet)

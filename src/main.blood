@@ -1,6 +1,23 @@
 namespace recap
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        run_main()
+    }
+}
+
+priv fn run_main() -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+} {
     let args = std.os.args()
     let parsed = recap.parse(args) catch {
         e => {
@@ -26,9 +43,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         return 0
     }
-    if parsed.command is .Some(.Llm(_)) {
-        recap.err_line("error: llm commands are not implemented yet in the Blood build")
-        return 1
+    if parsed.command is .Some(.Llm(llm_cmd)) {
+        let r: Result<(), AppError> = try {
+            match llm_cmd {
+                .Connect { model, endpoint, key_stdin } => recap.llm_connect(
+                    loaded.config.clone(),
+                    loaded.path.clone(),
+                    model,
+                    endpoint,
+                    key_stdin,
+                )?
+                .Status => recap.llm_status(loaded.config.clone())?
+                .Disconnect => recap.llm_disconnect(loaded.config.clone(), loaded.path.clone())?
+            }
+        }
+        return recap.finish_result(r)
     }
 
     let opts = recap.QueryOpts {
@@ -53,21 +82,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
 
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        let r = try run_db_dispatch(
-            parsed.command,
-            opts,
-            loaded.config,
-            loaded.path,
-            loaded.created,
-            tr,
-        )
-        match r {
-            .Ok(code) => code
-            .Err(e) => {
-                recap.err_line("error: database error: $e")
-                1
-            }
+    let r = try run_db_dispatch(
+        parsed.command,
+        opts,
+        loaded.config,
+        loaded.path,
+        loaded.created,
+        tr,
+    )
+    match r {
+        .Ok(code) => code
+        .Err(e) => {
+            recap.err_line("error: database error: $e")
+            1
         }
     }
 }
@@ -79,7 +106,16 @@ priv fn run_db_dispatch(
     cfg_path: str,
     cfg_created: bool,
     tr: Trace,
-) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error } {
+) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { sql.Error } {
     let dbp = recap.db_path()
     recap.prepare_db_path(dbp) catch {
         e => {

@@ -642,6 +642,15 @@ fails { AppError } {
     (report, inputs, events)
 }
 
+/// Whether the configured summarizer will make LLM calls for this run.
+pub fn provider_uses_llm(cfg: Config, no_llm: bool) -> bool {
+    match recap.provider_kind(cfg, no_llm) {
+        .Deterministic => false
+        .OpenCodeGo => true
+        .Local => true
+    }
+}
+
 /// Collect, sessionize, summarize and persist one day, then build its report.
 /// When `project_filter` is set, only that project's section remains in the
 /// returned report and its markdown.
@@ -650,8 +659,19 @@ pub fn build_day_report(
     win: CmdDayWindow,
     tr: Trace,
     project_filter: Option<str>,
+    no_llm: bool,
 ) -> (DailyReport, Vec<Event>, Vec<str>)
-needs { sql.Db, std.sys.Host, std.tasks.Tasks }
+needs {
+    sql.Db,
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+}
 fails { AppError } {
     let warnings = recap.collect_range(cfg.clone(), win.start, win.end, tr)?
     let date_str = recap.format_date(win.date)
@@ -673,7 +693,7 @@ fails { AppError } {
         "deterministic".clone()
     }
 
-    let pair: (DailyReport, Vec<Event>) = if is_disabled {
+    let pair: (DailyReport, Vec<SessionInput>, Vec<Event>) = if is_disabled {
         let events = cmd_db_events_between(start_s.clone(), end_s.clone())?
         let sessions = recap.sessionize(events.clone(), cfg.general.session_gap_minutes)
         let by_id: Map<str, Event> = Map.new<str, Event>()
@@ -709,14 +729,21 @@ fails { AppError } {
                 projects: []
                 markdown: markdown
             },
+            Vec.new<SessionInput>(),
             events,
         )
     } else {
         let r = recap.summarize_day_from_db(cfg.clone(), win.date, tr, true)?
-        (r.0, r.2)
+        (r.0, r.1, r.2)
     }
     let report = pair.0
-    let events = pair.1
+    let inputs = pair.1
+    let events = pair.2
+
+    if recap.provider_uses_llm(cfg.clone(), no_llm) {
+        let provider = recap.provider_from_config(cfg.clone())
+        report = recap.compose_daily(cfg.clone(), provider, report, inputs, tr)
+    }
 
     if project_filter is .Some(filter) {
         let found = cmd_db_find_project(filter)?

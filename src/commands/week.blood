@@ -38,7 +38,17 @@ pub fn week_run(
     opts: QueryOpts,
     today: std.time.Date,
     tr: Trace,
-) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+) -> () needs {
+    sql.Db,
+    std.sys.Host,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { AppError } {
     let range = recap.week_range(opts.since.clone(), opts.until.clone(), today)?
     let since = range.0
     let until = range.1
@@ -60,6 +70,7 @@ pub fn week_run(
 
     let tz_name = cfg.resolved_timezone_name()
     let days: Vec<(str, DailyReport, Vec<SessionInput>)> = []
+    let all_inputs: Vec<SessionInput> = []
     let events_by_id: Map<str, Event> = Map.new<str, Event>()
     let cur = since
     loop {
@@ -69,6 +80,9 @@ pub fn week_run(
         let events = day_result.2
         for ev in events {
             events_by_id.insert(ev.id.clone(), ev.clone())
+        }
+        for inp in inputs.clone() {
+            all_inputs.push(inp.clone())
         }
         days.push((recap.format_date(cur), report.clone(), inputs.clone()))
         if std.time.days_from_civil(cur) == std.time.days_from_civil(until) {
@@ -87,6 +101,11 @@ pub fn week_run(
         tz_name.clone(),
         days,
     )
+    let composed = recap.provider_uses_llm(cfg.clone(), opts.no_llm)
+    if composed {
+        let provider = recap.provider_from_config(cfg.clone())
+        report = recap.compose_week(cfg.clone(), provider, report, all_inputs, tr)
+    }
     let outcome_count: u64 = 0
     for p in report.projects {
         outcome_count += p.outcomes.len()
@@ -104,7 +123,22 @@ pub fn week_run(
         let .Some(project) = found else {
             fail AppError { message: "project '$filter' not found (try `recap projects`)" }
         }
+        let composed_theme: Option<str> = .None
+        if composed {
+            for i in 0..report.projects.len() {
+                if std.text.eq_ignore_ascii_case(report.projects[i].project, project.name) {
+                    if i < report.themes.len() { composed_theme = .Some(report.themes[i].clone()) }
+                    break
+                }
+            }
+        }
         recap.filter_week_report(mut filtered, project.name.clone())
+        if composed_theme is .Some(theme) && filtered.themes.len() == 1 {
+            let themes: Vec<str> = []
+            themes.push(theme)
+            filtered.themes = themes
+            filtered.markdown = recap.render_week_plain(filtered.clone())
+        }
     }
 
     if opts.json {
