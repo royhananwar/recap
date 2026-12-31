@@ -413,9 +413,22 @@ pub fn parse_toml(text: str) -> Config fails { ConfigError } {
     }
 
     let s = tbl(root, "summarizer")
+    let provider_val = str_opt(s, "provider") ?? defaults.summarizer.provider
+    // Generic providers (local/openai-compatible) must configure an endpoint
+    // explicitly; only the OpenCode Go preset / deterministic default inherits
+    // the built-in Go endpoint.
+    let provider_lower = std.text.ascii_lower_str(provider_val.trim())
+    let ep_explicit = str_opt(s, "endpoint")
+    let endpoint_val: Option<str> = if ep_explicit is .Some(e) {
+        .Some(e)
+    } else if provider_lower == "local" || provider_lower == "openai-compatible" {
+        Option.None
+    } else {
+        defaults.summarizer.endpoint
+    }
     let summarizer = SummarizerConfig {
-        provider: str_opt(s, "provider") ?? defaults.summarizer.provider,
-        endpoint: opt_override(str_opt(s, "endpoint"), defaults.summarizer.endpoint),
+        provider: provider_val,
+        endpoint: endpoint_val,
         model: opt_override(str_opt(s, "model"), defaults.summarizer.model),
         fallback: str_opt(s, "fallback") ?? defaults.summarizer.fallback,
         api_key_env: str_opt(s, "api_key_env"),
@@ -474,8 +487,16 @@ pub fn db_path() -> str needs { std.sys.Env } {
     std.path.join(data_dir(), "recap.db")
 }
 
+priv fn config_chmod(path: str, mode: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode.clone())
+    std.sys.arg(mut cmd, path.clone())
+    let r = std.sys.Process.run_status(cmd) catch { _ => return }
+    let _ = r
+}
+
 /// Load configuration, creating a documented default file on first run.
-pub fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError, std.sys.IoError, std.Malformed } {
+pub fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let path = config_path()
     if std.sys.Fs.exists(path)? {
         let text = std.sys.Fs.read_text(path)?
@@ -485,8 +506,10 @@ pub fn load() -> LoadedConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigEr
     } else {
         let dir = config_dir()
         std.sys.Fs.make_dir_all(dir)?
+        config_chmod(dir, "700")
         let cfg = parse_toml(DEFAULT_CONFIG_TOML)?
         std.sys.write_text(path, DEFAULT_CONFIG_TOML)?
+        config_chmod(path, "600")
         LoadedConfig { config: cfg, path: path, created: true }
     }
 }

@@ -1,3 +1,5 @@
+> **Historical — Rust implementation (tag `rust-final`).** Kept for design history; current implementation is Blood (`docs/plans/2026-12-31-recap-blood-rewrite.md`).
+
 # Recap — M5 Design: optional LLM phrasing via OpenCode Go
 
 **Date:** 2026-12-25

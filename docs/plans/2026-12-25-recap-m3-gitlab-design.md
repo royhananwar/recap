@@ -1,3 +1,5 @@
+> **Historical — Rust implementation (tag `rust-final`).** Kept for design history; current implementation is Blood (`docs/plans/2026-12-31-recap-blood-rewrite.md`).
+
 # Recap — M3 Design: GitLab activity via `glab` (narrow M3)
 
 **Date:** 2026-12-25

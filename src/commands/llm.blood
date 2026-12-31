@@ -214,6 +214,9 @@ pub fn llm_connect(
         let (ans, _) = next_input_line("", "Endpoint URL [${default_go}]: ")
         if ans.len() > 0 { ans } else { default_go.clone() }
     }
+    if recap.endpoint_has_userinfo(endpoint_raw) {
+        fail AppError { message: "endpoint URL must not contain credentials (user:password@host); paste the API key separately when prompted" }
+    }
     let base = recap.endpoint_base(endpoint_raw)
     let go_default_base = recap.endpoint_base(default_go)
     let go_literal_base = recap.endpoint_base(recap.OPENCODE_GO_DEFAULT_ENDPOINT)
@@ -299,7 +302,7 @@ pub fn llm_connect(
     recap.out("Connected to ${display}\n")?
     recap.out("  host:     $host\n")?
     recap.out("  model:    $chosen\n")?
-    recap.out("  endpoint: $base\n")?
+    recap.out("  endpoint: ${recap.display_endpoint(base)}\n")?
     recap.out("  key:      $source_label\n")?
 }
 
@@ -332,7 +335,7 @@ pub fn llm_status(cfg: Config) -> () needs {
     let out = "LLM phrasing\n"
     out.push("  provider: $provider_display\n")
     out.push("  model:    $model\n")
-    out.push("  endpoint: $endpoint\n")
+    out.push("  endpoint: ${recap.display_endpoint(endpoint)}\n")
     let key_label = if key is .Some(info) { recap.KeySource.label(info.source) } else { "not found".clone() }
     out.push("  api key:  $key_label\n")
 

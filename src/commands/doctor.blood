@@ -236,7 +236,7 @@ pub fn doctor_run(
 
     // Chrome
     out.push("\nChrome:\n")
-    out.push("  collector not implemented in this build (planned for M3)\n")
+    out.push("  collector deferred (not part of this build)\n")
     let chrome_dir = std.path.join(recap.home_dir(), "Library/Application Support/Google/Chrome")
     let chrome_history = std.path.join(std.path.join(chrome_dir, cfg.collectors.chrome.profile.clone()), "History")
     out.push("  history path: $chrome_history\n")

@@ -7,7 +7,7 @@ XCODE_CLANG ?= /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefaul
 BLOOD_CC ?= $(XCODE_CLANG)
 export BLOOD_CC
 
-.PHONY: build test check lint install uninstall
+.PHONY: build test check lint parity install uninstall
 
 build:
 	$(BLOOD) build recap.main -o target/recap
@@ -20,6 +20,9 @@ check:
 
 lint:
 	$(BLOOD) lint
+
+parity:
+	./scripts/parity.sh
 
 install:
 	./install.sh --prefix "$(INSTALL_DIR)"

@@ -129,7 +129,8 @@ test "cursor fixture parses composers, ai edits, and transcripts" {
 
         let .Some(first_prompt) = cur_t_find_title(out.events, "Refactor the auth middleware to use signed tokens") else { assert false; return }
         assert first_prompt.kind == "prompt"
-        assert first_prompt.started_at == "2026-12-30T10:00:00Z"
+        // A timestamp-less user prompt takes the next explicit timestamp (its reply).
+        assert first_prompt.started_at == "2026-12-30T10:00:05Z"
         assert cur_t_pstr(first_prompt, "session_id") == "c1-demo-0001"
         assert cur_t_pstr(first_prompt, "cwd") == "/Users/demo/demo-app"
         assert cur_t_pstr(first_prompt, "text") == "Refactor the auth middleware to use signed tokens"

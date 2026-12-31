@@ -1291,7 +1291,7 @@ priv fn cp_missing_config_reason(provider: ProviderConfig, api_key: Option<str>)
 
 priv fn cp_vintro(provider: ProviderConfig, tr: Trace) needs { std.sys.Stdio } {
     let reasoning = if provider.provider == "opencode-go" { " · reasoning off" } else { "" }
-    tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${provider.endpoint}$reasoning")
+    tr.line("llm", "provider ${provider.provider} · model ${provider.model} · endpoint ${recap.display_endpoint(provider.endpoint)}$reasoning")
 }
 
 priv fn lc_warn(msg: str) needs { std.sys.Stdio } {

@@ -406,14 +406,17 @@ pub fn inherit_session_projects(mut events: Vec<Event>) -> u64 needs { sql.Db } 
     let session_keys: Vec<str> = []
     let session_indices: Vec<Vec<u64>> = []
     for idx in 0..events.len() {
-        if events[idx].source != "opencode" {
+        let src = events[idx].source
+        if src == "git" || src == "gitlab" || src == "github" || src == "chrome" {
             continue
         }
         let payload = payload_of(events[idx].payload_json)
         let .Some(sid) = proj_payload_str(payload, "session_id") else { continue }
+        // Key by source + native session id so identical ids across tools never merge.
+        let key = "${src}|$sid"
         let slot: Option<u64> = .None
         for k in 0..session_keys.len() {
-            if session_keys[k] == sid {
+            if session_keys[k] == key {
                 slot = .Some(k)
                 break
             }
@@ -421,7 +424,7 @@ pub fn inherit_session_projects(mut events: Vec<Event>) -> u64 needs { sql.Db } 
         if slot is .Some(k) {
             session_indices[k].push(idx)
         } else {
-            session_keys.push(sid)
+            session_keys.push(key)
             let indices: Vec<u64> = []
             indices.push(idx)
             session_indices.push(indices)
@@ -539,14 +542,14 @@ priv fn deepest_project_for_path(path: str, roots: [Option<str>]) -> Option<u64>
 /// Score every project for `event`, sorted by score descending (ties: id ascending).
 ///
 /// Pure counterpart of [`infer_projects`] so scoring can be tested directly.
-pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
+pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> needs { std.sys.Fs } {
     let payload = payload_of(event.payload_json)
     let roots: Vec<Option<str>> = []
     for p in projects {
         if p.root_path is .Some(raw) {
             let trimmed = raw.trim()
             if trimmed.len() > 0 {
-                roots.push(.Some(normalize_path(trimmed)))
+                roots.push(.Some(recap.canon_fs_path(normalize_path(trimmed))))
             } else {
                 roots.push(.None)
             }
@@ -563,12 +566,14 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     // worth W_CWD once per event. OpenCode payloads repeat the same directory
     // under `cwd`, `directory` and `project_dir`; award the weight once to the
     // deepest matching project across those fields.
-    if event.source == "claude_code" || event.source == "opencode" {
+    let is_agent_source = event.source != "git" && event.source != "gitlab" && event.source != "github" && event.source != "chrome"
+    if is_agent_source {
         let best: Option<(u64, u64)> = .None
         for key in ["cwd", "directory", "project_dir"] {
             if proj_payload_str(payload, key) is .Some(raw) {
-                if deepest_project_for_path(raw, roots) is .Some(idx) {
-                    let depth = path_segments_count(raw)
+                let canon_raw = recap.canon_fs_path(raw)
+                if deepest_project_for_path(canon_raw, roots) is .Some(idx) {
+                    let depth = path_segments_count(canon_raw)
                     let better = if best is .Some(b) { depth > b.0 } else { true }
                     if better {
                         best = .Some((depth, idx))
@@ -584,7 +589,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
     // Git repo root (exact root match), plus remote URL as a reinforcing signal.
     let repo_root_idx: Option<u64> = .None
     if proj_payload_str(payload, "repo_root") is .Some(raw) {
-        let repo_root = normalize_path(raw)
+        let repo_root = recap.canon_fs_path(normalize_path(raw))
         for idx in 0..roots.len() {
             if roots[idx] is .Some(r) {
                 if r == repo_root {
@@ -642,7 +647,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
 
     // Edited / read file path: deepest project root containing it.
     if proj_payload_str(payload, "file_path") is .Some(raw) {
-        if deepest_project_for_path(raw, roots) is .Some(idx) {
+        if deepest_project_for_path(recap.canon_fs_path(raw), roots) is .Some(idx) {
             scores[idx] += W_FILE_PATH
         }
     }
@@ -762,7 +767,7 @@ pub fn score_event(event: Event, projects: [Project]) -> Vec<(str, f64)> {
 /// Returns `(event_id, project_id, confidence)` in input order. Events below
 /// [`ASSIGN_THRESHOLD`] get `project_id = None` and `confidence = 0.0`.
 pub fn infer_projects(mut events: Vec<Event>) -> Vec<(str, Option<str>, f64)>
-needs { sql.Db }
+needs { sql.Db, std.sys.Fs }
 fails { sql.Error } {
     let projects = db_list_projects()?
     let results: Vec<(str, Option<str>, f64)> = []

@@ -188,7 +188,7 @@ pub fn endpoint_host(raw: str) -> str {
         authority
     }
     let host = if after_user.starts_with("[") {
-        let close = after_user.find("]") ?? after_user.len()
+        let close = after_user.find("]") ?? (if after_user.len() > 0 { after_user.len() - 1 } else { 0 })
         own_text(after_user[0..close + 1])
     } else if after_user.contains(":") {
         let idx = after_user.find(":") ?? after_user.len()
@@ -463,10 +463,14 @@ pub fn store_api_key(provider: ProviderConfig, key: str) -> KeySource needs { st
     std.sys.Fs.make_dir_all(parent) catch {
         e => fail LlmError { message: "failed to create key directory: $e" }
     }
+    // Restrict the directory first, then write and tighten the file; on failure
+    // remove the key file rather than leave it with permissive mode.
+    let _ = llm_chmod_path(parent, "700")
     std.sys.write_text(path, trimmed) catch {
         e => fail LlmError { message: "failed to write key file $path: $e" }
     }
     if !llm_chmod_path(path, "600") {
+        try { let _ = std.sys.Process.run_status(std.sys.argv_command(["rm", "-f", path.clone()]))? } catch { _ => () }
         fail LlmError { message: "failed to set permissions on key file $path" }
     }
     KeySource.KeyFile { path }
@@ -520,7 +524,8 @@ pub fn build_models_request(
     api_key: Option<str>,
     session_id: str,
 ) -> http.ClientRequest fails { http.InvalidHeader } {
-    let r = http.ClientRequest.get(models_url(provider.endpoint))
+    let url = if provider.is_go { "${go_root(provider.endpoint)}/v1/models" } else { models_url(provider.endpoint) }
+    let r = http.ClientRequest.get(url)
         .with_timeout(api_timeout())
         .with_max_response_bytes(2 * 1024 * 1024)
         .with_header("User-Agent", USER_AGENT)?
@@ -604,6 +609,76 @@ priv fn extract_error_message(body: str) -> str {
 pub fn clean_error_detail(body: str) -> str {
     let cleaned = extract_error_message(body)
     recap.truncate_chars(cleaned, 200)
+}
+
+/// Replace every literal occurrence of `secret` in `text` with `[REDACTED]`.
+pub fn scrub_secret(text: str, secret: str) -> str {
+    if secret.len() < 4 || !text.contains(secret) { return own_text(text) }
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        if !text[pos..].contains(secret) {
+            out.push(text[pos..])
+            break
+        }
+        let rel = text[pos..].find(secret) ?? 0
+        let at = pos + rel
+        out.push(text[pos..at])
+        out.push("[REDACTED]")
+        pos = at + secret.len()
+    }
+    out
+}
+
+/// Scrub an API key out of an error's detail text before it can reach a
+/// warning line, trace, or user-facing message.
+priv fn scrub_err(move e: ApiError, api_key: Option<str>) -> ApiError {
+    let .Some(k) = api_key else { return e }
+    let key = k.trim()
+    if key.len() < 4 { return e }
+    match e {
+        .Http { status, detail } => .Http { status: status, detail: scrub_secret(detail, key) }
+        .Transport { detail } => .Transport { detail: scrub_secret(detail, key) }
+        .Decode { detail } => .Decode { detail: scrub_secret(detail, key) }
+        other => other
+    }
+}
+
+/// Endpoint safe for display/storage messages: hides URL userinfo credentials.
+pub fn display_endpoint(raw: str) -> str {
+    let t = raw.trim()
+    if !t.contains("://") { return recap.redact_secrets(own_text(t)) }
+    let idx = t.find("://") ?? 0
+    let scheme = t[0..idx + 3].clone()
+    let rest = t[idx + 3..]
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    if authority.contains("@") {
+        let at = authority.find("@") ?? 0
+        return "$scheme[REDACTED]@${rest[at + 1..]}"
+    }
+    recap.redact_secrets(own_text(t))
+}
+
+/// True when an endpoint URL embeds credentials (`user:pass@host` or `token@host`).
+pub fn endpoint_has_userinfo(raw: str) -> bool {
+    let t = raw.trim()
+    let rest = if t.contains("://") {
+        let i = t.find("://") ?? 0
+        own_text(t[i + 3..])
+    } else {
+        own_text(t)
+    }
+    let slash = rest.find("/") ?? rest.len()
+    rest[0..slash].contains("@")
+}
+
+/// True when a 400/422 error says `max_tokens` must be replaced by
+/// `max_completion_tokens` (or names `max_completion_tokens` directly).
+priv fn wants_max_completion_retry(detail: str) -> bool {
+    let lower = std.text.ascii_lower_str(detail)
+    if lower.contains("max_completion_tokens") { return true }
+    lower.contains("max_tokens") && (lower.contains("unsupported") || lower.contains("not supported") || lower.contains("unknown") || lower.contains("use "))
 }
 
 pub fn execute_text(move req: http.ClientRequest) -> Result<str, ApiError> needs { http.Client } {
@@ -730,7 +805,36 @@ pub fn fetch_models(
         .Ok(r) => r
         .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
     }
-    let text = execute_text(req)?
+    let text = match execute_text(req) {
+        .Ok(t) => t
+        .Err(e) => {
+            let e2 = scrub_err(move e, api_key)
+            if provider.is_go && api_error_is_not_found(e2.clone()) {
+                // Some OpenCode Go deployments serve /v1/models instead of {base}/models.
+                let alt_url = models_url(provider.endpoint)
+                let r2 = match try http.ClientRequest.get(alt_url)
+                    .with_timeout(api_timeout())
+                    .with_max_response_bytes(2 * 1024 * 1024)
+                    .with_header("User-Agent", USER_AGENT) {
+                    .Ok(r) => r
+                    .Err(_) => return .Err(e2)
+                }
+                let r3 = if session_id.len() > 0 {
+                    match try r2.with_header("x-opencode-session", session_id) { .Ok(r) => r, .Err(_) => return .Err(e2) }
+                } else { r2 }
+                let r4 = match api_key {
+                    .Some(key) => match try r3.with_bearer(key) { .Ok(r) => r, .Err(_) => return .Err(e2) }
+                    .None => r3
+                }
+                match execute_text(r4) {
+                    .Ok(t2) => t2
+                    .Err(e3) => return .Err(scrub_err(move e3, api_key))
+                }
+            } else {
+                return .Err(e2)
+            }
+        }
+    }
     parse_models(text)
 }
 
@@ -954,24 +1058,31 @@ pub fn chat(
     let first = execute_text(req)
     let text = match first {
         .Ok(t) => t
-        .Err(e) => {
+        .Err(e0) => {
+            let e = scrub_err(move e0, api_key)
             let status = match e { .Http { status, .. } => status, _ => 0 }
             let detail = match e { .Http { detail, .. } => detail.clone(), _ => "" }
             let lower = std.text.ascii_lower_str(detail)
-            if status == 400 && lower.contains("max_tokens") {
+            if (status == 400 || status == 422) && wants_max_completion_retry(detail) {
                 let body2 = build_max_completion_body(provider, messages.clone(), max_tokens)
                 let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
                     .Ok(r) => r
                     .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
                 }
-                execute_text(req2)?
+                match execute_text(req2) {
+                    .Ok(t) => t
+                    .Err(e2) => return .Err(scrub_err(move e2, api_key))
+                }
             } else if status == 400 && provider.is_go && lower.contains("reasoning") {
                 let body2 = build_chat_body(provider, messages.clone(), max_tokens, .None)
                 let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
                     .Ok(r) => r
                     .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
                 }
-                execute_text(req2)?
+                match execute_text(req2) {
+                    .Ok(t) => t
+                    .Err(e2) => return .Err(scrub_err(move e2, api_key))
+                }
             } else {
                 return .Err(e)
             }
@@ -1031,7 +1142,10 @@ pub fn fetch_usage(base: str, api_key: str) -> Result<UsageInfo, ApiError> needs
         .Ok(r) => r
         .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
     }
-    let text = execute_text(r)?
+    let text = match execute_text(r) {
+        .Ok(t) => t
+        .Err(e) => return .Err(scrub_err(move e, .Some(api_key.clone())))
+    }
     let root = match try std.json.Value.parse(text) {
         .Ok(v) => v
         .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })

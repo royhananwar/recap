@@ -740,12 +740,11 @@ fails { AppError } {
     let inputs = pair.1
     let events = pair.2
 
-    if recap.provider_uses_llm(cfg.clone(), no_llm) {
-        let provider = recap.provider_from_config(cfg.clone())
-        report = recap.compose_daily(cfg.clone(), provider, report, inputs, tr)
-    }
-
-    if project_filter is .Some(filter) {
+    // Apply the project filter BEFORE LLM compose so other projects' facts are
+    // never sent to a third-party endpoint when `--project` is used. The
+    // disabled (timeline-only) report has no project sections, so its markdown
+    // is left untouched.
+    if !is_disabled && project_filter is .Some(filter) {
         let found = cmd_db_find_project(filter)?
         let .Some(project) = found else {
             fail AppError { message: "project '$filter' not found (try `recap projects`)" }
@@ -759,6 +758,11 @@ fails { AppError } {
         report.projects = kept
         report.markdown = recap.render_plain(report.clone())
         tr.line("report", "filtered to project '${project.name}'")
+    }
+
+    if recap.provider_uses_llm(cfg.clone(), no_llm) {
+        let provider = recap.provider_from_config(cfg.clone())
+        report = recap.compose_daily(cfg.clone(), provider, report, inputs, tr)
     }
 
     if project_filter is .None {

@@ -158,9 +158,9 @@ pub fn is_subagent_event(e: Event) -> bool {
 }
 
 /// True for tool-activity events from external work-tool collectors
-/// (GitLab today, Jira in the future).
+/// (GitHub, GitLab, Jira).
 pub fn is_tool_activity(e: Event) -> bool {
-    e.kind.starts_with("gitlab_") || e.kind.starts_with("jira_")
+    e.kind.starts_with("github_") || e.kind.starts_with("gitlab_") || e.kind.starts_with("jira_")
 }
 
 /// True when the session has no commits, file writes, git-status snapshots or

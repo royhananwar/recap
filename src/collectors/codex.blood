@@ -471,7 +471,9 @@ priv fn codex_process_response_item(
     } else if pt == "function_call_output" || pt == "custom_tool_call_output" {
         if cdx_nonempty_str(payload, "error") is .Some(err_text) {
             let tool = "tool"
-            let item_key = cdx_nonempty_str(payload, "call_id") ?? "L${line_idx}"
+            // Distinct id from the matching function_call (which keys on call_id + block 0).
+            let call_id = cdx_nonempty_str(payload, "call_id") ?? "L${line_idx}"
+            let item_key = "out:${call_id}"
             let red = recap.truncate_chars(recap.redact_secrets(err_text), CODEX_PAYLOAD_TEXT_MAX)
             let title = recap.clean_title(err_text, CODEX_PATH_TITLE_MAX)
             let t = if title.trim().len() == 0 { "Tool error" } else { title }

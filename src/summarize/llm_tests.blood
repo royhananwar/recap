@@ -777,3 +777,30 @@ test "usage parsing and formatting matches rust contract" {
     assert recap.fmt_thousands(1000) == "1,000"
     assert recap.fmt_thousands(1234567) == "1,234,567"
 }
+
+test "scrub_secret removes the literal API key from error text" {
+    let key = "oc_sk_abcdefghijklmnopqrstuvwxyz123456"
+    let text = "Incorrect API key provided: $key. Check your key."
+    let out = recap.scrub_secret(text, key)
+    assert !out.contains(key)
+    assert out.contains("[REDACTED]")
+    assert recap.scrub_secret("no secret here", key) == "no secret here"
+}
+
+test "display_endpoint hides userinfo credentials and flags them" {
+    assert recap.endpoint_has_userinfo("https://user:pass@gateway.example.com/v1")
+    assert recap.endpoint_has_userinfo("https://token@gateway.example.com/v1")
+    assert !recap.endpoint_has_userinfo("https://api.example.com/v1")
+    let shown = recap.display_endpoint("https://user:pass@gateway.example.com/v1")
+    assert !shown.contains("user")
+    assert !shown.contains("pass")
+    assert shown.contains("gateway.example.com")
+    assert shown.contains("[REDACTED]@")
+}
+
+test "redaction covers oc_sk_ prefixed keys" {
+    let key = "oc_sk_abcdefghijklmnopqrstuvwxyz123456"
+    let out = recap.redact_secrets("key is $key ok")
+    assert !out.contains(key)
+    assert out.contains("[REDACTED]")
+}

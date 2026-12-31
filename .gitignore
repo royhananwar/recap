@@ -14,6 +14,9 @@
 /target
 
 # Test fixtures may be SQLite databases (copilot chat, zed, ...)
-!tests/fixtures/**
 !tests/fixtures/**/*.db
 !tests/fixtures/**/*.sqlite
+!tests/fixtures/**/*.vscdb
+
+# parity harness build cache
+.parity-cache/

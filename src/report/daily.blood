@@ -226,7 +226,9 @@ priv fn session_bullets(input: SessionInput, goal_time_range: Option<(str, str)>
     for idx in activity {
         if emitted_activity >= 5 { break }
         let kind = events[idx].kind
-        let label = if kind.starts_with("gitlab_") {
+        let label = if kind.starts_with("github_") {
+            "GitHub"
+        } else if kind.starts_with("gitlab_") {
             "GitLab"
         } else if kind.starts_with("jira_") {
             "Jira"

@@ -160,6 +160,10 @@ priv fn token_end(s: str, i: u64) -> Option<u64> {
         let e = run_class(s, i + 3, 0)
         if e - (i + 3) >= 16 { return .Some(e) }
     }
+    if rest >= 6 && bytes_startwith(s, i, "oc_sk_") {
+        let e = run_class(s, i + 6, 0)
+        if e - (i + 6) >= 16 { return .Some(e) }
+    }
     if rest >= 4 && s.byte(i + 3) == '_' && (bytes_startwith(s, i, "ghp") || bytes_startwith(s, i, "gho") || bytes_startwith(s, i, "ghu") || bytes_startwith(s, i, "ghs") || bytes_startwith(s, i, "ghr")) {
         let e = run_class(s, i + 4, 1)
         if e - (i + 4) >= 20 { return .Some(e) }

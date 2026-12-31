@@ -7,7 +7,7 @@ pub fn main() -> u8 {
         http.DnsLookup,
         tls.awslc.Sys,
         tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig.default()),
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         run_main()
     }

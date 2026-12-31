@@ -17,4 +17,4 @@ Notes from the M0 spikes (`docs/plans/m0-spike-*.md`):
 - Use the typed `sql` + `sql.sqlite` layer for `src/db.blood` (`@derive(sql.Row)` rows, `sql.tx_write`, `sql.sqlite.Sqlite.pragma_*`).
 - Use `http.ClientFetch` for HTTPS in main binaries (`http.Client.Host`/`Reactor` hit the same `_inline-asm` link issue on 0.0.28; retry with clang 17 if needed).
 - Avoid `regex.Matcher.compile` in native code paths; hand-parse instead (link risk).
-- The Rust tree on this branch is the behavioral spec; keep it until cutover. Spikes live in `spikes/`.
+- The Rust implementation is preserved at tag `rust-final` and is the behavioral spec; it is no longer in the working tree. Spikes live in `spikes/` (excluded from compilation).

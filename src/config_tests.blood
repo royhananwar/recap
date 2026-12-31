@@ -121,3 +121,14 @@ test "system timezone follows /etc/localtime when available" {
         }
     }
 }
+
+test "generic provider requires an explicit endpoint" {
+    let local = recap.parse_toml("[summarizer]\nprovider = \"local\"\n")?
+    assert local.summarizer.endpoint is .None
+    let compat = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\n")?
+    assert compat.summarizer.endpoint is .None
+    let with_ep = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\n")?
+    assert with_ep.summarizer.endpoint is .Some(e) && e == "https://api.example.com/v1"
+    let go = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\n")?
+    assert go.summarizer.endpoint is .Some(e) && e == recap.DEFAULT_OPENCODE_ENDPOINT
+}

@@ -10,14 +10,14 @@
 | M1 — CLI, config, SQLite, Claude Code + Git collectors, deterministic summaries | ✅ | `today`/`day`/`timeline`/`projects`/`project`/`config`/`doctor`, owner-only SQLite store, evidence-backed deterministic daily reports. |
 | M2 — OpenCode collector, project inference, sessionization, `--raw`/`--json` | ✅ | OpenCode legacy + v2 DB readers (read-only, snapshot fallback), PRD project scoring with session-level inheritance for ambient agent events, evidence expansion in plain/raw/JSON output. |
 | M3 — GitLab (narrow) | ✅ (GitLab via `glab` only) | Push/MR/issue/comment/other activity through the local `glab` CLI. **Chrome history deferred; Jira deferred.** |
-| M4 — Week, standup, export, timeline polish | ✅ | `week` (Mon–Sun default, `--since/--until`, `--project`, `--json`, `--raw`), `standup` (yesterday + today + blockers), `export` (markdown to stdout or `--output FILE`), timeline session lines with event/commit counts, single-pass range collection. |
-| M5 — Optional LLM recap | ✅ | OpenCode Go collated recap composition: deterministic pipeline runs first, one model call composes the human-language recap from structured session facts with validated citations and deterministic fallback; `--no-llm`, `--verbose`, `recap llm connect/status/disconnect`. |
+| M4 — Week, standup, export, timeline polish | ✅ | `week` (Mon–Sun default, `--since/--until`, `--project`, `--json`, `--raw`), `standup` (yesterday + today + blockers), `export` (markdown to stdout or `--output FILE`), timeline session lines with event/commit counts, single-pass range collection. (Note: week and standup now also compose via LLM — see the Blood rewrite appendix.) |
+| M5 — Optional LLM recap | ✅ | OpenCode Go collated recap composition: deterministic pipeline runs first, one model call composes the human-language recap from structured session facts with validated citations and deterministic fallback (today/week/standup); `--no-llm`, `--verbose`, `recap llm connect/status/disconnect`. |
 | M6 — Operations | ✅ | `doctor`, `reindex` (single range fetch, deterministic, idempotent), `purge --before DATE`, `export`, secret redaction on stored titles/payloads and rendered output. |
 
 ## Config deltas
 
 - **`[collectors.gitlab]`** (new, opt-in): `enabled`, `host`, `binary` (default `glab`). Uses the existing `glab` login; Recap never stores GitLab tokens.
-- **`[summarizer]`** (new): `provider` (`deterministic` default | `opencode-go` | `local` | `disabled`), `endpoint` (default `https://opencode.ai/inference/go/openai/v1`), `model` (default `deepseek-v4.1-flash`), `fallback` (default `deterministic`), optional `api_key_env` (defaults to `OPENCODE_API_KEY` for `opencode-go`). The API key itself lives in the OS Keychain (or env / `0600` key file), never in `config.toml`.
+- **`[summarizer]`** (new): `provider` (`deterministic` default | `opencode-go` | `local` | `openai-compatible` | `disabled`), `endpoint` (default `https://opencode.ai/inference/go/openai/v1`), `model` (default `deepseek-v4.1-flash`), `fallback` (default `deterministic`), optional `api_key_env` (defaults to `OPENCODE_API_KEY` for `opencode-go`). The API key itself lives in the OS Keychain (or env / `0600` key file), never in `config.toml`.
 - **`[collectors.chrome]`**: settings are parsed and preserved for forward compatibility but **inert** — Chrome history is not read in this build.
 
 ## Privacy summary
@@ -45,6 +45,8 @@ Secrets (API keys, tokens, bearer headers, passwords, URL credentials, private k
 - Range commands (`reindex`, `timeline`, and range week/standup/export) fetch GitLab once for the whole range instead of once per day.
 
 ## Blood rewrite (2026-12-31)
+
+> This appendix supersedes earlier statements where they conflict: week and standup compose via LLM too; LLM requests include redacted prompt excerpts (up to 4, ≤160 chars) and the last assistant reply excerpt (≤400 chars) alongside structured facts; `provider` also accepts `openai-compatible`; GitHub and the 12 agent/IDE collectors read their own local stores; range commands collect GitHub as well as GitLab.
 
 The implementation was rewritten in Blood 0.0.28 (pinned in `package.blood`); the last Rust commit is tagged `rust-final`. CLI, config path and SQLite schema are unchanged, so existing `~/.config/recap/config.toml` and `~/.local/share/recap/recap.db` carry over.
 

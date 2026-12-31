@@ -407,25 +407,48 @@ priv fn cpc_process_request(
 
     let .Some(response) = req_v.get_view("response") else { return }
     if !response.is_array() { return }
+    // All response items belong to this request; timestamp them with the
+    // request's own timestamp (never fabricate +1s-per-chunk offsets, which
+    // drift minutes across a long streamed answer and cross midnight).
+    if base_ts.ns < req.start.ns || base_ts.ns >= req.end.ns { return }
+    // A streamed assistant answer arrives as many markdown/text value chunks.
+    // Merge consecutive text chunks into ONE assistant event until a tool call,
+    // warning/error or the end of the response.
+    let pending_text = ""
+    let pending_idx: u64 = 0
     for ridx in 0..response.len() {
         let .Some(item) = response.at_view(ridx) else { continue }
         if !item.is_object() { continue }
         let kind = cpc_jstr(item, "kind") ?? ""
-        let item_ts = std.time.Timestamp { ns: base_ts.ns + (ridx.to_i64() + 1i64) * 1_000_000_000i64 }
-        if item_ts.ns < req.start.ns || item_ts.ns >= req.end.ns { continue }
         if kind.len() == 0 || kind == "markdown" || kind == "text" {
             let text = cpc_item_value_str(item)
             if text.trim().len() > 0 {
-                cpc_emit_assistant(session_id, cwd, file, request_id, ridx + 1, item_ts, text, model_id, agent_id, mut st)
+                if pending_idx == 0 { pending_idx = ridx + 1 }
+                pending_text.push(text)
             }
         } else if kind == "toolInvocationSerialized" {
-            cpc_emit_tool_item(session_id, cwd, file, request_id, ridx + 1, item_ts, item, mut st)
+            if pending_text.trim().len() > 0 {
+                cpc_emit_assistant(session_id, cwd, file, request_id, pending_idx, base_ts, pending_text, model_id, agent_id, mut st)
+                pending_text = ""
+                pending_idx = 0
+            }
+            cpc_emit_tool_item(session_id, cwd, file, request_id, ridx + 1, base_ts, item, mut st)
         } else if kind == "warning" || kind == "error" {
+            if pending_text.trim().len() > 0 {
+                cpc_emit_assistant(session_id, cwd, file, request_id, pending_idx, base_ts, pending_text, model_id, agent_id, mut st)
+                pending_text = ""
+                pending_idx = 0
+            }
             let text = cpc_content_str(item)
             if text.trim().len() > 0 {
-                cpc_emit_error(session_id, cwd, file, request_id, ridx + 1, item_ts, text, .None, mut st)
+                cpc_emit_error(session_id, cwd, file, request_id, ridx + 1, base_ts, text, .None, mut st)
             }
         }
+        // Other item kinds (inlineReference, reference, undoStop, codeblockUri, ...)
+        // are not user-visible text and are ignored.
+    }
+    if pending_text.trim().len() > 0 {
+        cpc_emit_assistant(session_id, cwd, file, request_id, pending_idx, base_ts, pending_text, model_id, agent_id, mut st)
     }
 }
 

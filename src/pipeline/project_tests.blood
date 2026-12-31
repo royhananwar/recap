@@ -389,7 +389,7 @@ test "confidence_helper_cases" {
 // -------------------------------------------------------------- score_event
 
 test "scores_cwd_and_file_for_the_same_project" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
         let ev = make_event(
             "evt_1",
@@ -405,7 +405,7 @@ test "scores_cwd_and_file_for_the_same_project" {
 }
 
 test "nested_roots_only_deepest_project_scores" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [
             project_at("proj_parent", "work", "/work", []),
             project_at("proj_child", "child", "/work/child", []),
@@ -425,7 +425,7 @@ test "nested_roots_only_deepest_project_scores" {
 }
 
 test "git_commit_scores_repo_root_and_remote" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
         let ev = make_event(
             "evt_1",
@@ -441,7 +441,7 @@ test "git_commit_scores_repo_root_and_remote" {
 }
 
 test "opencode_repeated_directory_fields_score_cwd_once" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [
             project_at("proj_a", "alpha", "/work/alpha", []),
             project_at("proj_b", "beta", "/work/beta", []),
@@ -461,7 +461,7 @@ test "opencode_repeated_directory_fields_score_cwd_once" {
 }
 
 test "git_events_ignore_cwd_signal" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
         let ev = make_event(
             "evt_1",
@@ -477,7 +477,7 @@ test "git_events_ignore_cwd_signal" {
 }
 
 test "branch_and_title_alias_match_once_per_project" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at(
             "proj_bill",
             "Billing API",
@@ -498,7 +498,7 @@ test "branch_and_title_alias_match_once_per_project" {
 }
 
 test "branch_token_match_by_alias_and_separators" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_go", "go", "/work/go", [])]
         for branch in ["fix/go-cleanup", "go_rewrite", "release/go.1", "refs/go"] {
             let ev = make_event(
@@ -525,7 +525,7 @@ test "branch_token_match_by_alias_and_separators" {
 }
 
 test "title_alias_requires_boundaries_and_min_length" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [
             project_at("proj_a", "alpha", "/work/alpha", []),
             project_at("proj_b", "go", "/work/go", []),
@@ -557,7 +557,7 @@ test "title_alias_requires_boundaries_and_min_length" {
 }
 
 test "search_query_and_domain_hooks_score" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at(
             "proj_a",
             "Billing API",
@@ -578,7 +578,7 @@ test "search_query_and_domain_hooks_score" {
 }
 
 test "relative_and_unmatched_paths_score_zero" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_a", "alpha", "/work/alpha", [])]
         let ev = make_event(
             "evt_1",
@@ -596,7 +596,7 @@ test "relative_and_unmatched_paths_score_zero" {
 // -------------------------------------------------------- gitlab project_path
 
 test "gitlab_project_path_matches_last_segment" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -612,7 +612,7 @@ test "gitlab_project_path_matches_last_segment" {
 }
 
 test "gitlab_project_path_full_alias_match" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at(
             "proj_b",
             "Billing API",
@@ -633,7 +633,7 @@ test "gitlab_project_path_full_alias_match" {
 }
 
 test "gitlab_project_path_subgroup_matches_last_segment" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -649,7 +649,7 @@ test "gitlab_project_path_subgroup_matches_last_segment" {
 }
 
 test "gitlab_project_path_match_is_case_insensitive" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "Ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -665,7 +665,7 @@ test "gitlab_project_path_match_is_case_insensitive" {
 }
 
 test "gitlab_project_path_unknown_scores_zero" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -681,7 +681,7 @@ test "gitlab_project_path_unknown_scores_zero" {
 }
 
 test "gitlab_push_title_and_project_path_both_score" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -697,7 +697,7 @@ test "gitlab_push_title_and_project_path_both_score" {
 }
 
 test "gitlab_event_without_project_path_scores_zero" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let projects: Vec<Project> = [project_at("proj_l", "ledgerly", "/work/ledgerly", [])]
         let ev = make_event(
             "evt_1",
@@ -1110,7 +1110,7 @@ test "inherit_no_assigned_events_changes_nothing" {
     }
 }
 
-test "inherit_ignores_non_opencode_and_missing_session_ids" {
+test "inherit_covers_all_agent_sources_but_not_missing_session_ids" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
         db_migrate()?
         let a = db_upsert_project_by_root("/work/alpha", "alpha")?
@@ -1127,8 +1127,11 @@ test "inherit_ignores_non_opencode_and_missing_session_ids" {
         seed_opencode_db(events)?
 
         let changed = inherit_session_projects(mut events)?
-        assert changed == 0
-        assert events[1].project_id.is_none()
+        // Non-OpenCode agent sources participate in native-session inheritance;
+        // events without a session_id stay unassigned.
+        assert changed == 1
+        assert opt_str_eq(events[1].project_id, a.id)
+        assert events[1].confidence == 0.6
         assert events[3].project_id.is_none()
     }
 }
@@ -1150,5 +1153,40 @@ test "inherit_groups_by_native_session_id_across_events" {
         assert changed == 2
         assert opt_str_eq(events[2].project_id, a.id)
         assert opt_str_eq(events[3].project_id, b.id)
+    }
+}
+
+test "agent_ide_collectors_score_cwd_and_inherit_session_project" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, sql.sqlite.Memory } {
+        db_migrate()?
+        let a = db_upsert_project_by_root("/work/alpha", "alpha")?
+        // Cursor-style event with cwd + native session id scores the project by cwd.
+        let e1 = make_event(
+            "evt_c1",
+            "cursor",
+            "prompt",
+            .Some("Fix the parser"),
+            "{\"session_id\":\"cur1\",\"cwd\":\"/work/alpha\"}",
+        )
+        let e2 = make_event(
+            "evt_c2",
+            "cursor",
+            "assistant_text",
+            .Some("Done"),
+            "{\"session_id\":\"cur1\"}",
+        )
+        let scored = score_event(e1.clone(), [a.clone()])
+        assert scored.len() == 1
+        assert abs_diff(scored[0].1, W_CWD) < 1e-9
+        e1.project_id = .Some(a.id.clone())
+        e1.confidence = 1.0
+        db_upsert_event(e1.clone())?
+        db_update_event_project("evt_c1", .Some(a.id.clone()), 1.0)?
+        db_upsert_event(e2.clone())?
+        let events: Vec<Event> = [e1, e2]
+        let changed = inherit_session_projects(mut events)?
+        assert changed == 1
+        assert opt_str_eq(events[1].project_id, a.id)
+        assert events[1].confidence == 0.6
     }
 }

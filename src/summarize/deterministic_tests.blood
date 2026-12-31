@@ -531,3 +531,28 @@ test "redacts_secrets_preserves_non_ascii" {
     assert s.goal.contains("[REDACTED]")
     assert !s.goal.contains("abcdefghijklmnop")
 }
+
+test "github events count as tool activity alongside gitlab and jira" {
+    let base = Event {
+        id: "evt_gh",
+        source: "github",
+        kind: "github_pr",
+        started_at: "2026-12-26T10:00:00Z",
+        ended_at: .None,
+        project_id: .None,
+        title: .Some("opened PR #7: Fix retry"),
+        payload_json: "{}",
+        confidence: 0.0,
+        created_at: "2026-12-26T10:00:01Z",
+    }
+    assert recap.is_tool_activity(base.clone())
+    let ev = base.clone()
+    ev.kind = "gitlab_mr"
+    assert recap.is_tool_activity(ev)
+    let ev2 = base.clone()
+    ev2.kind = "jira_issue"
+    assert recap.is_tool_activity(ev2)
+    let ev3 = base
+    ev3.kind = "prompt"
+    assert !recap.is_tool_activity(ev3)
+}

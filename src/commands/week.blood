@@ -101,20 +101,8 @@ pub fn week_run(
         tz_name.clone(),
         days,
     )
-    let composed = recap.provider_uses_llm(cfg.clone(), opts.no_llm)
-    if composed {
-        let provider = recap.provider_from_config(cfg.clone())
-        report = recap.compose_week(cfg.clone(), provider, report, all_inputs, tr)
-    }
-    let outcome_count: u64 = 0
-    for p in report.projects {
-        outcome_count += p.outcomes.len()
-    }
-    tr.line(
-        "report",
-        "week: ${report.projects.len()} project(s), $outcome_count outcome(s), ${report.recurring_blockers.len()} recurring blocker(s), ${report.next_week.len()} next-week item(s)",
-    )
-
+    // Apply the project filter BEFORE LLM compose so only the requested
+    // project's facts are sent when `--project` is used.
     let filtered = report.clone()
     if opts.project is .Some(filter) {
         let found = recap.db_find_project(filter) catch {
@@ -123,23 +111,20 @@ pub fn week_run(
         let .Some(project) = found else {
             fail AppError { message: "project '$filter' not found (try `recap projects`)" }
         }
-        let composed_theme: Option<str> = .None
-        if composed {
-            for i in 0..report.projects.len() {
-                if std.text.eq_ignore_ascii_case(report.projects[i].project, project.name) {
-                    if i < report.themes.len() { composed_theme = .Some(report.themes[i].clone()) }
-                    break
-                }
-            }
-        }
         recap.filter_week_report(mut filtered, project.name.clone())
-        if composed_theme is .Some(theme) && filtered.themes.len() == 1 {
-            let themes: Vec<str> = []
-            themes.push(theme)
-            filtered.themes = themes
-            filtered.markdown = recap.render_week_plain(filtered.clone())
-        }
     }
+    if recap.provider_uses_llm(cfg.clone(), opts.no_llm) {
+        let provider = recap.provider_from_config(cfg.clone())
+        filtered = recap.compose_week(cfg.clone(), provider, filtered, all_inputs, tr)
+    }
+    let outcome_count: u64 = 0
+    for p in filtered.projects {
+        outcome_count += p.outcomes.len()
+    }
+    tr.line(
+        "report",
+        "week: ${filtered.projects.len()} project(s), $outcome_count outcome(s), ${filtered.recurring_blockers.len()} recurring blocker(s), ${filtered.next_week.len()} next-week item(s)",
+    )
 
     if opts.json {
         let text = recap.render_week_json(filtered)
