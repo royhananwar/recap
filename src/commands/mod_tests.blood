@@ -1,0 +1,72 @@
+namespace recap
+
+priv fn cmd_test_date(s: str) -> std.time.Date fails { std.Malformed } {
+    std.time.parse_date(s)?
+}
+
+priv fn cmd_test_range_err(since: Option<str>, until: Option<str>, days: i64, today: std.time.Date) -> str {
+    let r = try { recap.validate_range(since, until, days, today)? }
+    match r {
+        .Ok(_) => "no error".clone()
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "validate_range_defaults_to_last_n_days" {
+    let today = cmd_test_date("2026-12-25")?
+    let r30 = recap.validate_range(Option.None, Option.None, 30, today)?
+    assert recap.format_date(r30.0) == "2026-11-26"
+    assert recap.format_date(r30.1) == "2026-12-25"
+
+    let r1 = recap.validate_range(Option.None, Option.None, 1, today)?
+    assert recap.format_date(r1.0) == "2026-12-25"
+    assert recap.format_date(r1.1) == "2026-12-25"
+}
+
+test "validate_range_overrides_one_side" {
+    let today = cmd_test_date("2026-12-25")?
+    let r1 = recap.validate_range(Option.Some("2026-12-01"), Option.None, 30, today)?
+    assert recap.format_date(r1.0) == "2026-12-01"
+    assert recap.format_date(r1.1) == "2026-12-25"
+
+    let r2 = recap.validate_range(Option.None, Option.Some("2026-12-10"), 30, today)?
+    assert recap.format_date(r2.0) == "2026-11-11"
+    assert recap.format_date(r2.1) == "2026-12-10"
+}
+
+test "validate_range_rejects_inverted_and_invalid" {
+    let today = cmd_test_date("2026-12-25")?
+    let inverted = cmd_test_range_err(
+        Option.Some("2026-12-20"),
+        Option.Some("2026-12-10"),
+        30,
+        today,
+    )
+    assert inverted.contains("after")
+    let bad_since = cmd_test_range_err(Option.Some("not-a-date"), Option.None, 30, today)
+    assert bad_since.contains("--since")
+    let bad_until = cmd_test_range_err(Option.None, Option.Some("2026-13-40"), 30, today)
+    assert bad_until.contains("--until")
+}
+
+test "local_day_window_uses_configured_timezone" {
+    provide { std.sys.Host } {
+        let cfg = Config.new()
+        cfg.general.timezone = Option.Some("Asia/Jakarta".clone())
+        let date = cmd_test_date("2026-12-25")?
+        let win = recap.local_day_window(date, cfg)?
+        assert win.tz_name == "Asia/Jakarta"
+        assert recap.format_rfc3339(win.start) == "2026-12-24T17:00:00Z"
+        assert recap.format_rfc3339(win.end) == "2026-12-25T17:00:00Z"
+        assert recap.format_date(win.date) == "2026-12-25"
+    }
+}
+
+test "today_local_uses_configured_timezone" {
+    provide { std.sys.Host } {
+        let cfg = Config.new()
+        cfg.general.timezone = Option.Some("Asia/Jakarta".clone())
+        let today = recap.today_local(cfg)?
+        assert recap.format_date(today).len() == 10
+    }
+}

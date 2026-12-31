@@ -1,0 +1,70 @@
+namespace recap
+
+priv fn cmd_week_test_date(s: str) -> std.time.Date fails { std.Malformed } {
+    std.time.parse_date(s)?
+}
+
+priv fn cmd_week_test_err(since: Option<str>, until: Option<str>, today: std.time.Date) -> str {
+    let r = try { recap.week_range(since, until, today)? }
+    match r {
+        .Ok(_) => "no error".clone()
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "week_range_default_range_is_monday_to_sunday_of_today_week" {
+    let today = cmd_week_test_date("2026-12-25")?
+    let r = recap.week_range(Option.None, Option.None, today)?
+    assert recap.format_date(r.0) == "2026-12-21"
+    assert recap.format_date(r.1) == "2026-12-27"
+}
+
+test "week_range_default_range_handles_sunday_and_monday" {
+    let sunday = cmd_week_test_date("2026-12-27")?
+    let rs = recap.week_range(Option.None, Option.None, sunday)?
+    assert recap.format_date(rs.0) == "2026-12-21"
+    assert recap.format_date(rs.1) == "2026-12-27"
+
+    let monday = cmd_week_test_date("2026-12-21")?
+    let rm = recap.week_range(Option.None, Option.None, monday)?
+    assert recap.format_date(rm.0) == "2026-12-21"
+    assert recap.format_date(rm.1) == "2026-12-27"
+
+    let month_edge = cmd_week_test_date("2026-12-01")?
+    let re = recap.week_range(Option.None, Option.None, month_edge)?
+    assert recap.format_date(re.0) == "2026-11-30"
+    assert recap.format_date(re.1) == "2026-12-06"
+}
+
+test "week_range_explicit_range_overrides_one_or_both_sides" {
+    let today = cmd_week_test_date("2026-12-25")?
+    let both = recap.week_range(
+        Option.Some("2026-12-01"),
+        Option.Some("2026-12-07"),
+        today,
+    )?
+    assert recap.format_date(both.0) == "2026-12-01"
+    assert recap.format_date(both.1) == "2026-12-07"
+
+    let since_only = recap.week_range(Option.Some("2026-12-01"), Option.None, today)?
+    assert recap.format_date(since_only.0) == "2026-12-01"
+    assert recap.format_date(since_only.1) == "2026-12-25"
+
+    let until_only = recap.week_range(Option.None, Option.Some("2026-12-10"), today)?
+    assert recap.format_date(until_only.0) == "2026-12-04"
+    assert recap.format_date(until_only.1) == "2026-12-10"
+}
+
+test "week_range_explicit_range_rejects_invalid_and_inverted_dates" {
+    let today = cmd_week_test_date("2026-12-25")?
+    let bad_since = cmd_week_test_err(Option.Some("not-a-date"), Option.None, today)
+    assert bad_since.contains("--since")
+    let bad_until = cmd_week_test_err(Option.None, Option.Some("2026-13-40"), today)
+    assert bad_until.contains("--until")
+    let inverted = cmd_week_test_err(
+        Option.Some("2026-12-20"),
+        Option.Some("2026-12-10"),
+        today,
+    )
+    assert inverted.contains("after") && inverted.contains("2026-12-20")
+}

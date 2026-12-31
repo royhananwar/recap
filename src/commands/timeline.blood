@@ -1,0 +1,282 @@
+namespace recap
+
+@derive(std.Json)
+priv struct CmdTimelineEvent {
+    pub id: str
+    pub kind: str
+    pub started_at: str
+    pub title: Option<str>
+    pub source: str
+}
+
+@derive(std.Json)
+priv struct CmdTimelineSession {
+    pub id: str
+    pub started_at: str
+    pub ended_at: str
+    pub project: str
+    pub goal: str
+    pub event_ids: Vec<str>
+    pub events: Vec<CmdTimelineEvent>
+    pub event_count: u64
+    pub commit_count: u64
+}
+
+@derive(std.Json)
+priv struct CmdTimelineDay {
+    pub date: str
+    pub sessions: Vec<CmdTimelineSession>
+}
+
+@derive(std.Json)
+priv struct CmdTimelinePayload {
+    pub days: Vec<CmdTimelineDay>
+}
+
+priv fn cmd_tl_payload_str(ev: Event, key: str) -> Option<str> {
+    let parsed = std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+    match parsed.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn cmd_tl_events_in_order(session: Session, by_id: Map<str, Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for id in session.event_ids {
+        if by_id.get_cloned(id) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+priv fn cmd_tl_commit_count(events: Vec<Event>) -> u64 {
+    let n: u64 = 0
+    for ev in events {
+        if ev.kind == "git_commit" { n += 1 }
+    }
+    n
+}
+
+priv fn cmd_tl_project_label(session: Session, names: Map<str, str>) -> str {
+    if session.project_id is .Some(pid) {
+        if names.get_cloned(pid) is .Some(name) {
+            return name
+        }
+    }
+    "Unassigned".clone()
+}
+
+priv fn cmd_tl_session_goal(events: Vec<Event>) -> str {
+    for ev in events {
+        if ev.kind == "prompt" {
+            if ev.title is .Some(t) {
+                let title = recap.one_line(t)
+                if title.len() > 0 {
+                    return recap.truncate_chars(title, 70)
+                }
+            }
+        }
+    }
+    for ev in events {
+        if ev.kind == "file_write" {
+            let path: Option<str> = .None
+            if cmd_tl_payload_str(ev, "file_path") is .Some(p) {
+                path = .Some(p)
+            } else if cmd_tl_payload_str(ev, "notebook_path") is .Some(p) {
+                path = .Some(p)
+            } else if cmd_tl_payload_str(ev, "file") is .Some(p) {
+                path = .Some(p)
+            } else if ev.title is .Some(t) {
+                path = .Some(t.clone())
+            }
+            if path is .Some(p) {
+                let base = recap.basename(p)
+                if base.len() > 0 {
+                    return recap.truncate_chars("Edit $base", 70)
+                }
+            }
+        }
+    }
+    for ev in events {
+        if ev.kind == "git_commit" {
+            if ev.title is .Some(t) {
+                let title = recap.one_line(t)
+                if title.len() > 0 {
+                    return recap.truncate_chars(title, 70)
+                }
+            }
+        }
+    }
+    if events.len() > 0 {
+        return events[0].kind.clone()
+    }
+    "activity".clone()
+}
+
+/// `recap timeline [--since D] [--until D]`.
+pub fn timeline_run(
+    cfg: Config,
+    opts: QueryOpts,
+    today: std.time.Date,
+    tr: Trace,
+) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+    let range = recap.validate_range(opts.since.clone(), opts.until.clone(), 1, today)?
+    let since = range.0
+    let until = range.1
+    let since_s = recap.format_date(since)
+    let until_s = recap.format_date(until)
+    let day_count = std.time.days_from_civil(until) - std.time.days_from_civil(since) + 1
+    tr.line("timeline", "range $since_s → $until_s ($day_count day(s))")
+
+    let after_until_r = std.time.add_days_checked(until, 1i64)
+    let .Some(after_until) = after_until_r else {
+        fail AppError { message: "date out of range: $until_s" }
+    }
+    let range_start = recap.local_day_window(since, cfg.clone())?.start
+    let range_end = recap.local_day_window(after_until, cfg.clone())?.start
+    let warnings = recap.collect_range(cfg.clone(), range_start, range_end, tr)?
+    for warning in warnings {
+        recap.err_line("warning: $warning")
+    }
+
+    // Resolve the project filter after collection: on a fresh DB the project
+    // may only have been seeded by this run's collectors.
+    let filter_id: Option<str> = .None
+    if opts.project is .Some(name) {
+        let found = recap.db_find_project(name) catch { e => fail AppError { message: "database error: $e" } }
+        let .Some(project) = found else {
+            fail AppError { message: "project '$name' not found (try `recap projects`)" }
+        }
+        filter_id = .Some(project.id.clone())
+    }
+
+    let json_days: Vec<CmdTimelineDay> = []
+    let printed_any = false
+    let total_sessions: u64 = 0
+    let days_with_sessions: u64 = 0
+    let cur = since
+    loop {
+        let win = recap.local_day_window(cur, cfg.clone())?
+        let start_s = recap.format_rfc3339(win.start)
+        let end_s = recap.format_rfc3339(win.end)
+        let events = recap.db_events_between(start_s.clone(), end_s.clone()) catch {
+            e => fail AppError { message: "database error: $e" }
+        }
+        let by_id: Map<str, Event> = Map.new<str, Event>()
+        for ev in events {
+            by_id.insert(ev.id.clone(), ev.clone())
+        }
+        let names: Map<str, str> = Map.new<str, str>()
+        let projects = recap.db_list_projects() catch {
+            e => fail AppError { message: "database error: $e" }
+        }
+        for p in projects {
+            names.insert(p.id.clone(), p.name.clone())
+        }
+
+        let all_sessions = recap.sessionize(events.clone(), cfg.general.session_gap_minutes)
+        let date_str = recap.format_date(cur)
+        tr.line(
+            "sessionize",
+            "$date_str: ${all_sessions.len()} session(s) from ${events.len()} event(s) (gap ${cfg.general.session_gap_minutes} min)",
+        )
+        let sessions: Vec<Session> = []
+        for s in all_sessions {
+            if filter_id is .Some(id) {
+                if s.project_id is .Some(pid) && pid == id {
+                    sessions.push(s.clone())
+                }
+            } else {
+                sessions.push(s.clone())
+            }
+        }
+        if sessions.len() > 0 {
+            days_with_sessions += 1
+        }
+        total_sessions += sessions.len()
+
+        if opts.json {
+            let sessions_json: Vec<CmdTimelineSession> = []
+            for session in sessions {
+                let sess_events = cmd_tl_events_in_order(session.clone(), by_id)
+                let project = cmd_tl_project_label(session.clone(), names)
+                let goal = cmd_tl_session_goal(sess_events.clone())
+                let event_count = session.event_ids.len()
+                let commits = cmd_tl_commit_count(sess_events.clone())
+                let events_json: Vec<CmdTimelineEvent> = []
+                for ev in sess_events {
+                    events_json.push(CmdTimelineEvent {
+                        id: ev.id.clone()
+                        kind: ev.kind.clone()
+                        started_at: ev.started_at.clone()
+                        title: ev.title.clone()
+                        source: ev.source.clone()
+                    })
+                }
+                sessions_json.push(CmdTimelineSession {
+                    id: session.id.clone()
+                    started_at: session.started_at.clone()
+                    ended_at: session.ended_at.clone()
+                    project: project
+                    goal: goal
+                    event_ids: session.event_ids.clone()
+                    events: events_json
+                    event_count: event_count
+                    commit_count: commits
+                })
+            }
+            json_days.push(CmdTimelineDay {
+                date: date_str.clone()
+                sessions: sessions_json
+            })
+        } else if sessions.len() > 0 {
+            printed_any = true
+            recap.out("## $date_str\n")?
+            for session in sessions {
+                let sess_events = cmd_tl_events_in_order(session.clone(), by_id)
+                let project = cmd_tl_project_label(session.clone(), names)
+                let goal = cmd_tl_session_goal(sess_events.clone())
+                let start = recap.local_hhmm(session.started_at, win.tz)
+                let end = recap.local_hhmm(session.ended_at, win.tz)
+                let event_count = session.event_ids.len()
+                let commits = cmd_tl_commit_count(sess_events.clone())
+                recap.out(
+                    "${start}–${end}  $project  $goal  ($event_count events, $commits commits)  [${recap.short_id(session.id)}]\n",
+                )?
+                if opts.raw {
+                    for ev in sess_events {
+                        let title = ev.title ?? ""
+                        let ts = recap.local_hhmm(ev.started_at, win.tz)
+                        recap.out("    [${ev.id}] $ts ${ev.kind}: $title\n")?
+                    }
+                }
+            }
+        }
+
+        if std.time.days_from_civil(cur) == std.time.days_from_civil(until) {
+            break
+        }
+        let next_r = std.time.add_days_checked(cur, 1i64)
+        let .Some(next_date) = next_r else {
+            fail AppError { message: "date out of range: ${recap.format_date(cur)}" }
+        }
+        cur = next_date
+    }
+
+    tr.line(
+        "timeline",
+        "$total_sessions session(s) across $days_with_sessions day(s)",
+    )
+    if opts.json {
+        let payload = CmdTimelinePayload { days: json_days.clone() }
+        let text = recap.pretty_json(payload)?
+        recap.out(text)?
+    } else if !printed_any {
+        recap.out("No activity recorded for this range.\n")?
+    }
+}

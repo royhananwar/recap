@@ -1,0 +1,38 @@
+namespace recap
+
+/// `recap today` / `recap <date>` rendering.
+pub fn day_run(
+    cfg: Config,
+    date: std.time.Date,
+    opts: QueryOpts,
+    tr: Trace,
+) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+    let win = recap.local_day_window(date, cfg.clone())?
+    let built = recap.build_day_report(cfg.clone(), win.clone(), tr, opts.project.clone())?
+    let report = built.0
+    let events = built.1
+    let warnings = built.2
+
+    for warning in warnings {
+        recap.err_line("warning: $warning")
+    }
+
+    if opts.json {
+        let compact = recap.render_json(report)
+        let pretty = std.json.format_pretty(compact) ?? compact.clone()
+        recap.out("$pretty\n")?
+    } else if opts.raw {
+        if report.projects.len() == 0 {
+            recap.out(report.markdown)?
+        } else {
+            let events_by_id: Map<str, Event> = Map.new<str, Event>()
+            for ev in events {
+                events_by_id.insert(ev.id.clone(), ev.clone())
+            }
+            let text = recap.render_raw(report, events_by_id, win.tz_name.clone())
+            recap.out(text)?
+        }
+    } else {
+        recap.out(report.markdown)?
+    }
+}

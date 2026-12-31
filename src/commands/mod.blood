@@ -46,3 +46,634 @@ pub fn migrate_db() -> () needs { sql.Db, sql.sqlite.Sqlite } fails { AppError }
         e => fail AppError { message: "database error: $e" }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared command options, day windows and range parsing
+// ---------------------------------------------------------------------------
+
+/// Global options shared by all report/collection command handlers.
+@derive(Show)
+pub struct QueryOpts {
+    pub raw: bool
+    pub json: bool
+    pub project: Option<str>
+    pub no_llm: bool
+    pub since: Option<str>
+    pub until: Option<str>
+    pub verbose: bool
+}
+
+/// Half-open UTC window `[start, end)` covering one local calendar day.
+pub struct CmdDayWindow {
+    pub date: std.time.Date
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+    pub tz_name: str
+    pub tz: time.TimeZone
+}
+
+priv fn cmd_bool_str(b: bool) -> str {
+    if b { "true".clone() } else { "false".clone() }
+}
+
+priv fn cmd_db_events_between(start: str, end: str) -> Vec<Event> needs { sql.Db } fails { AppError } {
+    let r = try { recap.db_events_between(start, end)? } catch { e => fail AppError { message: "database error: $e" } }
+    r
+}
+
+priv fn cmd_db_upsert_events(events: Vec<Event>) -> () needs { sql.Db } fails { AppError } {
+    let _ = try { recap.db_upsert_events(events)? } catch { e => fail AppError { message: "database error: $e" } }
+}
+
+priv fn cmd_db_count_events_between(start: str, end: str) -> i64 needs { sql.Db } {
+    let r = try { recap.db_count_events_between(start, end)? } catch { _ => 0i64 }
+    r
+}
+
+priv fn cmd_db_set_collector_state(source: str, cursor: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let _ = try { recap.db_set_collector_state(source, cursor)? } catch { e => fail AppError { message: "database error: $e" } }
+}
+
+priv fn cmd_db_list_projects() -> Vec<Project> needs { sql.Db } fails { AppError } {
+    let r = try { recap.db_list_projects()? } catch { e => fail AppError { message: "database error: $e" } }
+    r
+}
+
+priv fn cmd_db_find_project(project_ref: str) -> Option<Project> needs { sql.Db } fails { AppError } {
+    let r = try { recap.db_find_project(project_ref)? } catch { e => fail AppError { message: "database error: $e" } }
+    r
+}
+
+priv fn cmd_db_replace_sessions_for_range(start: str, end: str, sessions: Vec<Session>) needs { sql.Db } fails { AppError } {
+    let _ = try { recap.db_replace_sessions_for_range(start, end, sessions)? } catch { e => fail AppError { message: "database error: $e" } }
+}
+
+priv fn cmd_db_upsert_summary(
+    id: str,
+    kind: str,
+    period_start: str,
+    period_end: str,
+    markdown: str,
+    model: Option<str>,
+) needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let _ = try { recap.db_upsert_summary(id, kind, period_start, period_end, markdown, model)? } catch { e => fail AppError { message: "database error: $e" } }
+}
+
+/// Local calendar day of `date` in the configured timezone, expressed in UTC.
+pub fn local_day_window(date: std.time.Date, cfg: Config) -> CmdDayWindow
+needs { std.sys.Env, std.sys.Process, std.sys.Fs }
+fails { AppError } {
+    let tz_name = cfg.resolved_timezone_name()
+    let tz = recap.parse_tz(tz_name) catch { e => fail AppError { message: "${e.message}" } }
+    let start = recap.local_day_start_utc(date, tz)
+    let next = std.time.add_days_checked(date, 1i64)
+    let .Some(next_date) = next else {
+        fail AppError { message: "date out of range: ${recap.format_date(date)}" }
+    }
+    let end = recap.local_day_start_utc(next_date, tz)
+    CmdDayWindow {
+        date: date
+        start: start
+        end: end
+        tz_name: tz_name
+        tz: tz
+    }
+}
+
+/// Resolve `--since`/`--until` into an inclusive date range.
+///
+/// Defaults: `until = today`; `since = until - (default_days - 1)`.
+pub fn validate_range(
+    since: Option<str>,
+    until: Option<str>,
+    default_days: i64,
+    today: std.time.Date,
+) -> (std.time.Date, std.time.Date) fails { AppError } {
+    let until_date = today
+    if until is .Some(raw) {
+        let .Some(d) = recap.parse_date(raw) else {
+            fail AppError { message: "invalid --until date '$raw' (expected YYYY-MM-DD)" }
+        }
+        until_date = d
+    }
+    let since_date = until_date
+    if since is .Some(raw) {
+        let .Some(d) = recap.parse_date(raw) else {
+            fail AppError { message: "invalid --since date '$raw' (expected YYYY-MM-DD)" }
+        }
+        since_date = d
+    } else {
+        let days = if default_days < 1 { 1i64 } else { default_days }
+        let span = days - 1i64
+        let sub = std.time.add_days_checked(until_date, -span)
+        let .Some(d) = sub else {
+            fail AppError { message: "date range underflow for --until ${recap.format_date(until_date)}" }
+        }
+        since_date = d
+    }
+    if std.time.days_from_civil(since_date) > std.time.days_from_civil(until_date) {
+        fail AppError { message: "--since ${recap.format_date(since_date)} is after --until ${recap.format_date(until_date)}" }
+    }
+    (since_date, until_date)
+}
+
+/// Today's date in the configured timezone.
+pub fn today_local(cfg: Config) -> std.time.Date
+needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs }
+fails { AppError } {
+    let tz_name = cfg.resolved_timezone_name()
+    let tz = recap.parse_tz(tz_name) catch { e => fail AppError { message: "${e.message}" } }
+    let now = std.sys.Clock.wall()
+    let info = tz.offset_at_timestamp(now)
+    let local_ns = now.ns + info.offset_secs.to_i64() * 1_000_000_000i64
+    let dt = std.time.utc(std.time.Timestamp { ns: local_ns })
+    dt.date
+}
+
+// ---------------------------------------------------------------------------
+// Collection pipeline (concurrent agent collectors + sequential git)
+// ---------------------------------------------------------------------------
+
+priv struct CmdCollectTask {
+    source: str
+    enabled: bool
+    ok: bool
+    outcome: CollectOutcome
+    err: str
+    elapsed: f64
+}
+
+priv fn cmd_collect_one(
+    idx: u64,
+    source: str,
+    cfg: Config,
+    req: CollectRequest,
+    tr: Trace,
+    enabled: bool,
+) -> CmdCollectTask
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if !enabled {
+        return CmdCollectTask {
+            source: own_text(source)
+            enabled: false
+            ok: true
+            outcome: recap.empty_outcome()
+            err: ""
+            elapsed: 0.0
+        }
+    }
+    let timer = std.time.Timer.start()
+    let res: Result<CollectOutcome, CollectorError> = try {
+        match idx {
+            0 => recap.collect_claude_code(cfg.collectors.claude_code.clone(), req, tr)?
+            1 => recap.collect_opencode(cfg.collectors.opencode.clone(), req, tr)?
+            2 => recap.collect_gitlab(cfg.collectors.gitlab.clone(), req, tr)?
+            _ => recap.collect_github(cfg.collectors.github.clone(), req, tr)?
+        }
+    }
+    let elapsed = recap.elapsed_secs(0, timer.elapsed_ns())
+    match res {
+        .Ok(outcome) => CmdCollectTask {
+            source: own_text(source)
+            enabled: true
+            ok: true
+            outcome: outcome
+            err: ""
+            elapsed: elapsed
+        }
+        .Err(e) => CmdCollectTask {
+            source: own_text(source)
+            enabled: true
+            ok: false
+            outcome: recap.empty_outcome()
+            err: e.message.clone()
+            elapsed: elapsed
+        }
+    }
+}
+
+/// Run every enabled collector ONCE for `[start, end)`, seed projects, infer
+/// project assignments (plus session-level inheritance for ambient agent
+/// events) and record collector state. Range commands call this once for the
+/// whole range instead of per day, so network collectors are queried once.
+pub fn collect_range(
+    cfg: Config,
+    start: std.time.Timestamp,
+    end: std.time.Timestamp,
+    tr: Trace,
+) -> Vec<str>
+needs { sql.Db, std.sys.Host, std.tasks.Tasks }
+fails { AppError } {
+    let req = CollectRequest { start: start, end: end }
+    let warnings: Vec<str> = []
+    let start_s = recap.format_rfc3339(start)
+    let end_s = recap.format_rfc3339(end)
+    tr.line("range", "$start_s → $end_s")
+    tr.line(
+        "config",
+        "provider=${cfg.summarizer.provider} gitlab.enabled=${cmd_bool_str(cfg.collectors.gitlab.enabled)} git.enabled=${cmd_bool_str(cfg.collectors.git.enabled)} claude_code.enabled=${cmd_bool_str(cfg.collectors.claude_code.enabled)} opencode.enabled=${cmd_bool_str(cfg.collectors.opencode.enabled)}",
+    )
+
+    let enabled_flags: Vec<bool> = [
+        cfg.collectors.claude_code.enabled,
+        cfg.collectors.opencode.enabled,
+        cfg.collectors.gitlab.enabled,
+        cfg.collectors.github.enabled,
+    ].to_vec()
+    let enabled_agents: u64 = 0
+    for f in enabled_flags {
+        if f { enabled_agents += 1 }
+    }
+
+    // Run phase: enabled agent collectors start together on the task pool.
+    let collect_timer = std.time.Timer.start()
+    let tasks: Vec<CmdCollectTask> = provide { std.sys.Env.Snapshot } {
+        scope {
+            let t0 = fork { cmd_collect_one(0, "claude_code", cfg.clone(), req, tr, enabled_flags[0]) }
+            let t1 = fork { cmd_collect_one(1, "opencode", cfg.clone(), req, tr, enabled_flags[1]) }
+            let t2 = fork { cmd_collect_one(2, "gitlab", cfg.clone(), req, tr, enabled_flags[2]) }
+            let t3 = fork { cmd_collect_one(3, "github", cfg.clone(), req, tr, enabled_flags[3]) }
+            let r0 = std.tasks.Task.join_ok(move t0)
+            let r1 = std.tasks.Task.join_ok(move t1)
+            let r2 = std.tasks.Task.join_ok(move t2)
+            let r3 = std.tasks.Task.join_ok(move t3)
+            let out: Vec<CmdCollectTask> = []
+            out.push(r0)
+            out.push(r1)
+            out.push(r2)
+            out.push(r3)
+            out
+        }
+    }
+
+    // Apply phase: sequential in fixed source order so DB writes, warnings and
+    // trace lines stay deterministic regardless of completion order.
+    for task in tasks {
+        if !task.enabled { continue }
+        let source = task.source.clone()
+        if task.ok {
+            let event_count = task.outcome.events.len()
+            if event_count > 0 {
+                cmd_db_upsert_events(task.outcome.events.clone())?
+                tr.line("db", "upsert $source: $event_count event(s)")
+            }
+            cmd_db_set_collector_state(source.clone(), task.outcome.cursor.clone())?
+            tr.timed("collect", "$source: $event_count event(s)", task.elapsed)
+            let warning_count = task.outcome.warnings.len()
+            if warning_count > 0 {
+                let first = recap.truncate_chars(recap.one_line(task.outcome.warnings[0]), 120)
+                tr.line("collect", "$source: $warning_count warning(s) (first: $first)")
+            }
+            for w in task.outcome.warnings {
+                warnings.push(w.clone())
+            }
+        } else {
+            let short = recap.truncate_chars(recap.one_line(task.err), 160)
+            tr.timed("collect", "$source: failed: $short", task.elapsed)
+            warnings.push("$source: ${task.err}")
+        }
+    }
+    let collect_elapsed = recap.elapsed_secs(0, collect_timer.elapsed_ns())
+    tr.timed(
+        "collect",
+        "agent collectors ran concurrently ($enabled_agents enabled)",
+        collect_elapsed,
+    )
+
+    // Git candidates: repos touched by this window's agent activity plus repos
+    // under `scan_roots`.
+    let window_events = cmd_db_events_between(start_s.clone(), end_s.clone())?
+    tr.line("db", "loaded ${window_events.len()} event(s) from the window")
+    let seed_timer = std.time.Timer.start()
+    let projects = recap.seed_projects(window_events.clone(), cfg.clone()) catch {
+        e => fail AppError { message: "database error: $e" }
+    }
+    let seed_elapsed = recap.elapsed_secs(0, seed_timer.elapsed_ns())
+    tr.timed(
+        "infer",
+        "seed_projects: ${window_events.len()} candidate event(s) → ${projects.len()} project(s) known",
+        seed_elapsed,
+    )
+    let touched = recap.touched_repo_roots(window_events.clone())
+
+    let candidate_roots: Vec<str> = []
+    for r in touched {
+        if !candidate_roots.contains(r) { candidate_roots.push(r.clone()) }
+    }
+    let scan_roots: Vec<str> = try { cfg.git_scan_roots()? } catch { _ => Vec.new<str>() }
+    for raw in recap.discover_repos(scan_roots) {
+        let norm = recap.normalize_path(raw)
+        if !candidate_roots.contains(norm) { candidate_roots.push(norm) }
+    }
+    let roots: Vec<str> = []
+    for r in candidate_roots {
+        let has_git = std.sys.Fs.exists(std.path.join(r, ".git")) catch { _ => false }
+        if has_git { roots.push(r.clone()) }
+    }
+    roots.sort()
+    let n_repos = roots.len()
+
+    if cfg.collectors.git.enabled && n_repos > 0 {
+        let git_timer = std.time.Timer.start()
+        let git_res: Result<CollectOutcome, CollectorError> = try {
+            recap.collect_git(cfg.collectors.git.clone(), req, touched.clone(), tr)?
+        }
+        let git_elapsed = recap.elapsed_secs(0, git_timer.elapsed_ns())
+        let outcome = match git_res {
+            .Ok(o) => o
+            .Err(e) => {
+                warnings.push("git: collector task failed: ${e.message}")
+                recap.empty_outcome()
+            }
+        }
+        if outcome.events.len() > 0 {
+            let n = outcome.events.len()
+            cmd_db_upsert_events(outcome.events.clone())?
+            let total = cmd_db_count_events_between(start_s.clone(), end_s.clone())
+            tr.line("db", "upsert git: $n event(s) (total window events: $total)")
+        }
+        cmd_db_set_collector_state("git".clone(), outcome.cursor.clone())?
+        tr.timed(
+            "collect",
+            "git: ${outcome.events.len()} event(s) across $n_repos repo(s)",
+            git_elapsed,
+        )
+        for w in outcome.warnings {
+            warnings.push(w.clone())
+        }
+    } else {
+        tr.line(
+            "git",
+            "$n_repos candidate repo(s) (${touched.len()} touched by this window's events)",
+        )
+    }
+
+    // `infer_projects` persists assignments to the DB itself.
+    let events = cmd_db_events_between(start_s.clone(), end_s.clone())?
+    let infer_timer = std.time.Timer.start()
+    let results = recap.infer_projects(mut events) catch {
+        e => fail AppError { message: "database error: $e" }
+    }
+    let assigned: u64 = 0
+    for r in results {
+        if r.1 is .Some(_) { assigned += 1 }
+    }
+    let total_events = events.len()
+    let unassigned = if total_events > assigned { total_events - assigned } else { 0 }
+    let infer_elapsed = recap.elapsed_secs(0, infer_timer.elapsed_ns())
+    tr.timed(
+        "infer",
+        "inference: ${total_events} event(s) → $assigned assigned, $unassigned unassigned",
+        infer_elapsed,
+    )
+    let inherit_timer = std.time.Timer.start()
+    let inherited = recap.inherit_session_projects(mut events) catch {
+        e => fail AppError { message: "database error: $e" }
+    }
+    let inherit_elapsed = recap.elapsed_secs(0, inherit_timer.elapsed_ns())
+    tr.timed(
+        "infer",
+        "session inheritance: $inherited ambient event(s) assigned to their session's project",
+        inherit_elapsed,
+    )
+    tr.line("collect", "done: ${warnings.len()} warning(s)")
+    warnings
+}
+
+// ---------------------------------------------------------------------------
+// Day summarization / report building (deterministic provider only)
+// ---------------------------------------------------------------------------
+
+/// Sessionize and summarize one local day from events already stored in the DB
+/// (no collection), using the deterministic summarizer. With `persist`, the
+/// day's session rows are replaced in the DB.
+pub fn summarize_day_from_db(
+    cfg: Config,
+    date: std.time.Date,
+    tr: Trace,
+    persist: bool,
+) -> (DailyReport, Vec<SessionInput>, Vec<Event>)
+needs { sql.Db, std.sys.Host }
+fails { AppError } {
+    let win = local_day_window(date, cfg.clone())?
+    let start_s = recap.format_rfc3339(win.start)
+    let end_s = recap.format_rfc3339(win.end)
+    let events = cmd_db_events_between(start_s.clone(), end_s.clone())?
+    let date_str = recap.format_date(date)
+    tr.line(
+        "db",
+        "day $date_str: loaded ${events.len()} event(s) from $start_s → $end_s",
+    )
+
+    let project_names: Map<str, str> = Map.new<str, str>()
+    for p in cmd_db_list_projects()? {
+        project_names.insert(p.id.clone(), p.name.clone())
+    }
+    let by_id: Map<str, Event> = Map.new<str, Event>()
+    for ev in events {
+        by_id.insert(ev.id.clone(), ev.clone())
+    }
+
+    let sessions = recap.sessionize(events.clone(), cfg.general.session_gap_minutes)
+    tr.line(
+        "sessionize",
+        "${sessions.len()} session(s) from ${events.len()} event(s) (gap ${cfg.general.session_gap_minutes} min)",
+    )
+    let tz = recap.parse_tz(win.tz_name) ?? time.TimeZone.utc()
+    let inputs: Vec<SessionInput> = []
+    for si in 0..sessions.len() {
+        let session_events: Vec<Event> = []
+        for id in sessions[si].event_ids {
+            if by_id.get_cloned(id) is .Some(ev) {
+                session_events.push(ev)
+            }
+        }
+        let project_name: Option<str> = .None
+        if sessions[si].project_id is .Some(pid) {
+            if project_names.get_cloned(pid) is .Some(n) {
+                project_name = .Some(n)
+            }
+        }
+        let session_for_input = sessions[si].clone()
+        if project_name is .Some(name) {
+            session_for_input.summary = .Some(SessionSummary {
+                goal: ""
+                outcome: ""
+                project: name.clone()
+                files_touched: []
+                commands_run: []
+                open_questions: []
+                blockers: []
+                confidence: 0.0
+            })
+        }
+        let summary = recap.deterministic_summarize_session(
+            cfg.clone(),
+            SessionInput {
+                session: session_for_input
+                events: session_events.clone()
+            },
+        )
+        if project_name is .Some(name) {
+            summary.project = name
+        } else if summary.project.trim().len() == 0 {
+            summary.project = "Unassigned".clone()
+        }
+        sessions[si].summary = .Some(summary.clone())
+        tr.line(
+            "sessionize",
+            "session ${recap.short_id(sessions[si].id)} [${summary.project}] ${sessions[si].event_ids.len()} event(s) ${recap.local_hhmm(sessions[si].started_at, tz)}–${recap.local_hhmm(sessions[si].ended_at, tz)}",
+        )
+        inputs.push(SessionInput {
+            session: sessions[si].clone()
+            events: session_events
+        })
+    }
+
+    let lowered = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
+    let provider_label = if lowered.len() == 0 { "deterministic".clone() } else { lowered }
+    tr.line(
+        "summarize",
+        "${sessions.len()} session summaries ($provider_label provider)",
+    )
+
+    if persist {
+        let link_count: u64 = 0
+        for s in sessions {
+            link_count += s.event_ids.len()
+        }
+        cmd_db_replace_sessions_for_range(start_s.clone(), end_s.clone(), sessions.clone())?
+        tr.line(
+            "db",
+            "replace sessions for range: ${sessions.len()} session(s), $link_count event link(s)",
+        )
+    }
+
+    let report = recap.build_daily_report(date_str.clone(), win.tz_name.clone(), inputs.clone())
+    let bullets: u64 = 0
+    for p in report.projects {
+        bullets += p.completed.len() + p.in_progress.len() + p.loose_ends.len()
+    }
+    tr.line(
+        "report",
+        "daily $date_str: ${report.projects.len()} project(s), $bullets bullet(s)",
+    )
+    (report, inputs, events)
+}
+
+/// Collect, sessionize, summarize and persist one day, then build its report.
+/// When `project_filter` is set, only that project's section remains in the
+/// returned report and its markdown.
+pub fn build_day_report(
+    cfg: Config,
+    win: CmdDayWindow,
+    tr: Trace,
+    project_filter: Option<str>,
+) -> (DailyReport, Vec<Event>, Vec<str>)
+needs { sql.Db, std.sys.Host, std.tasks.Tasks }
+fails { AppError } {
+    let warnings = recap.collect_range(cfg.clone(), win.start, win.end, tr)?
+    let date_str = recap.format_date(win.date)
+    tr.line(
+        "report",
+        "day $date_str report: ${warnings.len()} warning(s) from collection",
+    )
+    let start_s = recap.format_rfc3339(win.start)
+    let end_s = recap.format_rfc3339(win.end)
+    let lowered = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
+    let is_disabled = lowered == "disabled"
+    let model_label = if is_disabled {
+        "disabled".clone()
+    } else if lowered == "opencode-go" {
+        "opencode-go".clone()
+    } else if lowered == "local" || lowered == "openai-compatible" {
+        "local".clone()
+    } else {
+        "deterministic".clone()
+    }
+
+    let pair: (DailyReport, Vec<Event>) = if is_disabled {
+        let events = cmd_db_events_between(start_s.clone(), end_s.clone())?
+        let sessions = recap.sessionize(events.clone(), cfg.general.session_gap_minutes)
+        let by_id: Map<str, Event> = Map.new<str, Event>()
+        for ev in events.clone() {
+            by_id.insert(ev.id.clone(), ev.clone())
+        }
+        let inputs: Vec<SessionInput> = []
+        for session in sessions {
+            let session_events: Vec<Event> = []
+            for id in session.event_ids {
+                if by_id.get_cloned(id) is .Some(ev) {
+                    session_events.push(ev)
+                }
+            }
+            inputs.push(SessionInput { session: session.clone(), events: session_events })
+        }
+        let projects = cmd_db_list_projects()?
+        let markdown = try {
+            recap.disabled_report(ReportInput {
+                date: date_str.clone()
+                timezone: win.tz_name.clone()
+                period_start: start_s.clone()
+                period_end: end_s.clone()
+                projects: projects
+                sessions: inputs
+            })?
+        } catch { _ => fail AppError { message: "failed to build timeline report" } }
+        (
+            DailyReport {
+                date: date_str.clone()
+                timezone: win.tz_name.clone()
+                generated_at: recap.now_rfc3339()
+                projects: []
+                markdown: markdown
+            },
+            events,
+        )
+    } else {
+        let r = recap.summarize_day_from_db(cfg.clone(), win.date, tr, true)?
+        (r.0, r.2)
+    }
+    let report = pair.0
+    let events = pair.1
+
+    if project_filter is .Some(filter) {
+        let found = cmd_db_find_project(filter)?
+        let .Some(project) = found else {
+            fail AppError { message: "project '$filter' not found (try `recap projects`)" }
+        }
+        let kept: Vec<ProjectReport> = []
+        for p in report.projects {
+            if std.text.eq_ignore_ascii_case(p.project, project.name) {
+                kept.push(p.clone())
+            }
+        }
+        report.projects = kept
+        report.markdown = recap.render_plain(report.clone())
+        tr.line("report", "filtered to project '${project.name}'")
+    }
+
+    if project_filter is .None {
+        cmd_db_upsert_summary(
+            "daily_$date_str".clone(),
+            "daily".clone(),
+            start_s.clone(),
+            end_s.clone(),
+            report.markdown.clone(),
+            .Some(model_label.clone()),
+        )?
+        tr.line("db", "saved summary daily_$date_str")
+    }
+    (report, events, warnings)
+}
+
+/// Convert a command result into a process exit status, printing the error.
+pub fn finish_result(r: Result<(), AppError>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => 0u8
+        .Err(e) => {
+            recap.err_line("error: ${e.message}")
+            1u8
+        }
+    }
+}
