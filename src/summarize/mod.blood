@@ -1,0 +1,99 @@
+namespace recap
+
+/// One session plus its evidence events, as summarization input.
+@derive(Show)
+pub struct SessionInput {
+    pub session: Session
+    pub events: Vec<Event>
+}
+
+/// All sessions of one day, for report-level summarization.
+@derive(Show)
+pub struct ReportInput {
+    pub date: str
+    pub timezone: str
+    pub period_start: str
+    pub period_end: str
+    pub projects: Vec<Project>
+    pub sessions: Vec<SessionInput>
+}
+
+/// Which summarization provider a command uses. `Deterministic` is the offline
+/// default and the `--no-llm` / fallback path; `OpenCodeGo` and `Local` need an
+/// HTTP client and fall back to deterministic on failure.
+@derive(Eq, Show)
+pub enum ProviderKind {
+    Deterministic
+    OpenCodeGo
+    Local
+}
+
+/// Resolve the summarizer provider: `--no-llm` forces deterministic; unknown
+/// or empty provider names keep offline behavior (mirrors Rust
+/// `build_summarizer_with`).
+pub fn provider_kind(cfg: Config, no_llm: bool) -> ProviderKind {
+    if no_llm { return .Deterministic }
+    let p = cfg.summarizer.provider.trim()
+    if std.text.eq_ignore_ascii_case(p, "opencode-go") {
+        .OpenCodeGo
+    } else if std.text.eq_ignore_ascii_case(p, "local") || std.text.eq_ignore_ascii_case(p, "openai-compatible") {
+        .Local
+    } else {
+        .Deterministic
+    }
+}
+
+/// The "provider = disabled" session summary shape.
+pub fn disabled_session_summary() -> SessionSummary {
+    SessionSummary {
+        goal: "Timeline only",
+        outcome: "Summarization disabled",
+        project: "Timeline only",
+        files_touched: [],
+        commands_run: [],
+        open_questions: [],
+        blockers: [],
+        confidence: 0.0,
+    }
+}
+
+/// Build the disabled-provider timeline report (no LLM, no session summaries).
+pub fn disabled_report(input: ReportInput) -> str needs { std.sys.Fs } fails { std.sys.IoError, TimeError } {
+    let tz = recap.parse_tz(input.timezone) ?? time.TimeZone.utc()
+    let out = "# Recap — ${input.date}\n\n"
+    if input.sessions.len() == 0 {
+        out.push("No activity recorded for this day.\n")
+        return out
+    }
+    for s in input.sessions {
+        let project = if s.session.project_id is .None {
+            "Unassigned"
+        } else if s.session.summary is .Some(sum) && sum.project.trim().len() > 0 {
+            sum.project.trim()
+        } else {
+            "Unassigned"
+        }
+        let goal = session_timeline_goal(s.events)
+        let hhmm = recap.local_hhmm(s.session.started_at, tz)
+        out.push("- $hhmm ${recap.redact_secrets(project)}: ${recap.redact_secrets(goal)}\n")
+    }
+    out
+}
+
+priv fn session_timeline_goal(events: Vec<Event>) -> str {
+    for e in events {
+        if e.kind == "prompt" {
+            if e.title is .Some(t) && t.trim().len() > 0 {
+                let c = recap.clean_title(t, 120)
+                if c.len() > 0 { return c }
+            }
+        }
+    }
+    for e in events {
+        if e.title is .Some(t) && t.trim().len() > 0 {
+            let c = recap.clean_title(t, 120)
+            if c.len() > 0 { return c }
+        }
+    }
+    "Worked on session"
+}

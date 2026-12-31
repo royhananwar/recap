@@ -1,0 +1,87 @@
+namespace recap
+
+test "provider kind maps config names and --no-llm" {
+    let cfg = recap.Config.new()
+    assert recap.provider_kind(cfg, false) is .Deterministic
+    let go = recap.parse_toml("[summarizer]\nprovider = \"opencode-go\"\n")?
+    assert recap.provider_kind(go, false) is .OpenCodeGo
+    let local = recap.parse_toml("[summarizer]\nprovider = \"Local\"\n")?
+    assert recap.provider_kind(local, false) is .Local
+    let compat = recap.parse_toml("[summarizer]\nprovider = \"openai-compatible\"\n")?
+    assert recap.provider_kind(compat, false) is .Local
+    let disabled = recap.parse_toml("[summarizer]\nprovider = \"disabled\"\n")?
+    assert recap.provider_kind(disabled, false) is .Deterministic
+    assert recap.provider_kind(go, true) is .Deterministic
+}
+
+test "disabled session summary is timeline only" {
+    let s = recap.disabled_session_summary()
+    assert s.goal == "Timeline only"
+    assert s.outcome == "Summarization disabled"
+    assert s.project == "Timeline only"
+    assert s.confidence == 0.0
+    assert s.files_touched.len() == 0
+    assert s.blockers.len() == 0
+}
+
+priv fn mk_event(id: str, kind: str, title: str) -> recap.Event {
+    recap.Event {
+        id: id.clone(),
+        source: "test",
+        kind: kind.clone(),
+        started_at: "2026-12-25T02:00:00Z",
+        ended_at: .None,
+        project_id: .None,
+        title: .Some(title.clone()),
+        payload_json: "{}",
+        confidence: 0.0,
+        created_at: "2026-12-25T02:00:00Z",
+    }
+}
+
+priv fn mk_session(id: str, project_id: Option<str>, summary: Option<recap.SessionSummary>) -> recap.Session {
+    recap.Session {
+        id: id.clone(),
+        started_at: "2026-12-25T02:00:00Z",
+        ended_at: "2026-12-25T03:00:00Z",
+        project_id: project_id.clone(),
+        summary: summary.clone(),
+        created_at: "2026-12-25T02:00:00Z",
+        event_ids: [],
+    }
+}
+
+test "disabled report empty day" {
+    provide { std.sys.Host } {
+        let md = recap.disabled_report(recap.ReportInput {
+            date: "2026-12-25",
+            timezone: "Not/AZone",
+            period_start: "",
+            period_end: "",
+            projects: [],
+            sessions: [],
+        })?
+        assert md.contains("No activity recorded for this day.")
+    }
+}
+
+test "disabled report lists timeline entries per session" {
+    provide { std.sys.Host } {
+        let md = recap.disabled_report(recap.ReportInput {
+            date: "2026-12-25",
+            timezone: "Asia/Jakarta",
+            period_start: "2026-12-24T17:00:00Z",
+            period_end: "2026-12-25T17:00:00Z",
+            projects: [],
+            sessions: [
+                recap.SessionInput { session: mk_session("ses_1", .Some("p1"), .None), events: [mk_event("evt_1", "prompt", "Fix login bug")] },
+                recap.SessionInput { session: mk_session("ses_2", .None, .None), events: [mk_event("evt_2", "file_write", "/tmp/a.rs")] },
+                recap.SessionInput { session: mk_session("ses_3", .Some("p2"), .None), events: [mk_event("evt_3", "command", "ls")] },
+            ],
+        })?
+        assert md.starts_with("# Recap — 2026-12-25\n")
+        assert md.contains("- 09:00 Unassigned: Fix login bug")
+        assert md.contains("- 09:00 Unassigned: /tmp/a.rs")
+        assert md.contains("- 09:00 Unassigned: ls")
+    }
+}
