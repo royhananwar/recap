@@ -1,0 +1,119 @@
+namespace recap
+
+/// Resolve the inclusive week range.
+///
+/// No `--since`/`--until` → the Monday–Sunday local week containing `today`.
+/// Otherwise `--since`/`--until` use a 7-day window default.
+pub fn week_range(
+    since: Option<str>,
+    until: Option<str>,
+    today: std.time.Date,
+) -> (std.time.Date, std.time.Date) fails { AppError } {
+    if since is .None && until is .None {
+        let offset: i64 = match std.time.weekday(today) {
+            .Mon => 0i64
+            .Tue => 1i64
+            .Wed => 2i64
+            .Thu => 3i64
+            .Fri => 4i64
+            .Sat => 5i64
+            .Sun => 6i64
+        }
+        let monday_r = std.time.add_days_checked(today, -offset)
+        let .Some(monday) = monday_r else {
+            fail AppError { message: "date underflow for week containing ${recap.format_date(today)}" }
+        }
+        let sunday_r = std.time.add_days_checked(monday, 6i64)
+        let .Some(sunday) = sunday_r else {
+            fail AppError { message: "date overflow for week containing ${recap.format_date(today)}" }
+        }
+        return (monday, sunday)
+    }
+    recap.validate_range(since, until, 7, today)?
+}
+
+/// `recap week [--since D] [--until D] [--project P] [--json] [--raw]`.
+pub fn week_run(
+    cfg: Config,
+    opts: QueryOpts,
+    today: std.time.Date,
+    tr: Trace,
+) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+    let range = recap.week_range(opts.since.clone(), opts.until.clone(), today)?
+    let since = range.0
+    let until = range.1
+    let since_s = recap.format_date(since)
+    let until_s = recap.format_date(until)
+    let day_count = std.time.days_from_civil(until) - std.time.days_from_civil(since) + 1
+    tr.line("week", "range $since_s → $until_s ($day_count day(s))")
+
+    let start_win = recap.local_day_window(since, cfg.clone())?
+    let after_until_r = std.time.add_days_checked(until, 1i64)
+    let .Some(after_until) = after_until_r else {
+        fail AppError { message: "date out of range: $until_s" }
+    }
+    let end_win = recap.local_day_window(after_until, cfg.clone())?
+    let warnings = recap.collect_range(cfg.clone(), start_win.start, end_win.start, tr)?
+    for warning in warnings {
+        recap.err_line("warning: $warning")
+    }
+
+    let tz_name = cfg.resolved_timezone_name()
+    let days: Vec<(str, DailyReport, Vec<SessionInput>)> = []
+    let events_by_id: Map<str, Event> = Map.new<str, Event>()
+    let cur = since
+    loop {
+        let day_result = recap.summarize_day_from_db(cfg.clone(), cur, tr, false)?
+        let report = day_result.0
+        let inputs = day_result.1
+        let events = day_result.2
+        for ev in events {
+            events_by_id.insert(ev.id.clone(), ev.clone())
+        }
+        days.push((recap.format_date(cur), report.clone(), inputs.clone()))
+        if std.time.days_from_civil(cur) == std.time.days_from_civil(until) {
+            break
+        }
+        let next_r = std.time.add_days_checked(cur, 1i64)
+        let .Some(next_date) = next_r else {
+            fail AppError { message: "date out of range: ${recap.format_date(cur)}" }
+        }
+        cur = next_date
+    }
+
+    let report = recap.build_week_report(
+        since_s.clone(),
+        until_s.clone(),
+        tz_name.clone(),
+        days,
+    )
+    let outcome_count: u64 = 0
+    for p in report.projects {
+        outcome_count += p.outcomes.len()
+    }
+    tr.line(
+        "report",
+        "week: ${report.projects.len()} project(s), $outcome_count outcome(s), ${report.recurring_blockers.len()} recurring blocker(s), ${report.next_week.len()} next-week item(s)",
+    )
+
+    let filtered = report.clone()
+    if opts.project is .Some(filter) {
+        let found = recap.db_find_project(filter) catch {
+            e => fail AppError { message: "database error: $e" }
+        }
+        let .Some(project) = found else {
+            fail AppError { message: "project '$filter' not found (try `recap projects`)" }
+        }
+        recap.filter_week_report(mut filtered, project.name.clone())
+    }
+
+    if opts.json {
+        let text = recap.render_week_json(filtered)
+        recap.out("$text\n")?
+    } else if opts.raw {
+        let text = recap.render_week_raw(filtered, events_by_id)
+        recap.out(text)?
+    } else {
+        recap.out(filtered.markdown)?
+    }
+}

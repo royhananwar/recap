@@ -1,0 +1,142 @@
+namespace recap
+
+priv fn cmd_export_test_date(s: str) -> std.time.Date fails { std.Malformed } {
+    std.time.parse_date(s)?
+}
+
+priv fn cmd_export_test_select_err(
+    date: Option<str>,
+    since: Option<str>,
+    until: Option<str>,
+    today: std.time.Date,
+) -> str {
+    let r = try { recap.export_select(date, since, until, today)? }
+    match r {
+        .Ok(_) => "no error".clone()
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "format_validation_accepts_only_markdown" {
+    recap.export_validate_format("markdown")?
+    recap.export_validate_format(" Markdown ")?
+    recap.export_validate_format("MARKDOWN")?
+    let r = try { recap.export_validate_format("json")? }
+    let msg = match r {
+        .Ok(_) => "no error".clone()
+        .Err(e) => e.message.clone()
+    }
+    assert msg == "unsupported export format 'json' (supported: markdown)"
+    let r2 = try { recap.export_validate_format("")? }
+    let msg2 = match r2 {
+        .Ok(_) => "no error".clone()
+        .Err(e) => e.message.clone()
+    }
+    assert msg2.contains("unsupported export format")
+}
+
+test "positional_date_wins_over_range_flags" {
+    let today = cmd_export_test_date("2026-12-25")?
+    let sel = recap.export_select(
+        Option.Some("2026-12-01"),
+        Option.Some("2026-12-02"),
+        Option.Some("2026-12-03"),
+        today,
+    )?
+    match sel {
+        .Day(d) => assert recap.format_date(d) == "2026-12-01"
+        .Range(_, _) => assert false
+    }
+}
+
+test "range_flags_default_missing_sides" {
+    let today = cmd_export_test_date("2026-12-25")?
+
+    let since_only = recap.export_select(
+        Option.None,
+        Option.Some("2026-12-01"),
+        Option.None,
+        today,
+    )?
+    match since_only {
+        .Range(s, u) => {
+            assert recap.format_date(s) == "2026-12-01"
+            assert recap.format_date(u) == "2026-12-25"
+        }
+        .Day(_) => assert false
+    }
+
+    let until_only = recap.export_select(
+        Option.None,
+        Option.None,
+        Option.Some("2026-12-10"),
+        today,
+    )?
+    match until_only {
+        .Range(s, u) => {
+            assert recap.format_date(s) == "2026-12-04"
+            assert recap.format_date(u) == "2026-12-10"
+        }
+        .Day(_) => assert false
+    }
+
+    let both = recap.export_select(
+        Option.None,
+        Option.Some("2026-12-01"),
+        Option.Some("2026-12-07"),
+        today,
+    )?
+    match both {
+        .Range(s, u) => {
+            assert recap.format_date(s) == "2026-12-01"
+            assert recap.format_date(u) == "2026-12-07"
+        }
+        .Day(_) => assert false
+    }
+}
+
+test "no_date_flags_defaults_to_today" {
+    let today = cmd_export_test_date("2026-12-25")?
+    let sel = recap.export_select(Option.None, Option.None, Option.None, today)?
+    match sel {
+        .Day(d) => assert recap.format_date(d) == "2026-12-25"
+        .Range(_, _) => assert false
+    }
+}
+
+test "invalid_and_inverted_dates_are_rejected" {
+    let today = cmd_export_test_date("2026-12-25")?
+    let bad_date = cmd_export_test_select_err(Option.Some("bogus"), Option.None, Option.None, today)
+    assert bad_date == "invalid date 'bogus' (expected YYYY-MM-DD)"
+
+    let inverted = cmd_export_test_select_err(
+        Option.None,
+        Option.Some("2026-12-10"),
+        Option.Some("2026-12-01"),
+        today,
+    )
+    assert inverted.contains("after")
+
+    let bad_since = cmd_export_test_select_err(
+        Option.None,
+        Option.Some("nope"),
+        Option.None,
+        today,
+    )
+    assert bad_since.contains("--since")
+
+    let bad_until = cmd_export_test_select_err(
+        Option.None,
+        Option.None,
+        Option.Some("2026-13-40"),
+        today,
+    )
+    assert bad_until.contains("--until")
+}
+
+test "trailing_newline_is_ensured_without_stripping" {
+    assert recap.export_ensure_trailing_newline("abc") == "abc\n"
+    assert recap.export_ensure_trailing_newline("abc\n") == "abc\n"
+    assert recap.export_ensure_trailing_newline("abc\n\n") == "abc\n\n"
+    assert recap.export_ensure_trailing_newline("") == "\n"
+}

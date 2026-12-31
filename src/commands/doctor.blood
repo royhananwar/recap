@@ -1,0 +1,351 @@
+namespace recap
+
+priv fn cmd_doc_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { _ => return false }
+    let r = try { std.sys.Fs.stat(real)? }
+    match r {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cmd_doc_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { _ => return false }
+    let r = try { std.sys.Fs.stat(real)? }
+    match r {
+        .Ok(st) => {
+            if st.kind is .File {
+                (st.mode.to_u64() & 0o111) != 0
+            } else {
+                false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn cmd_doc_resolve_on_path(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_opt = std.sys.Env.var("PATH")
+    let .Some(path) = path_opt else { return .None }
+    for dir in path.split(":") {
+        let candidate = std.path.join(dir, binary)
+        if cmd_doc_is_executable(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Resolve a configured binary: explicit paths are used as-is, bare names are
+/// searched on `$PATH`.
+priv fn cmd_doc_resolve_binary(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if binary.contains("/") {
+        if cmd_doc_is_executable(binary) {
+            .Some(binary.clone())
+        } else {
+            .None
+        }
+    } else {
+        cmd_doc_resolve_on_path(binary)
+    }
+}
+
+priv fn cmd_doc_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+/// First line of `<binary> --version`, trimmed and capped at 80 characters.
+priv fn cmd_doc_binary_version(path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--version")
+    let r = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(out) = r else { return .None }
+    if !cmd_doc_exit_ok(out.status) { return .None }
+    let lines = out.stdout.lines()
+    if lines.len() == 0 { return .None }
+    let first = lines[0].trim()
+    if first.len() == 0 { return .None }
+    .Some(recap.truncate_chars(first, 80))
+}
+
+priv fn cmd_doc_git_version() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--version")
+    let r = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(out) = r else { return "not found".clone() }
+    if !cmd_doc_exit_ok(out.status) { return "not found".clone() }
+    let lines = out.stdout.lines()
+    if lines.len() == 0 { return "not found".clone() }
+    let first = lines[0].trim()
+    if first.len() == 0 { "not found".clone() } else { first.clone() }
+}
+
+priv fn cmd_doc_count_jsonl(dir: str) -> u64 needs { std.sys.Fs } {
+    if !cmd_doc_is_dir(dir) { return 0 }
+    let r = try { std.sys.Fs.list(dir)? }
+    let .Ok(entries) = r else { return 0 }
+    let count: u64 = 0
+    for entry in entries {
+        let path = std.path.join(dir, entry.name.clone())
+        if entry.kind is .Dir {
+            count += cmd_doc_count_jsonl(path)
+        } else if entry.kind is .File && entry.name.ends_with(".jsonl") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn cmd_doc_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.stat(path)? }
+    match r {
+        .Ok(st) => st.len
+        .Err(_) => 0
+    }
+}
+
+priv fn cmd_doc_push_agent(
+    mut text: str,
+    title: str,
+    agent: AgentConfig,
+    default_rel: str,
+) needs { std.sys.Env, std.sys.Fs } {
+    let path = if agent.path is .Some(p) {
+        recap.expand_tilde(p)
+    } else {
+        std.path.join(recap.home_dir(), default_rel.clone())
+    }
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    text.push("\n$title:\n")
+    text.push("  enabled: ${cmd_bool_str(agent.enabled)}\n")
+    text.push("  path: $path\n")
+    if exists {
+        text.push("  exists: true\n")
+    } else {
+        text.push("  exists: false (not found)\n")
+    }
+}
+
+/// Legacy config-only API key source label for `doctor` (no secret printed).
+/// TODO(llm): swap for the llm module's per-endpoint key store status once wired.
+priv fn cmd_doc_key_label(cfg: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let provider = std.text.ascii_lower_str(cfg.summarizer.provider.trim())
+    let env_name: Option<str> = .None
+    if cfg.summarizer.api_key_env is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0 {
+            env_name = .Some(trimmed.clone())
+        }
+    }
+    if env_name is .None && provider == "opencode-go" {
+        env_name = .Some("OPENCODE_API_KEY".clone())
+    }
+    if env_name is .Some(name) {
+        if std.sys.Env.var(name) is .Some(value) {
+            if value.trim().len() > 0 {
+                return .Some("env $name")
+            }
+        }
+    }
+    if provider == "opencode-go" {
+        let disabled = false
+        if std.sys.Env.var("RECAP_KEYCHAIN_DISABLE") is .Some(v) {
+            if v.trim() == "1" { disabled = true }
+        }
+        if !disabled {
+            let account = "recap".clone()
+            if std.sys.Env.var("USER") is .Some(user) {
+                let u = user.trim()
+                if u.len() > 0 { account = u.clone() }
+            }
+            let cmd = std.sys.command("security")
+            std.sys.arg(mut cmd, "find-generic-password")
+            std.sys.arg(mut cmd, "-s")
+            std.sys.arg(mut cmd, "recap-opencode-go")
+            std.sys.arg(mut cmd, "-a")
+            std.sys.arg(mut cmd, account)
+            std.sys.arg(mut cmd, "-w")
+            let r = try { std.sys.Process.run_status(cmd)? }
+            if r is .Ok(out) {
+                if cmd_doc_exit_ok(out.status) && out.stdout.trim().len() > 0 {
+                    return .Some("macOS Keychain (service recap-opencode-go)".clone())
+                }
+            }
+        }
+        let key_path = std.path.join(recap.config_dir(), "opencode-go.key")
+        if std.sys.Fs.exists(key_path) catch { _ => false } {
+            let key_text = std.sys.Fs.read_text(key_path) catch { _ => "" }
+            if key_text.trim().len() > 0 {
+                return .Some("key file ~/.config/recap/opencode-go.key".clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `recap doctor`: inspect config, source paths and database status.
+pub fn doctor_run(
+    cfg: Config,
+    cfg_path: str,
+    cfg_created: bool,
+) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Host } fails { AppError } {
+    let out = ""
+    out.push("recap ${recap.VERSION}\n")
+    let state = if cfg_created { "created default".clone() } else { "existing".clone() }
+    out.push("config: $cfg_path ($state)\n")
+    let schema = recap.db_schema_version() catch { _ => 0i64 }
+    out.push("database: ${recap.db_path()} (schema v$schema)\n")
+
+    // Claude Code
+    let claude_dir = cfg.claude_projects_dir()
+    out.push("\nClaude Code:\n")
+    out.push("  enabled: ${cmd_bool_str(cfg.collectors.claude_code.enabled)}\n")
+    out.push("  path: $claude_dir\n")
+    out.push("  exists: ${cmd_bool_str(cmd_doc_is_dir(claude_dir))}\n")
+    out.push("  jsonl files: ${cmd_doc_count_jsonl(claude_dir)}\n")
+
+    // OpenCode
+    out.push("\nOpenCode:\n")
+    out.push("  enabled: ${cmd_bool_str(cfg.collectors.opencode.enabled)}\n")
+    let opencode_path: Option<str> = .None
+    let oc_r = try { cfg.opencode_db_path()? }
+    match oc_r {
+        .Ok(p) => opencode_path = p
+        .Err(_) => {}
+    }
+    if opencode_path is .Some(path) {
+        let bytes = cmd_doc_file_size(path)
+        let mb = bytes.to_f64() / 1048576.0
+        let mb_s = std.text.fmt_f64_fixed(mb, 1)
+        out.push("  db: $path\n")
+        out.push("  exists: true ($mb_s MB)\n")
+    } else {
+        out.push("  db: not found\n")
+    }
+
+    // GitLab
+    out.push("\nGitLab:\n")
+    let gitlab = cfg.collectors.gitlab.clone()
+    out.push("  enabled: ${cmd_bool_str(gitlab.enabled)}\n")
+    let gl_resolved = cmd_doc_resolve_binary(gitlab.binary.clone())
+    if gl_resolved is .Some(path) {
+        if cmd_doc_binary_version(path) is .Some(version) {
+            out.push("  binary: ${gitlab.binary} -> $path ($version)\n")
+        } else {
+            out.push("  binary: ${gitlab.binary} -> $path\n")
+        }
+    } else {
+        out.push("  binary: ${gitlab.binary} -> not found\n")
+    }
+    let gl_host = "glab default".clone()
+    if gitlab.host is .Some(h) {
+        let trimmed = h.trim()
+        if trimmed.len() > 0 { gl_host = trimmed.clone() }
+    }
+    out.push("  host: $gl_host\n")
+    if gitlab.enabled && gl_resolved is .None {
+        out.push("  note: run 'glab auth login' or fix collectors.gitlab.binary\n")
+    }
+
+    // GitHub
+    out.push("\nGitHub:\n")
+    let github = cfg.collectors.github.clone()
+    out.push("  enabled: ${cmd_bool_str(github.enabled)}\n")
+    let gh_resolved = cmd_doc_resolve_binary(github.binary.clone())
+    if gh_resolved is .Some(path) {
+        if cmd_doc_binary_version(path) is .Some(version) {
+            out.push("  binary: ${github.binary} -> $path ($version)\n")
+        } else {
+            out.push("  binary: ${github.binary} -> $path\n")
+        }
+    } else {
+        out.push("  binary: ${github.binary} -> not found\n")
+    }
+    let gh_host = "github.com".clone()
+    if github.host is .Some(h) {
+        let trimmed = h.trim()
+        if trimmed.len() > 0 { gh_host = trimmed.clone() }
+    }
+    out.push("  host: $gh_host\n")
+    if github.enabled && gh_resolved is .None {
+        out.push("  note: run 'gh auth login' or fix collectors.github.binary\n")
+    }
+
+    // Git
+    out.push("\nGit:\n")
+    out.push("  enabled: ${cmd_bool_str(cfg.collectors.git.enabled)}\n")
+    out.push("  version: ${cmd_doc_git_version()}\n")
+    let roots = cfg.git_scan_roots() catch { _ => Vec.new<str>() }
+    let roots_display = if roots.len() == 0 { "(none)".clone() } else { recap.join_with(roots.clone(), ", ") }
+    out.push("  scan roots: $roots_display\n")
+    let repos = recap.discover_repos(roots)
+    out.push("  repos: ${repos.len()}\n")
+
+    // Chrome
+    out.push("\nChrome:\n")
+    out.push("  collector not implemented in this build (planned for M3)\n")
+    let chrome_dir = std.path.join(recap.home_dir(), "Library/Application Support/Google/Chrome")
+    let chrome_history = std.path.join(std.path.join(chrome_dir, cfg.collectors.chrome.profile.clone()), "History")
+    out.push("  history path: $chrome_history\n")
+
+    // LLM summarizer
+    out.push("\nLLM summarizer:\n")
+    let provider = cfg.summarizer.provider.trim()
+    if provider.len() == 0 {
+        out.push("  provider: deterministic\n")
+    } else {
+        out.push("  provider: $provider\n")
+    }
+    let model = recap.DEFAULT_MODEL.clone()
+    if cfg.summarizer.model is .Some(m) {
+        if m.trim().len() > 0 { model = m.clone() }
+    }
+    out.push("  model: $model\n")
+    let key_label = cmd_doc_key_label(cfg.clone()) ?? "not found (deterministic fallback)"
+    out.push("  api key: $key_label\n")
+
+    // Agent collectors (present stores only; missing stores are quiet)
+    cmd_doc_push_agent(mut out, "Copilot".clone(), cfg.collectors.copilot.clone(), ".copilot/session-state")
+    cmd_doc_push_agent(mut out, "Copilot Chat".clone(), cfg.collectors.copilot_chat.clone(), "Library/Application Support/Code/User/workspaceStorage")
+    cmd_doc_push_agent(mut out, "Cursor".clone(), cfg.collectors.cursor.clone(), ".cursor")
+    cmd_doc_push_agent(mut out, "Windsurf".clone(), cfg.collectors.windsurf.clone(), "Library/Application Support/Windsurf/User")
+    cmd_doc_push_agent(mut out, "Claude Desktop".clone(), cfg.collectors.claude_desktop.clone(), "Library/Application Support/Claude/local-agent-mode-sessions")
+    cmd_doc_push_agent(mut out, "Codex".clone(), cfg.collectors.codex.clone(), ".codex/sessions")
+    cmd_doc_push_agent(mut out, "Gemini".clone(), cfg.collectors.gemini.clone(), ".gemini/tmp")
+    cmd_doc_push_agent(mut out, "Aider".clone(), cfg.collectors.aider.clone(), ".aider.chat.history.md")
+    cmd_doc_push_agent(mut out, "Cline".clone(), cfg.collectors.cline.clone(), "Library/Application Support/Code/User/globalStorage")
+    cmd_doc_push_agent(mut out, "Continue".clone(), cfg.collectors.continue_ai.clone(), ".continue/sessions")
+    cmd_doc_push_agent(mut out, "Amp".clone(), cfg.collectors.amp.clone(), ".local/share/amp/threads")
+    cmd_doc_push_agent(mut out, "Zed".clone(), cfg.collectors.zed.clone(), "Library/Application Support/Zed/threads")
+
+    // Collector state
+    out.push("\nCollector state:\n")
+    let states = try { recap.db_collector_states()? } catch {
+        e => fail AppError { message: "database error: $e" }
+    }
+    if states.len() == 0 {
+        out.push("  (none)\n")
+    }
+    for st in states {
+        let last = st.2 ?? "-"
+        let cursor = st.1 ?? "-"
+        out.push("  ${st.0}: $last ($cursor)\n")
+    }
+
+    // Events by source
+    out.push("\nEvents by source:\n")
+    let counts = try { recap.db_count_events_by_source()? } catch {
+        e => fail AppError { message: "database error: $e" }
+    }
+    if counts.len() == 0 {
+        out.push("  (none)\n")
+    }
+    for c in counts {
+        out.push("  ${c.0}: ${c.1}\n")
+    }
+
+    recap.out(out)?
+}

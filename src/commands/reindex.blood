@@ -1,0 +1,85 @@
+namespace recap
+
+/// `recap reindex [--since D] [--until D]`.
+///
+/// Collects the whole range in one pass, then deterministically re-sessionizes
+/// and re-summarizes each day from the stored events.
+pub fn reindex_run(
+    cfg: Config,
+    opts: QueryOpts,
+    today: std.time.Date,
+    tr: Trace,
+) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+    let range = recap.validate_range(opts.since.clone(), opts.until.clone(), 30, today)?
+    let since = range.0
+    let until = range.1
+    let since_s = recap.format_date(since)
+    let until_s = recap.format_date(until)
+    let day_count = std.time.days_from_civil(until) - std.time.days_from_civil(since) + 1
+    tr.line("reindex", "range $since_s → $until_s ($day_count day(s))")
+
+    let after_until_r = std.time.add_days_checked(until, 1i64)
+    let .Some(after_until) = after_until_r else {
+        fail AppError { message: "date out of range: $until_s" }
+    }
+    let range_start = recap.local_day_window(since, cfg.clone())?.start
+    let range_end = recap.local_day_window(after_until, cfg.clone())?.start
+    let warnings = recap.collect_range(cfg.clone(), range_start, range_end, tr)?
+    for warning in warnings {
+        recap.err_line("warning: $warning")
+    }
+
+    let days: u64 = 0
+    let total_events: u64 = 0
+    let total_sessions: u64 = 0
+    let per_source: Map<str, u64> = Map.new<str, u64>()
+
+    let cur = since
+    loop {
+        let win = recap.local_day_window(cur, cfg.clone())?
+        let day_result = recap.summarize_day_from_db(cfg.clone(), cur, tr, true)?
+        let report = day_result.0
+        let inputs = day_result.1
+        let day_events = day_result.2
+        let start_s = recap.format_rfc3339(win.start)
+        let end_s = recap.format_rfc3339(win.end)
+        let date_str = recap.format_date(cur)
+        recap.db_upsert_summary(
+            "daily_$date_str".clone(),
+            "daily".clone(),
+            start_s,
+            end_s,
+            report.markdown.clone(),
+            .Some("deterministic".clone()),
+        ) catch { e => fail AppError { message: "database error: $e" } }
+
+        days += 1
+        total_events += day_events.len()
+        total_sessions += inputs.len()
+        for ev in day_events {
+            let prev = per_source.lookup(ev.source.clone()) ?? 0u64
+            per_source.insert(ev.source.clone(), prev + 1)
+        }
+
+        if std.time.days_from_civil(cur) == std.time.days_from_civil(until) {
+            break
+        }
+        let next_r = std.time.add_days_checked(cur, 1i64)
+        let .Some(next_date) = next_r else {
+            fail AppError { message: "date out of range: ${recap.format_date(cur)}" }
+        }
+        cur = next_date
+    }
+
+    let text = "Reindexed $days day(s) from $since_s to $until_s: $total_events events, $total_sessions sessions\n"
+    let keys: Vec<str> = []
+    for key in per_source.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    for key in keys {
+        let count = per_source.lookup(key.clone()) ?? 0u64
+        text.push("  $key: $count\n")
+    }
+    recap.out(text)?
+}

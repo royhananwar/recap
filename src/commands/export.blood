@@ -1,0 +1,131 @@
+namespace recap
+
+/// What `export` will export.
+@derive(Copy, Eq)
+pub enum CmdExportSelection {
+    Day(std.time.Date)
+    Range(std.time.Date, std.time.Date)
+}
+
+/// Only `markdown` is supported in this build.
+pub fn export_validate_format(format: str) -> () fails { AppError } {
+    let normalized = std.text.ascii_lower_str(format.trim())
+    if normalized != "markdown" {
+        fail AppError { message: "unsupported export format '$format' (supported: markdown)" }
+    }
+}
+
+/// Decide between a single day and a multi-day range.
+///
+/// Order of precedence: positional `date` > `--since/--until` > today.
+pub fn export_select(
+    date: Option<str>,
+    since: Option<str>,
+    until: Option<str>,
+    today: std.time.Date,
+) -> CmdExportSelection fails { AppError } {
+    if date is .Some(raw) {
+        let .Some(day) = recap.parse_date(raw) else {
+            fail AppError { message: "invalid date '$raw' (expected YYYY-MM-DD)" }
+        }
+        return .Day(day)
+    }
+    if since is .Some(_) || until is .Some(_) {
+        let range = recap.validate_range(since, until, 7, today)?
+        return .Range(range.0, range.1)
+    }
+    .Day(today)
+}
+
+/// Ensure the exported markdown ends with a newline without altering content.
+pub fn export_ensure_trailing_newline(markdown: str) -> str {
+    let out = markdown.clone()
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+priv fn cmd_export_write_markdown(output: Option<str>, markdown: str, tr: Trace) -> () needs { std.sys.Host } fails { AppError } {
+    if output is .Some(path) {
+        let parent = std.path.parent(path) catch { _ => "".clone() }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => fail AppError { message: "failed to create directory $parent" }
+            }
+        }
+        std.sys.write_text(path, markdown) catch {
+            _ => fail AppError { message: "failed to write $path" }
+        }
+        tr.line("export", "wrote ${markdown.len()} byte(s) to $path")
+        recap.err_line("wrote $path")
+    } else {
+        recap.out(markdown)?
+    }
+}
+
+/// `recap export [DATE] [--format markdown] [--output FILE]`.
+pub fn export_run(
+    cfg: Config,
+    opts: QueryOpts,
+    format: str,
+    date: Option<str>,
+    output: Option<str>,
+    today: std.time.Date,
+    tr: Trace,
+) -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { AppError } {
+    export_validate_format(format)?
+    if opts.json {
+        fail AppError { message: "`--json` is not supported with export; use `recap today --json` instead" }
+    }
+    let selection = export_select(date, opts.since.clone(), opts.until.clone(), today)?
+    let target_desc = match selection {
+        .Day(day) => "today ${recap.format_date(day)}"
+        .Range(since, until) => "range ${recap.format_date(since)}..${recap.format_date(until)}"
+    }
+    let dest = output.clone() ?? "stdout"
+    tr.line("export", "format $format · $target_desc → $dest")
+
+    let markdown = match selection {
+        .Day(day) => {
+            let win = recap.local_day_window(day, cfg.clone())?
+            let built = recap.build_day_report(cfg.clone(), win, tr, .None)?
+            let warnings = built.2
+            for warning in warnings {
+                recap.err_line("warning: $warning")
+            }
+            built.0.markdown
+        }
+        .Range(since, until) => {
+            let start = recap.local_day_window(since, cfg.clone())?.start
+            let after_until_r = std.time.add_days_checked(until, 1i64)
+            let .Some(after_until) = after_until_r else {
+                fail AppError { message: "date out of range: ${recap.format_date(until)}" }
+            }
+            let end = recap.local_day_window(after_until, cfg.clone())?.start
+            let warnings = recap.collect_range(cfg.clone(), start, end, tr)?
+            for warning in warnings {
+                recap.err_line("warning: $warning")
+            }
+            let parts: Vec<str> = []
+            let cur = since
+            loop {
+                let day_result = recap.summarize_day_from_db(cfg.clone(), cur, tr, false)?
+                let report = day_result.0
+                parts.push(report.markdown.clone())
+                if std.time.days_from_civil(cur) == std.time.days_from_civil(until) {
+                    break
+                }
+                let next_r = std.time.add_days_checked(cur, 1i64)
+                let .Some(next_date) = next_r else {
+                    fail AppError { message: "date out of range: ${recap.format_date(cur)}" }
+                }
+                cur = next_date
+            }
+            recap.join_with(parts, "\n---\n")
+        }
+    }
+
+    let final_md = export_ensure_trailing_newline(markdown)
+    cmd_export_write_markdown(output, final_md, tr)?
+}

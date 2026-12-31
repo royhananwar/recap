@@ -26,27 +26,173 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         return 0
     }
-    match parsed.command {
-        .Some(.Projects) => {
-            let r = try run_projects(parsed.json)
-            finish_db(r)
+    if parsed.command is .Some(.Llm(_)) {
+        recap.err_line("error: llm commands are not implemented yet in the Blood build")
+        return 1
+    }
+
+    let opts = recap.QueryOpts {
+        raw: parsed.raw
+        json: parsed.json
+        project: parsed.project.clone()
+        no_llm: parsed.no_llm
+        since: parsed.since.clone()
+        until: parsed.until.clone()
+        verbose: parsed.verbose
+    }
+    if parsed.verbose && is_report_command(parsed.command.clone()) {
+        if opts.no_llm {
+            recap.err_line("llm: skipped (--no-llm; using deterministic summaries)")
+        } else {
+            let provider = std.text.ascii_lower_str(loaded.config.summarizer.provider.trim())
+            if provider == "deterministic" {
+                recap.err_line("llm: provider deterministic (no LLM calls; run `recap llm connect` to enable phrasing)")
+            } else if provider == "disabled" {
+                recap.err_line("llm: provider disabled (timeline only)")
+            }
         }
-        .Some(.Project(cmd)) => {
-            let r = try run_project(cmd)
-            finish_db(r)
+    }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = try run_db_dispatch(
+            parsed.command,
+            opts,
+            loaded.config,
+            loaded.path,
+            loaded.created,
+            tr,
+        )
+        match r {
+            .Ok(code) => code
+            .Err(e) => {
+                recap.err_line("error: database error: $e")
+                1
+            }
         }
-        .Some(.Purge(before)) => {
-            let r = try run_purge(loaded.config, before, parsed.json)
-            finish_db(r)
+    }
+}
+
+priv fn run_db_dispatch(
+    cmd: Option<Command>,
+    opts: QueryOpts,
+    cfg: Config,
+    cfg_path: str,
+    cfg_created: bool,
+    tr: Trace,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error } {
+    let dbp = recap.db_path()
+    recap.prepare_db_path(dbp) catch {
+        e => {
+            recap.err_line("error: ${e.message}")
+            return 1
         }
-        .None => {
-            std.sys.Stdio.eprintln("error: 'today' is not implemented yet in the Blood build")
-            1
+    }
+    provide { sql.sqlite.Open(dbp, .{}) } {
+        recap.migrate_db() catch {
+            e => {
+                recap.err_line("error: ${e.message}")
+                return 1
+            }
         }
-        _ => {
-            std.sys.Stdio.eprintln("error: this command is not implemented yet in the Blood build")
-            1
+        match cmd {
+                .Some(.Projects) => {
+                    let r: Result<(), AppError> = try { recap.projects_list(opts.json)?; () }
+                    recap.finish_result(r)
+                }
+                .Some(.Project(project_cmd)) => {
+                    let r: Result<(), AppError> = try {
+                        match project_cmd {
+                            .Alias { project, alias } => recap.projects_alias(project, alias)?
+                            .Rename { project, name } => recap.projects_rename(project, name)?
+                        }
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Purge(before)) => {
+                    let r: Result<(), AppError> = try {
+                        recap.purge_run(cfg.clone(), before, opts.json)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Doctor) => {
+                    let r: Result<(), AppError> = try {
+                        recap.doctor_run(cfg.clone(), cfg_path.clone(), cfg_created)?
+                    }
+                    recap.finish_result(r)
+                }
+                .None | .Some(.Today) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.day_run(cfg.clone(), today, opts.clone(), tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Day(raw)) => {
+                    let r: Result<(), AppError> = try {
+                        let .Some(date) = recap.parse_date(raw) else {
+                            fail AppError { message: "invalid date '$raw' (expected YYYY-MM-DD)" }
+                        }
+                        recap.day_run(cfg.clone(), date, opts.clone(), tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Timeline) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.timeline_run(cfg.clone(), opts.clone(), today, tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Reindex) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.reindex_run(cfg.clone(), opts.clone(), today, tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Week) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.week_run(cfg.clone(), opts.clone(), today, tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Standup) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.standup_run(cfg.clone(), opts.clone(), today, tr)?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Export { format, date, output }) => {
+                    let r: Result<(), AppError> = try {
+                        let today = recap.today_local(cfg.clone())?
+                        recap.export_run(
+                            cfg.clone(),
+                            opts.clone(),
+                            format,
+                            date,
+                            output,
+                            today,
+                            tr,
+                        )?
+                    }
+                    recap.finish_result(r)
+                }
+                .Some(.Config) | .Some(.Llm(_)) | .Some(.Help) => 0
         }
+    }
+}
+
+priv fn is_report_command(cmd: Option<Command>) -> bool {
+    match cmd {
+        .None => true
+        .Some(.Today) => true
+        .Some(.Day(_)) => true
+        .Some(.Reindex) => true
+        .Some(.Week) => true
+        .Some(.Standup) => true
+        _ => false
     }
 }
 
@@ -68,101 +214,4 @@ priv fn load_config(tr: Trace) -> Option<LoadedConfig> needs { std.sys.Host } {
     let state = if loaded.created { "created default" } else { "existing" }
     tr.line("config", "loaded ${loaded.path} ($state)")
     .Some(loaded)
-}
-
-priv fn run_projects(json: bool) -> u8 needs { std.sys.Host } fails { sql.Error } {
-    let dbp = recap.db_path()
-    recap.prepare_db_path(dbp) catch {
-        e => {
-            recap.err_line("error: ${e.message}")
-            return 1
-        }
-    }
-    provide { sql.sqlite.Open(dbp, .{}) } {
-        recap.migrate_db() catch {
-            e => {
-                recap.err_line("error: ${e.message}")
-                return 1
-            }
-        }
-        recap.projects_list(json) catch {
-            e => {
-                recap.err_line("error: ${e.message}")
-                return 1
-            }
-        }
-    }
-    0
-}
-
-priv fn run_project(cmd: ProjectCommand) -> u8 needs { std.sys.Host } fails { sql.Error } {
-    let dbp = recap.db_path()
-    recap.prepare_db_path(dbp) catch {
-        e => {
-            recap.err_line("error: ${e.message}")
-            return 1
-        }
-    }
-    provide { sql.sqlite.Open(dbp, .{}) } {
-        recap.migrate_db() catch {
-            e => {
-                recap.err_line("error: ${e.message}")
-                return 1
-            }
-        }
-        match cmd {
-            .Alias { project, alias } => {
-                recap.projects_alias(project, alias) catch {
-                    e => {
-                        recap.err_line("error: ${e.message}")
-                        return 1
-                    }
-                }
-            }
-            .Rename { project, name } => {
-                recap.projects_rename(project, name) catch {
-                    e => {
-                        recap.err_line("error: ${e.message}")
-                        return 1
-                    }
-                }
-            }
-        }
-    }
-    0
-}
-
-priv fn run_purge(cfg: Config, before: Option<str>, json: bool) -> u8 needs { std.sys.Host } fails { sql.Error } {
-    let dbp = recap.db_path()
-    recap.prepare_db_path(dbp) catch {
-        e => {
-            recap.err_line("error: ${e.message}")
-            return 1
-        }
-    }
-    provide { sql.sqlite.Open(dbp, .{}) } {
-        recap.migrate_db() catch {
-            e => {
-                recap.err_line("error: ${e.message}")
-                return 1
-            }
-        }
-        recap.purge_run(cfg, before, json) catch {
-            e => {
-                recap.err_line("error: ${e.message}")
-                return 1
-            }
-        }
-    }
-    0
-}
-
-priv fn finish_db(r: Result<u8, sql.Error>) -> u8 needs { std.sys.Stdio } {
-    match r {
-        .Ok(code) => code,
-        .Err(e) => {
-            recap.err_line("error: database error: $e")
-            1
-        }
-    }
 }
