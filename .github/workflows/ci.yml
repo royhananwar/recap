@@ -44,6 +44,66 @@ jobs:
           ./target/recap --version
           ./target/recap --help | head -5
 
+  test-linux:
+    name: Blood check/test/build (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang 16+ and SQLite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang sqlite3
+          clang --version | head -1
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+          bash /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build binary
+        run: blood build recap.main -o target/recap
+
+      - name: Binary smoke test
+        run: |
+          ./target/recap --version
+          ./target/recap --help | head -5
+          HOME="$(mktemp -d)" ./target/recap doctor | head -10
+
+  parity-linux:
+    name: Rust (rust-final) ↔ Blood parity (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # tag rust-final is needed by scripts/parity.sh
+
+      - name: Install Clang 16+, SQLite and Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang sqlite3
+          command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+          bash /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Parity matrix
+        run: ./scripts/parity.sh
+
   parity:
     name: Rust (rust-final) ↔ Blood parity
     runs-on: macos-15

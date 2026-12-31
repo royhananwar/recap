@@ -3,8 +3,16 @@
 INSTALL_DIR ?= $(HOME)/.local/bin
 UNINSTALL_ARGS ?=
 BLOOD ?= $(HOME)/.blood/bin/blood
+
+# Blood 0.0.28 needs Clang 17+ to link on macOS (Apple clang 16 fails on
+# _inline-asm). Linux links with the system Clang 16+.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
 XCODE_CLANG ?= /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
 BLOOD_CC ?= $(XCODE_CLANG)
+else
+BLOOD_CC ?= clang
+endif
 export BLOOD_CC
 
 .PHONY: build test check lint parity install uninstall

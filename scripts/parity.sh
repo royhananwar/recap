@@ -133,8 +133,6 @@ enabled = false
 
 [summarizer]
 provider = "deterministic"
-endpoint = "https://opencode.ai/inference/go/openai/v1"
-model = "deepseek-v4.1-flash"
 fallback = "deterministic"
 TOML
 }
