@@ -1,0 +1,6 @@
+namespace recap
+
+pub fn config_run(cfg: Config, cfg_path: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("# $cfg_path\n")?
+    std.sys.Stdio.write_out(cfg.to_toml())?
+}

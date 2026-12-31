@@ -592,3 +592,103 @@ pub fn Config.git_scan_roots(c: Config) -> Vec<str> needs { std.sys.Env, std.sys
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Serialization (effective config for `recap config`)
+// ---------------------------------------------------------------------------
+
+priv fn toml_quote(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn toml_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn toml_str_array(xs: Vec<str>) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml_quote(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_opt_str(mut out: str, key: str, v: Option<str>) {
+    if v is .Some(s) { out.push("$key = ${toml_quote(s)}\n") }
+}
+
+/// Serialize the resolved config as TOML (section order and keys as Rust).
+pub fn Config.to_toml(c: Config) -> str {
+    let out = ""
+    out.push("[general]\n")
+    push_opt_str(mut out, "timezone", c.general.timezone)
+    out.push("session_gap_minutes = ${c.general.session_gap_minutes}\n")
+    out.push("merge_same_project_minutes = ${c.general.merge_same_project_minutes}\n")
+    out.push("chrome_lookback_days = ${c.general.chrome_lookback_days}\n")
+
+    out.push("\n[collectors.claude_code]\n")
+    out.push("enabled = ${toml_bool(c.collectors.claude_code.enabled)}\n")
+    push_opt_str(mut out, "path", c.collectors.claude_code.path)
+
+    out.push("\n[collectors.opencode]\n")
+    out.push("enabled = ${toml_bool(c.collectors.opencode.enabled)}\n")
+    push_opt_str(mut out, "path", c.collectors.opencode.path)
+
+    out.push("\n[collectors.gitlab]\n")
+    out.push("enabled = ${toml_bool(c.collectors.gitlab.enabled)}\n")
+    out.push("binary = ${toml_quote(c.collectors.gitlab.binary)}\n")
+    push_opt_str(mut out, "host", c.collectors.gitlab.host)
+
+    out.push("\n[collectors.github]\n")
+    out.push("enabled = ${toml_bool(c.collectors.github.enabled)}\n")
+    out.push("binary = ${toml_quote(c.collectors.github.binary)}\n")
+    push_opt_str(mut out, "host", c.collectors.github.host)
+
+    out.push("\n[collectors.chrome]\n")
+    out.push("enabled = ${toml_bool(c.collectors.chrome.enabled)}\n")
+    out.push("profile = ${toml_quote(c.collectors.chrome.profile)}\n")
+    out.push("work_only = ${toml_bool(c.collectors.chrome.work_only)}\n")
+    out.push("work_domains = ${toml_str_array(c.collectors.chrome.work_domains)}\n")
+    out.push("exclude_domains = ${toml_str_array(c.collectors.chrome.exclude_domains)}\n")
+    out.push("work_hours_only = ${toml_bool(c.collectors.chrome.work_hours_only)}\n")
+
+    out.push("\n[collectors.git]\n")
+    out.push("enabled = ${toml_bool(c.collectors.git.enabled)}\n")
+    out.push("scan_roots = ${toml_str_array(c.collectors.git.scan_roots)}\n")
+
+    let agents: Vec<(str, AgentConfig)> = [
+        ("copilot", c.collectors.copilot.clone()),
+        ("copilot_chat", c.collectors.copilot_chat.clone()),
+        ("cursor", c.collectors.cursor.clone()),
+        ("windsurf", c.collectors.windsurf.clone()),
+        ("claude_desktop", c.collectors.claude_desktop.clone()),
+        ("codex", c.collectors.codex.clone()),
+        ("gemini", c.collectors.gemini.clone()),
+        ("aider", c.collectors.aider.clone()),
+        ("cline", c.collectors.cline.clone()),
+        ("continue", c.collectors.continue_ai.clone()),
+        ("amp", c.collectors.amp.clone()),
+        ("zed", c.collectors.zed.clone()),
+    ]
+    for a in agents {
+        out.push("\n[collectors.${a.0}]\n")
+        out.push("enabled = ${toml_bool(a.1.enabled)}\n")
+        push_opt_str(mut out, "path", a.1.path)
+    }
+
+    out.push("\n[summarizer]\n")
+    out.push("provider = ${toml_quote(c.summarizer.provider)}\n")
+    push_opt_str(mut out, "endpoint", c.summarizer.endpoint)
+    push_opt_str(mut out, "model", c.summarizer.model)
+    out.push("fallback = ${toml_quote(c.summarizer.fallback)}\n")
+    push_opt_str(mut out, "api_key_env", c.summarizer.api_key_env)
+    out
+}

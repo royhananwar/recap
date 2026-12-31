@@ -82,3 +82,26 @@ test "expand_tilde expands a leading tilde" {
         assert recap.expand_tilde("/abs/path") == "/abs/path"
     }
 }
+
+test "effective toml round-trips" {
+    let cfg = recap.Config.new()
+    let text = cfg.to_toml()
+    assert text.contains("[collectors.github]")
+    assert text.contains("[collectors.continue]")
+    let back = recap.parse_toml(text)?
+    assert back == cfg
+}
+
+test "effective toml includes configured overrides" {
+    let cfg = recap.parse_toml("[general]\ntimezone = \"Asia/Jakarta\"\n[collectors.github]\nenabled = true\nhost = \"github.com\"\n[collectors.cursor]\nenabled = false\npath = \"~/cursor\"\n[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\napi_key_env = \"MY_KEY\"\n")?
+    let text = cfg.to_toml()
+    assert text.contains("timezone = \"Asia/Jakarta\"")
+    assert text.contains("[collectors.github]")
+    assert text.contains("enabled = true")
+    assert text.contains("host = \"github.com\"")
+    assert text.contains("path = \"~/cursor\"")
+    assert text.contains("provider = \"local\"")
+    assert text.contains("api_key_env = \"MY_KEY\"")
+    let back = recap.parse_toml(text)?
+    assert back == cfg
+}
