@@ -1,0 +1,73 @@
+namespace recap
+
+/// A normalized activity event stored in the `events` table.
+@derive(std.Json, Show, Default)
+pub struct Event {
+    pub id: str
+    pub source: str
+    pub kind: str
+    pub started_at: str
+    pub ended_at: Option<str>
+    pub project_id: Option<str>
+    pub title: Option<str>
+    pub payload_json: str
+    pub confidence: f64
+    pub created_at: str
+}
+
+/// Deterministic summary of one work session.
+@derive(std.Json, Show, Default)
+pub struct SessionSummary {
+    pub goal: str
+    pub outcome: str
+    pub project: str
+    pub files_touched: Vec<str>
+    pub commands_run: Vec<str>
+    pub open_questions: Vec<str>
+    pub blockers: Vec<str>
+    pub confidence: f64
+}
+
+@derive(std.Json, Show, Default)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub root_path: Option<str>
+    pub aliases: Vec<str>
+    pub created_at: str
+}
+
+@derive(std.Json, Show, Default)
+pub struct Session {
+    pub id: str
+    pub started_at: str
+    pub ended_at: str
+    pub project_id: Option<str>
+    pub summary: Option<SessionSummary>
+    pub created_at: str
+    pub event_ids: Vec<str>
+}
+
+@derive(std.Json, Show, Default)
+pub struct ReportBullet {
+    pub text: str
+    pub session_ids: Vec<str>
+    pub event_ids: Vec<str>
+}
+
+@derive(std.Json, Show, Default)
+pub struct ProjectReport {
+    pub project: str
+    pub completed: Vec<ReportBullet>
+    pub in_progress: Vec<ReportBullet>
+    pub loose_ends: Vec<ReportBullet>
+}
+
+@derive(std.Json, Show, Default)
+pub struct DailyReport {
+    pub date: str
+    pub timezone: str
+    pub generated_at: str
+    pub projects: Vec<ProjectReport>
+    pub markdown: str
+}

@@ -1,0 +1,43 @@
+namespace recap
+
+test "event round-trips through JSON with optional fields" {
+    let ev = recap.Event {
+        id: "opencode:abc:1",
+        source: "opencode",
+        kind: "prompt",
+        started_at: "2026-12-26T10:00:00Z",
+        ended_at: .Some("2026-12-26T10:01:00Z"),
+        project_id: .None,
+        title: .Some("Fix build"),
+        payload_json: "{\"text\":\"hello\"}",
+        confidence: 0.8,
+        created_at: "2026-12-26T10:01:01Z",
+    }
+    let json = std.json.encode(ev)
+    let back = std.json.decode<recap.Event>(json)?
+    assert back.id == ev.id
+    assert back.source == ev.source
+    assert back.ended_at == ev.ended_at
+    assert back.project_id == ev.project_id
+    assert back.title == ev.title
+    assert back.confidence == ev.confidence
+}
+
+test "session summary defaults are empty and zero confidence" {
+    let s = recap.SessionSummary { goal: "", outcome: "", project: "", files_touched: [], commands_run: [], open_questions: [], blockers: [], confidence: 0.0 }
+    assert s.goal == ""
+    assert s.files_touched.len() == 0
+    assert s.confidence == 0.0
+}
+
+test "report bullets encode session and event evidence ids" {
+    let b = recap.ReportBullet {
+        text: "Fixed the build",
+        session_ids: ["s1"],
+        event_ids: ["e1", "e2"],
+    }
+    let json = std.json.encode(b)
+    assert json.contains("\"text\":\"Fixed the build\"")
+    assert json.contains("\"session_ids\":[\"s1\"]")
+    assert json.contains("\"event_ids\":[\"e1\",\"e2\"]")
+}
