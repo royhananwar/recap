@@ -1,5 +1,14 @@
-/target
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/recap
 *.db
 *.db-wal
 *.db-shm
 .DS_Store
+/target
