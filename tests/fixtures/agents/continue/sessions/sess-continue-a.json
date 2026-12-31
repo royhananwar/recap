@@ -1,0 +1,81 @@
+{
+  "sessionId": "sess-continue-a",
+  "title": "Fix login bug",
+  "workspaceDirectory": "file:///Users/dev/my%20project",
+  "mode": "agent",
+  "chatModelTitle": "GPT-4o",
+  "history": [
+    {
+      "message": {
+        "role": "user",
+        "content": "Fix the login bug"
+      },
+      "contextItems": []
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Sure, I'll update the auth handler.",
+        "toolCalls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "edit_existing_file",
+              "arguments": "{\"filepath\":\"src/auth.ts\"}"
+            }
+          },
+          {
+            "id": "call_2",
+            "type": "function",
+            "function": {
+              "name": "run_terminal_command",
+              "arguments": "{\"command\":\"npm test\"}"
+            }
+          }
+        ]
+      },
+      "contextItems": [],
+      "toolCallStates": [
+        {
+          "toolCallId": "call_1",
+          "toolCall": {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "edit_existing_file",
+              "arguments": "{\"filepath\":\"src/auth.ts\"}"
+            }
+          },
+          "status": "done",
+          "parsedArgs": {
+            "filepath": "src/auth.ts"
+          },
+          "output": []
+        },
+        {
+          "toolCallId": "call_2",
+          "toolCall": {
+            "id": "call_2",
+            "type": "function",
+            "function": {
+              "name": "run_terminal_command",
+              "arguments": "{\"command\":\"npm test\"}"
+            }
+          },
+          "status": "done",
+          "parsedArgs": {
+            "command": "npm test"
+          },
+          "output": [
+            {
+              "name": "Terminal",
+              "description": "",
+              "content": "ok"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

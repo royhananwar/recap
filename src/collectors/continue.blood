@@ -1,0 +1,780 @@
+namespace recap
+
+// Continue collector (~/.continue/sessions/*.json + sessions.json index).
+//
+// A session file holds `{sessionId, title, workspaceDirectory, history[]}`.
+// Each history item wraps a ChatMessage (`role`, `content` string or parts,
+// assistant `toolCalls`, and item-level `toolCallStates`). Continue does not
+// stamp per-message times: the session's time comes from sessions.json
+// `dateCreated` (millisecond epoch string or RFC3339), else a session-level
+// timestamp field, else the file mtime; turns without an explicit timestamp
+// inherit that session time. Nothing is written back to the store.
+
+priv const CT_SOURCE: str = "continue"
+priv const CT_PROMPT_TITLE_MAX: u64 = 200
+priv const CT_ASSISTANT_TITLE_MAX: u64 = 280
+priv const CT_PATH_COMMAND_MAX: u64 = 120
+priv const CT_PAYLOAD_TEXT_MAX: u64 = 2000
+priv const CT_SESSION_TITLE_MAX: u64 = 160
+
+priv struct CtIndexEntry {
+    session_id: str
+    title: str
+    workspace: str
+    date_created: Option<std.time.Timestamp>
+}
+
+priv struct CtState {
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    now: str
+}
+
+priv struct CtCtx {
+    session_id: str
+    session_title: str
+    cwd: Option<str>
+    workspace_raw: str
+    file: str
+    message_index: u64
+    ts: std.time.Timestamp
+}
+
+/// Collect Continue sessions within `[req.start, req.end)`.
+pub fn collect_continue(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CollectorError } {
+    let root = ct_root(cfg)
+    if !ct_is_dir(root) {
+        tr.line(CT_SOURCE, "store not found ($root)")
+        return recap.empty_outcome()
+    }
+    let root_probe = try std.sys.Fs.list(root)
+    match root_probe {
+        .Ok(_) => ()
+        .Err(_) => {
+            tr.line(CT_SOURCE, "store not found ($root)")
+            return recap.empty_outcome()
+        }
+    }
+
+    let st = CtState {
+        events: Vec.new<Event>(),
+        seen: Set.new<str>(),
+        warnings: Vec.new<str>(),
+        now: recap.now_rfc3339(),
+    }
+
+    let index = ct_read_index(root)
+    let files = Vec.new<str>()
+    match root_probe {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind is .File && e.name.ends_with(".json") && e.name != "sessions.json" && e.name.len() > 5 {
+                    files.push(std.path.join(root, e.name))
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    ct_sort_strs(mut files)
+    if files.len() == 0 {
+        tr.line(CT_SOURCE, "no sessions found ($root)")
+        return recap.empty_outcome()
+    }
+
+    let parsed: u64 = 0
+    for path in files {
+        if ct_process_file(path, index, req, mut st) {
+            parsed += 1
+        }
+    }
+
+    ct_sort_events(mut st.events)
+    let cursor: Option<str> = if st.events.len() > 0 {
+        .Some(st.events[st.events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nfiles = files.len()
+    let nevents = st.events.len()
+    let msg = "$root: ${nfiles} session file(s), ${parsed} parsed, ${nevents} event(s) in window"
+    tr.line(CT_SOURCE, msg)
+    CollectOutcome {
+        events: st.events,
+        cursor: cursor,
+        warnings: st.warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Roots / paths / generic helpers
+// ---------------------------------------------------------------------------
+
+priv fn ct_root(cfg: AgentConfig) -> str needs { std.sys.Env } {
+    if cfg.path is .Some(p) { return recap.expand_tilde(p) }
+    if std.sys.Env.var("CONTINUE_GLOBAL_DIR") is .Some(dir) {
+        let trimmed = dir.trim()
+        if trimmed.len() > 0 {
+            return std.path.join(recap.expand_tilde(trimmed), "sessions")
+        }
+    }
+    std.path.join(recap.home_dir(), ".continue/sessions")
+}
+
+priv fn ct_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn ct_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn ct_file_stem(path: str) -> str {
+    let name = recap.basename(path)
+    if name.ends_with(".json") && name.len() > 5 {
+        return name[..name.len() - 5].clone()
+    }
+    name
+}
+
+priv fn ct_sort_strs(mut xs: Vec<str>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(xs[j - 1], xs[j]) is .Less | .Equal { break }
+            xs.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn ct_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            if std.text.cmp(events[j - 1].started_at, events[j].started_at) is .Less | .Equal { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn ct_field(v: view std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn ct_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn ct_nonempty_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = ct_str_opt(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn ct_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { b } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn ct_push_str(mut b: std.json.ObjectBuilder, key: str, value: str) {
+    b.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+priv fn ct_push_opt_str(mut b: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(s) {
+        ct_push_str(mut b, key, s)
+    } else {
+        b.push(key, std.json.Value.Null)
+    }
+}
+
+priv fn ct_push_u64(mut b: std.json.ObjectBuilder, key: str, value: u64) {
+    b.push(key, std.json.Value.from_u64(value))
+}
+
+priv fn ct_push_base(mut b: std.json.ObjectBuilder, ctx: CtCtx) {
+    ct_push_opt_str(mut b, "cwd", ctx.cwd)
+    ct_push_str(mut b, "file", ctx.file)
+    ct_push_u64(mut b, "message_index", ctx.message_index)
+    ct_push_str(mut b, "session_id", ctx.session_id)
+    ct_push_str(mut b, "session_title", ctx.session_title)
+    ct_push_str(mut b, "workspace_directory", ctx.workspace_raw)
+}
+
+priv fn ct_payload_text(ctx: CtCtx, text: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    ct_push_base(mut b, ctx)
+    ct_push_str(mut b, "text", text)
+    b.finish().encode()
+}
+
+priv fn ct_payload_tool_error(ctx: CtCtx, tool: str, tool_use_id: Option<str>, error: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    ct_push_base(mut b, ctx)
+    ct_push_str(mut b, "error", error)
+    ct_push_str(mut b, "tool", tool)
+    ct_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn ct_payload_file(ctx: CtCtx, tool: str, tool_use_id: Option<str>, file_path: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    ct_push_base(mut b, ctx)
+    ct_push_str(mut b, "file_path", file_path)
+    ct_push_str(mut b, "tool", tool)
+    ct_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn ct_payload_command(ctx: CtCtx, tool: str, tool_use_id: Option<str>, command: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    ct_push_base(mut b, ctx)
+    ct_push_str(mut b, "command", command)
+    ct_push_str(mut b, "tool", tool)
+    ct_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+priv fn ct_payload_tool_call(ctx: CtCtx, tool: str, tool_use_id: Option<str>, summary: str) -> str {
+    let b = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    ct_push_base(mut b, ctx)
+    ct_push_str(mut b, "summary", summary)
+    ct_push_str(mut b, "tool", tool)
+    ct_push_opt_str(mut b, "tool_use_id", tool_use_id)
+    b.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Dates / workspace URI decoding
+// ---------------------------------------------------------------------------
+
+priv fn ct_ms_to_ts(ms: i64) -> Option<std.time.Timestamp> {
+    if ms <= 0 || ms > 9_223_372_036_854i64 { return .None }
+    .Some(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn ct_parse_date_str(raw: str) -> Option<std.time.Timestamp> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    let first = s.byte(0)
+    if first >= '0' && first <= '9' && !s.contains("-") {
+        let n: i64 = 0
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c < '0' || c > '9' { return .None }
+            if n > 900_000_000_000i64 { return .None }
+            n = n * 10i64 + (c - '0').to_i64()
+        }
+        return ct_ms_to_ts(n)
+    }
+    recap.parse_rfc3339(s)
+}
+
+priv fn ct_parse_date_value(v: view std.json.Value) -> Option<std.time.Timestamp> {
+    if v.as_str() is .Some(s) { return ct_parse_date_str(s) }
+    if v.as_u64() is .Some(n) {
+        if n <= 9_223_372_036_854u64 { return ct_ms_to_ts(n.to_i64()) }
+    }
+    if v.as_i64() is .Some(i) { return ct_ms_to_ts(i) }
+    .None
+}
+
+priv fn ct_hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10i64 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10i64 }
+    else { -1i64 }
+}
+
+priv fn ct_decode_workspace(raw: str) -> str {
+    let s = raw.trim()
+    if !s.starts_with("file://") { return recap.own_text(s) }
+    let body = recap.own_text(s[7..])
+    if body.starts_with("localhost/") {
+        body = recap.own_text(body[9..])
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == '%' && i + 2 < body.len() {
+            let hi = ct_hex_val(body.byte(i + 1))
+            let lo = ct_hex_val(body.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let byte = (hi << 4) | lo
+                out.push_byte(byte.to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// sessions.json index
+// ---------------------------------------------------------------------------
+
+priv fn ct_read_index(root: str) -> Vec<CtIndexEntry> needs { std.sys.Fs } {
+    let out = Vec.new<CtIndexEntry>()
+    let path = std.path.join(root, "sessions.json")
+    if !ct_is_file(path) { return out }
+    let read_r = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_r else { return out }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text.trim())? }
+    let .Ok(value) = parsed else { return out }
+    if !value.is_array() { return out }
+    for i in 0..value.len() {
+        let item = value.at(i) ?? continue
+        if !item.is_object() { continue }
+        let .Some(sid) = ct_nonempty_str(item, "sessionId") else { continue }
+        let title = ct_str_opt(item, "title") ?? ""
+        let workspace = ct_str_opt(item, "workspaceDirectory") ?? ""
+        let date_created: Option<std.time.Timestamp> = if item.get_view("dateCreated") is .Some(dv) {
+            ct_parse_date_value(dv)
+        } else {
+            Option.None
+        }
+        out.push(CtIndexEntry {
+            session_id: sid
+            title: title
+            workspace: workspace
+            date_created: date_created
+        })
+    }
+    out
+}
+
+priv fn ct_entry_nonempty(s: str) -> Option<str> {
+    if s.trim().len() == 0 { return .None }
+    .Some(s.clone())
+}
+
+priv fn ct_index_find(index: Vec<CtIndexEntry>, session_id: str) -> Option<CtIndexEntry> {
+    for i in 0..index.len() {
+        if index[i].session_id == session_id {
+            return .Some(index[i].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Session files
+// ---------------------------------------------------------------------------
+
+priv fn ct_process_file(path: str, index: Vec<CtIndexEntry>, req: CollectRequest, mut st: CtState) -> bool needs { std.sys.Fs } {
+    let read_r = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_r else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("continue: failed to read session file $path")
+        }
+        return false
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text.trim())? }
+    let .Ok(value) = parsed else {
+        if st.warnings.len() < 20 {
+            st.warnings.push("continue: skipped malformed session file $path")
+        }
+        return false
+    }
+    if !value.is_object() { return false }
+
+    let session_id = ct_nonempty_str(value, "sessionId") ?? ct_file_stem(path)
+    let entry_opt = ct_index_find(index, session_id)
+    let entry = entry_opt ?? CtIndexEntry {
+        session_id: session_id.clone()
+        title: recap.own_text("")
+        workspace: recap.own_text("")
+        date_created: .None
+    }
+
+    let raw_title = ct_nonempty_str(value, "title") ?? ct_entry_nonempty(entry.title) ?? ""
+    let title = recap.clean_title(raw_title, CT_SESSION_TITLE_MAX)
+    let raw_ws = ct_nonempty_str(value, "workspaceDirectory") ?? ct_entry_nonempty(entry.workspace) ?? ""
+    let workspace = ct_decode_workspace(raw_ws)
+    let cwd: Option<str> = if workspace.trim().len() > 0 { .Some(workspace.clone()) } else { .None }
+
+    let base_ts_opt: Option<std.time.Timestamp> = if entry.date_created is .Some(_) {
+        entry.date_created
+    } else if value.get_view("dateCreated") is .Some(dv) {
+        ct_parse_date_value(dv)
+    } else if value.get_view("createdAt") is .Some(cv) {
+        ct_parse_date_value(cv)
+    } else if value.get_view("updatedAt") is .Some(uv) {
+        ct_parse_date_value(uv)
+    } else {
+        Option.None
+    }
+    let base_ts = match base_ts_opt {
+        .Some(t) => t,
+        .None => {
+            let meta_r = try std.sys.Fs.stat(path)
+            match meta_r {
+                .Ok(meta) => std.time.Timestamp { ns: meta.modified.ns }
+                .Err(_) => return false
+            }
+        }
+    }
+
+    let .Some(history) = ct_field(value, "history") else { return true }
+    if !history.is_array() { return true }
+    for idx in 0..history.len() {
+        let item = history.at(idx) ?? continue
+        if !item.is_object() { continue }
+        let .Some(message) = ct_field(item, "message") else { continue }
+        if !message.is_object() { continue }
+        let ts = if item.get_view("timestamp") is .Some(tv) {
+            ct_parse_date_value(tv) ?? base_ts
+        } else {
+            base_ts
+        }
+        if ts.ns < req.start.ns || ts.ns >= req.end.ns { continue }
+        let ctx = CtCtx {
+            session_id: session_id.clone()
+            session_title: title.clone()
+            cwd: cwd.clone()
+            workspace_raw: raw_ws.clone()
+            file: path.clone()
+            message_index: idx
+            ts: ts
+        }
+        ct_process_item(item, message, ctx, mut st)
+    }
+    true
+}
+
+priv fn ct_push_event(
+    mut st: CtState,
+    ctx: CtCtx,
+    block_idx: u64,
+    kind: str,
+    title: str,
+    payload_json: str,
+) {
+    let item_key = "h${ctx.message_index}"
+    let id_source = "${CT_SOURCE}|${ctx.session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let short = hash[..16].clone()
+    let id = "evt_$short"
+    if st.seen.contains(id) { return }
+    let _ = st.seen.insert(id.clone())
+    st.events.push(Event {
+        id: id
+        source: recap.own_text(CT_SOURCE)
+        kind: recap.own_text(kind)
+        started_at: recap.format_rfc3339(ctx.ts)
+        ended_at: .None
+        project_id: .None
+        title: .Some(title.clone())
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: st.now.clone()
+    })
+}
+
+priv fn ct_text_blocks(content: view std.json.Value) -> Vec<(u64, str)> {
+    let out = Vec.new<(u64, str)>()
+    if content.as_str() is .Some(s) {
+        if s.trim().len() > 0 { out.push((0u64, s.clone())) }
+        return out
+    }
+    if content.is_array() {
+        for i in 0..content.len() {
+            let item_opt = content.at_view(i)
+            if item_opt is .Some(part) {
+                if part.as_str() is .Some(s) {
+                    if s.trim().len() > 0 { out.push((i, s.clone())) }
+                } else if part.is_object() {
+                    if ct_str_opt(part, "type") is .Some(ptype) {
+                        if ptype == "text" {
+                            if ct_str_opt(part, "text") is .Some(t) {
+                                if t.trim().len() > 0 { out.push((i, t)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ct_block_count(content: view std.json.Value) -> u64 {
+    if content.is_array() { return content.len() }
+    if content.as_str() is .Some(_) { return 1 }
+    0
+}
+
+priv fn ct_first_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return recap.own_text(t) }
+    }
+    ""
+}
+
+priv fn ct_input_str(input: view std.json.Value, keys: [str]) -> Option<str> {
+    if !input.is_object() { return .None }
+    for key in keys {
+        if ct_nonempty_str(input, key) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn ct_parse_args_raw(raw: Option<str>) -> std.json.Value {
+    let .Some(s) = raw else { return std.json.Value.Null }
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { return std.json.Value.Null }
+    let parsed = try { std.json.Value.parse(trimmed)? }
+    match parsed {
+        .Ok(v) => v
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+priv fn ct_call_function(call: view std.json.Value) -> Option<view std.json.Value> {
+    if call.get_view("function") is .Some(fn_v) { .Some(fn_v) } else { .None }
+}
+
+priv fn ct_call_name(call: view std.json.Value) -> Option<str> {
+    if ct_call_function(call) is .Some(fn_v) {
+        if ct_nonempty_str(fn_v, "name") is .Some(n) { return .Some(n) }
+    }
+    if ct_nonempty_str(call, "name") is .Some(n2) { return .Some(n2) }
+    .None
+}
+
+priv fn ct_call_args(call: view std.json.Value) -> std.json.Value {
+    if ct_call_function(call) is .Some(fn_v) {
+        if ct_str_opt(fn_v, "arguments") is .Some(raw) { return ct_parse_args_raw(.Some(raw)) }
+    }
+    if call.get_view("input") is .Some(inp) { return inp.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn ct_emit_tool(
+    mut st: CtState,
+    ctx: CtCtx,
+    block_idx: u64,
+    name: str,
+    tool_use_id: Option<str>,
+    input: view std.json.Value,
+    status: str,
+    error_text: str,
+) {
+    let name_l = std.text.ascii_lower_str(name)
+    let is_error = status == "errored" || status == "error" || status == "failed"
+    if is_error {
+        let err_body = if error_text.trim().len() > 0 { error_text } else { recap.own_text("tool failed") }
+        let truncated = recap.truncate_chars(recap.redact_secrets(err_body), CT_PAYLOAD_TEXT_MAX)
+        let first = recap.clean_title(ct_first_line(truncated), CT_PATH_COMMAND_MAX)
+        let title = if first.len() == 0 { recap.clean_title("$name failed", CT_PATH_COMMAND_MAX) } else { first }
+        let payload_json = ct_payload_tool_error(ctx, name, tool_use_id, truncated)
+        ct_push_event(mut st, ctx, block_idx, "tool_error", title, payload_json)
+        return
+    }
+
+    let is_read = name_l == "read_file" || name_l == "read_file_range"
+        || name_l == "read_currently_open_file" || name_l == "view_file" || name_l == "read"
+    let is_write = name_l == "edit_existing_file" || name_l == "edit_file"
+        || name_l == "single_find_and_replace" || name_l == "multi_find_and_replace"
+        || name_l == "create_new_file" || name_l == "write_file" || name_l == "write"
+        || name_l == "edit" || name_l == "create_file" || name_l == "delete_file"
+        || name_l == "apply_patch"
+    let is_command = name_l == "run_terminal_command" || name_l == "bash"
+        || name_l == "shell" || name_l == "shell_command" || name_l == "terminal"
+        || name_l == "run_command"
+
+    if is_read {
+        let path = ct_input_str(input, ["filepath", "file_path", "path", "target_file", "filename"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), CT_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CT_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CT_PATH_COMMAND_MAX) } else { t }
+        let payload_json = ct_payload_file(ctx, name, tool_use_id, redacted)
+        ct_push_event(mut st, ctx, block_idx, "file_read", title, payload_json)
+        return
+    }
+    if is_write {
+        let path = ct_input_str(input, ["filepath", "file_path", "path", "target_file", "filename"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(path), CT_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CT_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CT_PATH_COMMAND_MAX) } else { t }
+        let payload_json = ct_payload_file(ctx, name, tool_use_id, redacted)
+        ct_push_event(mut st, ctx, block_idx, "file_write", title, payload_json)
+        return
+    }
+    if is_command {
+        let command = ct_input_str(input, ["command", "cmd"]) ?? ""
+        let redacted = recap.truncate_chars(recap.redact_secrets(command), CT_PAYLOAD_TEXT_MAX)
+        let t = recap.clean_title(redacted, CT_PATH_COMMAND_MAX)
+        let title = if t.len() == 0 { recap.clean_title(name, CT_PATH_COMMAND_MAX) } else { t }
+        let payload_json = ct_payload_command(ctx, name, tool_use_id, redacted)
+        ct_push_event(mut st, ctx, block_idx, "command", title, payload_json)
+        return
+    }
+
+    let serialized = input.to_owned().encode()
+    let redacted = recap.truncate_chars(recap.redact_secrets(serialized), CT_PAYLOAD_TEXT_MAX)
+    let summary = recap.clean_title(redacted, CT_PATH_COMMAND_MAX)
+    let title = if summary.len() == 0 || summary == "null" || summary == "{}" {
+        recap.clean_title(name, CT_PATH_COMMAND_MAX)
+    } else {
+        recap.clean_title("$name $summary", CT_PATH_COMMAND_MAX)
+    }
+    let payload_json = ct_payload_tool_call(ctx, name, tool_use_id, redacted)
+    ct_push_event(mut st, ctx, block_idx, "tool_call", title, payload_json)
+}
+
+priv fn ct_emit_prompt(text: str, block_idx: u64, ctx: CtCtx, mut st: CtState) {
+    let title = recap.clean_title(text, CT_PROMPT_TITLE_MAX)
+    let body = recap.truncate_chars(recap.redact_secrets(text), CT_PAYLOAD_TEXT_MAX)
+    let payload_json = ct_payload_text(ctx, body)
+    ct_push_event(mut st, ctx, block_idx, "prompt", title, payload_json)
+}
+
+priv fn ct_emit_assistant_text(text: str, block_idx: u64, ctx: CtCtx, mut st: CtState) {
+    let title = recap.clean_title(text, CT_ASSISTANT_TITLE_MAX)
+    if title.len() == 0 { return }
+    let body = recap.truncate_chars(recap.redact_secrets(text), CT_PAYLOAD_TEXT_MAX)
+    let payload_json = ct_payload_text(ctx, body)
+    ct_push_event(mut st, ctx, block_idx, "assistant_text", title, payload_json)
+}
+
+priv fn ct_output_error_text(output: view std.json.Value) -> str {
+    if output.is_array() {
+        let out = ""
+        for i in 0..output.len() {
+            if output.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if out.len() > 0 { out.push("\n") }
+                    out.push(s)
+                } else if item.is_object() {
+                    if ct_str_opt(item, "content") is .Some(c) {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(c)
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if output.as_str() is .Some(s) { return s.clone() }
+    output.to_owned().encode()
+}
+
+priv fn ct_process_item(item: std.json.Value, message: std.json.Value, ctx: CtCtx, mut st: CtState) {
+    let role = ct_str_opt(message, "role") ?? ""
+    let content = ct_field(message, "content") ?? std.json.Value.Null
+    let blocks = ct_text_blocks(content)
+    let tool_base = ct_block_count(content)
+
+    if role == "user" {
+        for pair in blocks {
+            ct_emit_prompt(pair.1, pair.0, ctx, mut st)
+        }
+        return
+    }
+    if role != "assistant" { return }
+
+    for pair in blocks {
+        ct_emit_assistant_text(pair.1, pair.0, ctx, mut st)
+    }
+
+    // Prefer item.toolCallStates (has status + output); fall back to message.toolCalls.
+    let emitted_tools: u64 = 0
+    if item.get_view("toolCallStates") is .Some(states) && states.is_array() && states.len() > 0 {
+        for i in 0..states.len() {
+            let state = states.at(i) ?? continue
+            if !state.is_object() { continue }
+            let call_opt = state.get_view("toolCall")
+            let name = if call_opt is .Some(call_v) {
+                ct_call_name(call_v) ?? "tool"
+            } else {
+                ct_nonempty_str(state, "toolName") ?? recap.own_text("tool")
+            }
+            let id_from_state = ct_nonempty_str(state, "toolCallId")
+            let id_from_call: Option<str> = if call_opt is .Some(cv) { ct_nonempty_str(cv, "id") } else { Option.None }
+            let tool_use_id: Option<str> = match id_from_state {
+                .Some(id) => .Some(id),
+                .None => id_from_call,
+            }
+            let input = if state.get_view("parsedArgs") is .Some(pa) && pa.is_object() {
+                pa.to_owned()
+            } else if call_opt is .Some(cv2) {
+                ct_call_args(cv2)
+            } else {
+                std.json.Value.Null
+            }
+            let status = ct_str_opt(state, "status") ?? ""
+            let error_text = if state.get_view("output") is .Some(outv) {
+                ct_output_error_text(outv)
+            } else {
+                recap.own_text("")
+            }
+            ct_emit_tool(mut st, ctx, tool_base + emitted_tools, name, tool_use_id, input, status, error_text)
+            emitted_tools += 1
+        }
+        return
+    }
+
+    if message.get_view("toolCalls") is .Some(calls) && calls.is_array() {
+        for i in 0..calls.len() {
+            let call = calls.at(i) ?? continue
+            if !call.is_object() { continue }
+            let name = ct_call_name(call) ?? "tool"
+            let tool_use_id = ct_nonempty_str(call, "id")
+            let input = ct_call_args(call)
+            ct_emit_tool(mut st, ctx, tool_base + emitted_tools, name, tool_use_id, input, recap.own_text(""), recap.own_text(""))
+            emitted_tools += 1
+        }
+    }
+}

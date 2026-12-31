@@ -1,0 +1,49 @@
+{
+  "sessionId": "sess-continue-b",
+  "title": "Doc tweak",
+  "workspaceDirectory": "",
+  "mode": "chat",
+  "history": [
+    {
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Use key sk-test1234567890abcdefghijklmnop to call the API"
+          }
+        ]
+      },
+      "contextItems": []
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Sorry, I cannot use that key."
+      },
+      "contextItems": [],
+      "toolCallStates": [
+        {
+          "toolCallId": "call_err",
+          "toolCall": {
+            "id": "call_err",
+            "type": "function",
+            "function": {
+              "name": "run_terminal_command",
+              "arguments": "{}"
+            }
+          },
+          "status": "errored",
+          "parsedArgs": {
+            "command": "curl api"
+          },
+          "output": [
+            {
+              "content": "permission denied for sk-test1234567890abcdefghijklmnop"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

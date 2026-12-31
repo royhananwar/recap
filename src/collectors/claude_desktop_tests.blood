@@ -1,0 +1,145 @@
+namespace recap
+
+priv fn cdt_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn cdt_window(start: str, end: str) -> CollectRequest {
+    let s = recap.parse_rfc3339(start) ?? std.time.Timestamp { ns: 0i64 }
+    let e = recap.parse_rfc3339(end) ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: s, end: e }
+}
+
+priv fn cdt_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn cdt_pstr(ev: Event, key: str) -> str {
+    let p = cdt_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn cdt_title_of(ev: Event) -> str {
+    if ev.title is .Some(t) { t.clone() } else { "" }
+}
+
+priv fn cdt_evt_id(source: str) -> str {
+    let h = recap.sha256_hex(source)
+    let short = h[..16].clone()
+    "evt_$short"
+}
+
+priv fn cdt_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+test "claude_desktop fixture parses prompts replies tools and window" {
+    provide { std.sys.Host } {
+        let root = "tests/fixtures/agents/claude_desktop"
+        let sid = "local_2e16f304-c88d-4261-97f0-8b5d6b277dc0"
+        let win = cdt_window("2026-03-04T00:00:00Z", "2026-03-05T00:00:00Z")
+        let out = recap.collect_claude_desktop(cdt_cfg(root), win, recap.Trace.off())?
+        assert out.events.len() == 6
+        assert out.warnings.len() == 0
+        assert out.cursor is .Some(c) && c == "2026-03-04T15:18:50Z"
+        for ev in out.events {
+            assert ev.source == "claude_desktop"
+            assert ev.ended_at is .None
+            assert ev.project_id is .None
+            assert ev.confidence == 0.0
+            assert ev.started_at.starts_with("2026-03-04T")
+            assert cdt_pstr(ev, "session_id") == sid
+            assert cdt_pstr(ev, "cwd") == "/Users/dev/project"
+            assert cdt_pstr(ev, "session_title") == "Analyze blue-chip stocks"
+            assert cdt_pstr(ev, "cli_session_id") == "fa47d3f5-2b37-4142-9ace-1c54fca7ac97"
+        }
+
+        assert out.events[0].kind == "prompt"
+        assert cdt_title_of(out.events[0]) == "I want you to analyze blue-chip stocks"
+        assert cdt_pstr(out.events[0], "text") == "I want you to analyze blue-chip stocks"
+        assert cdt_pstr(out.events[0], "uuid") == "ff878a07-7ed3-4f5d-8038-b147a43af2ce"
+        assert out.events[0].id == cdt_evt_id("claude_desktop|${sid}|ff878a07-7ed3-4f5d-8038-b147a43af2ce|0")
+
+        let texts = cdt_kind(out.events, "assistant_text")
+        assert texts.len() == 2
+        assert cdt_title_of(texts[0]) == "Let me inspect the project first."
+        assert cdt_pstr(texts[0], "text") == "Let me inspect the project first."
+        assert cdt_title_of(texts[1]) == "All done. Saved the analysis."
+
+        let reads = cdt_kind(out.events, "file_read")
+        assert reads.len() == 1
+        assert cdt_title_of(reads[0]) == "/Users/dev/project/README.md"
+        assert cdt_pstr(reads[0], "file_path") == "/Users/dev/project/README.md"
+        assert cdt_pstr(reads[0], "tool") == "Read"
+
+        let cmds = cdt_kind(out.events, "command")
+        assert cmds.len() == 1
+        assert cdt_title_of(cmds[0]) == "ls -la"
+        assert cdt_pstr(cmds[0], "command") == "ls -la"
+
+        let errs = cdt_kind(out.events, "tool_error")
+        assert errs.len() == 1
+        assert cdt_title_of(errs[0]) == "permission denied for token [REDACTED]"
+        assert cdt_pstr(errs[0], "error").contains("[REDACTED]")
+        assert !errs[0].payload_json.contains("sk-test1234567890abcdefghijklmnop")
+
+        // A different day only sees the other session.
+        let jan = cdt_window("2026-01-24T00:00:00Z", "2026-01-25T00:00:00Z")
+        let jan_out = recap.collect_claude_desktop(cdt_cfg(root), jan, recap.Trace.off())?
+        assert jan_out.events.len() == 1
+        assert cdt_pstr(jan_out.events[0], "session_id") == "local_d8772839-d2c2-4b49-9e50-15d3f6963f4c"
+        assert cdt_title_of(jan_out.events[0]) == "Read the PRD and do some deeper research"
+
+        let empty_day = cdt_window("2026-03-05T00:00:00Z", "2026-03-06T00:00:00Z")
+        let empty_out = recap.collect_claude_desktop(cdt_cfg(root), empty_day, recap.Trace.off())?
+        assert empty_out.events.len() == 0
+        assert empty_out.cursor is .None
+    }
+}
+
+test "claude_desktop missing store is a quiet skip" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cd-missing")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        let win = cdt_window("2026-03-04T00:00:00Z", "2026-03-05T00:00:00Z")
+        let out = recap.collect_claude_desktop(cdt_cfg(missing), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "claude_desktop: store not found ($missing)\n"
+    }
+}
+
+test "claude_desktop empty root reports no sessions" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("cd-empty")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let win = cdt_window("2026-03-04T00:00:00Z", "2026-03-05T00:00:00Z")
+        let out = recap.collect_claude_desktop(cdt_cfg(dir), win, recap.Trace.on())?
+        assert out.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "claude_desktop: no sessions found ($dir)\n"
+    }
+}
+
+test "claude_desktop trace reports counts and is off by default" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = "tests/fixtures/agents/claude_desktop"
+        let win = cdt_window("2026-03-04T00:00:00Z", "2026-03-05T00:00:00Z")
+        let off = recap.collect_claude_desktop(cdt_cfg(root), win, recap.Trace.off())?
+        assert off.events.len() == 6
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = recap.collect_claude_desktop(cdt_cfg(root), win, recap.Trace.on())?
+        assert out.events.len() == 6
+        let expected = "claude_desktop: ${root}: 2 session(s), 2 audit file(s), 6 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}

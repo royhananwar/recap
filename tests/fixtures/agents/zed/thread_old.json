@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "summary": "Old thread",
+  "updated_at": "2026-01-10T08:05:00Z",
+  "messages": [
+    {
+      "id": 1,
+      "role": "user",
+      "segments": [
+        {
+          "type": "text",
+          "text": "Old zed prompt"
+        }
+      ]
+    }
+  ]
+}

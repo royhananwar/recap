@@ -1,0 +1,21 @@
+{
+  "v": 7,
+  "id": "T-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+  "created": 1768032000000,
+  "title": "Old thread",
+  "messages": [
+    {
+      "role": "user",
+      "messageId": 0,
+      "meta": {
+        "sentAt": 1768032060000
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "old prompt"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+{
+  "version": "0.3.0",
+  "title": "Refactor parser",
+  "updated_at": "2026-01-15T10:05:00Z",
+  "detailed_summary": null,
+  "model": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-4-5"
+  },
+  "messages": [
+    {
+      "User": {
+        "id": "u1",
+        "content": [
+          {
+            "Text": "Refactor the parser"
+          }
+        ]
+      }
+    },
+    "Resume",
+    {
+      "Agent": {
+        "content": [
+          {
+            "Thinking": {
+              "text": "hmm",
+              "signature": null
+            }
+          },
+          {
+            "Text": "Sure, I'll run the tests."
+          },
+          {
+            "ToolUse": {
+              "id": "toolu_1",
+              "name": "terminal",
+              "raw_input": "{\"command\":\"cargo test\"}",
+              "input": {
+                "type": "json",
+                "value": {
+                  "command": "cargo test"
+                }
+              },
+              "is_input_complete": true
+            }
+          }
+        ],
+        "tool_results": {
+          "toolu_1": {
+            "tool_use_id": "toolu_1",
+            "tool_name": "terminal",
+            "is_error": false,
+            "content": [
+              {
+                "Text": "ok"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "User": {
+        "id": "u2",
+        "content": [
+          {
+            "Text": "Also update the README"
+          }
+        ]
+      }
+    },
+    {
+      "Agent": {
+        "content": [
+          {
+            "ToolUse": {
+              "id": "toolu_2",
+              "name": "edit_file",
+              "raw_input": "{\"path\":\"README.md\"}",
+              "input": {
+                "type": "json",
+                "value": {
+                  "path": "README.md"
+                }
+              },
+              "is_input_complete": true
+            }
+          }
+        ],
+        "tool_results": {
+          "toolu_2": {
+            "tool_use_id": "toolu_2",
+            "tool_name": "edit_file",
+            "is_error": true,
+            "content": [
+              {
+                "Text": "permission denied for token sk-test1234567890abcdefghijklmnop"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

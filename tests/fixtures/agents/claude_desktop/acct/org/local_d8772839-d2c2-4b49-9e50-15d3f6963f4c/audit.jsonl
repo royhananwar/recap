@@ -1,0 +1,1 @@
+{"type": "user", "uuid": "old-user-0001", "session_id": "d8772839-d2c2-4b49-9e50-15d3f6963f4c", "parent_tool_use_id": null, "_audit_timestamp": "2026-01-24T16:54:09.095Z", "message": {"role": "user", "content": "Read the PRD and do some deeper research"}}
