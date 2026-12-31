@@ -1,0 +1,1061 @@
+/// Generic OpenAI-compatible LLM client: provider model (OpenCode Go preset +
+/// local/openai-compatible generic endpoint), per-endpoint key store, model
+/// discovery, chat completions, and usage/cost formatting.
+namespace recap
+
+pub const OPENCODE_GO_DEFAULT_ENDPOINT: str = "https://opencode.ai/inference/go/openai/v1"
+pub const OPENCODE_GO_DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+pub const OPENCODE_GO_KEYCHAIN_SERVICE: str = "recap-opencode-go"
+pub const OPENCODE_GO_DEFAULT_ENV: str = "OPENCODE_API_KEY"
+pub const RECAP_LLM_API_KEY_ENV: str = "RECAP_LLM_API_KEY"
+pub const USER_AGENT: str = "recap/0.1.0"
+pub const KEYCHAIN_DISABLE_ENV: str = "RECAP_KEYCHAIN_DISABLE"
+pub const OPENCODE_GO_BASE_ENV: str = "RECAP_OPENCODE_GO_BASE"
+pub const LEGACY_KEY_FILE_NAME: str = "opencode-go.key"
+pub const LLM_KEYS_DIR_NAME: str = "llm-keys"
+
+@derive(Eq, Show)
+pub enum ApiError {
+    Transport { detail: str }
+    Http { status: u16, detail: str }
+    Decode { detail: str }
+    MissingContent { finish_reason: str }
+    MissingModelsList
+}
+
+pub struct LlmError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum KeySource {
+    Env { name: str }
+    Keychain { service: str }
+    KeyFile { path: str }
+}
+
+pub fn KeySource.label(source: KeySource) -> str {
+    match source {
+        .Env { name } => "env $name"
+        .Keychain { service } => "macOS Keychain (service $service)"
+        .KeyFile { path } => "key file $path"
+    }
+}
+
+@derive(Eq, Show)
+pub struct KeyInfo {
+    pub key: str
+    pub source: KeySource
+}
+
+@derive(Eq, Show)
+pub struct ProviderConfig {
+    pub provider: str
+    pub endpoint: str
+    pub model: str
+    pub is_go: bool
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub zdr: Option<bool>
+    pub training: Option<bool>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatMessageIn {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessageIn>
+    pub temperature: f64
+    pub max_tokens: u64
+    pub stream: bool
+    @std.Json(omit_empty)
+    pub reasoning_effort: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PortableChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessageIn>
+    pub max_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MaxCompletionChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessageIn>
+    pub max_completion_tokens: u64
+}
+
+@derive(Eq, Show)
+pub struct ChatUsage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: Option<u64>
+    pub cached_tokens: Option<u64>
+    pub reasoning_tokens: Option<u64>
+    pub cost_usd: Option<f64>
+    pub list_cost_usd: Option<f64>
+    pub allowance_usd: Option<f64>
+    pub billing_source: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ChatResult {
+    pub content: str
+    pub finish_reason: Option<str>
+    pub usage: Option<ChatUsage>
+}
+
+@derive(Eq, Show)
+pub struct ProcessResult {
+    pub status: std.sys.Exit
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint normalization
+// ---------------------------------------------------------------------------
+
+/// Full chat-completions URL for an endpoint: trims whitespace/slashes; keeps a
+/// trailing `/chat/completions`; otherwise appends it.
+pub fn normalize_endpoint(raw: str) -> str {
+    let t = raw.trim()
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with("/chat/completions") { t.clone() } else { "${t}/chat/completions" }
+}
+
+/// Base URL (no trailing `/chat/completions`, no trailing slash) for an endpoint.
+pub fn endpoint_base(raw: str) -> str {
+    let chat = normalize_endpoint(raw)
+    chat[0..chat.len() - "/chat/completions".len()].clone()
+}
+
+pub fn chat_url(raw: str) -> str {
+    normalize_endpoint(raw)
+}
+
+pub fn models_url(raw: str) -> str {
+    "${endpoint_base(raw)}/models"
+}
+
+/// Go root: base with a trailing `/openai/v1` stripped and no trailing slash.
+pub fn go_root(raw: str) -> str {
+    let t = endpoint_base(raw)
+    if t.ends_with("/openai/v1") { t[0..t.len() - "/openai/v1".len()].clone() } else { t }
+}
+
+pub fn usage_url(raw: str) -> str {
+    "${go_root(raw)}/v1/usage"
+}
+
+/// Base URL for OpenCode Go calls: `RECAP_OPENCODE_GO_BASE` override or default.
+pub fn opencode_go_base() -> str needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(OPENCODE_GO_BASE_ENV) else {
+        return OPENCODE_GO_DEFAULT_ENDPOINT.clone()
+    }
+    let t = v.trim()
+    if t.len() == 0 { OPENCODE_GO_DEFAULT_ENDPOINT.clone() } else { endpoint_base(t) }
+}
+
+/// Parse a hostname from an endpoint URL (lowercase, no scheme/userinfo/port/path).
+pub fn endpoint_host(raw: str) -> str {
+    let t = raw.trim()
+    let after_scheme = if t.contains("://") {
+        let idx = t.find("://") ?? 0
+        own_text(t[idx + 3..])
+    } else {
+        own_text(t)
+    }
+    let slash_idx = after_scheme.find("/") ?? after_scheme.len()
+    let authority = own_text(after_scheme[0..slash_idx])
+    let after_user = if authority.contains("@") {
+        let idx = authority.find("@") ?? 0
+        own_text(authority[idx + 1..])
+    } else {
+        authority
+    }
+    let host = if after_user.starts_with("[") {
+        let close = after_user.find("]") ?? after_user.len()
+        own_text(after_user[0..close + 1])
+    } else if after_user.contains(":") {
+        let idx = after_user.find(":") ?? after_user.len()
+        own_text(after_user[0..idx])
+    } else {
+        after_user
+    }
+    std.text.ascii_lower_str(host.trim())
+}
+
+pub fn endpoint_hash8(raw: str) -> str {
+    let digest = recap.sha256_hex(endpoint_base(raw))
+    digest[0..8].clone()
+}
+
+/// Filesystem slug for per-endpoint key files: `<sanitized-host>-<hash8>`.
+pub fn endpoint_slug(raw: str) -> str {
+    let host = endpoint_host(raw)
+    let clean = ""
+    let last_dash = false
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if ok {
+            std.text.push_char(mut clean, std.text.Char(c.to_u32()))
+            last_dash = false
+        } else if !last_dash && clean.len() > 0 {
+            clean.push("-")
+            last_dash = true
+        }
+    }
+    while clean.ends_with("-") { clean = clean[0..clean.len() - 1].clone() }
+    let prefix = if clean.len() == 0 { "endpoint" } else { clean }
+    "${prefix}-${endpoint_hash8(raw)}"
+}
+
+// ---------------------------------------------------------------------------
+// Provider resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve the provider from `[summarizer]` (preserving Rust legacy behavior).
+pub fn provider_from_config(cfg: Config) -> ProviderConfig needs { std.sys.Env } {
+    let raw_provider = cfg.summarizer.provider.trim()
+    let provider = std.text.ascii_lower_str(raw_provider)
+    let is_go = provider == "opencode-go"
+    let endpoint = if is_go {
+        opencode_go_base()
+    } else if cfg.summarizer.endpoint is .Some(e) && e.trim().len() > 0 {
+        endpoint_base(e)
+    } else {
+        ""
+    }
+    let model = if cfg.summarizer.model is .Some(m) && m.trim().len() > 0 {
+        m.trim().clone()
+    } else {
+        OPENCODE_GO_DEFAULT_MODEL.clone()
+    }
+    ProviderConfig { provider, endpoint, model, is_go }
+}
+
+pub fn provider_is_go(provider: ProviderConfig) -> bool {
+    provider.is_go
+}
+
+/// Whether the key store uses legacy OpenCode Go slots (env OPENCODE_API_KEY,
+/// Keychain `recap-opencode-go`, file `opencode-go.key`).
+pub fn key_is_legacy(provider: ProviderConfig) -> bool needs { std.sys.Env } {
+    if provider.is_go { return true }
+    let base = endpoint_base(provider.endpoint)
+    if base == endpoint_base(OPENCODE_GO_DEFAULT_ENDPOINT) { return true }
+    let override_base = endpoint_base(opencode_go_base())
+    base == override_base
+}
+
+pub fn provider_models_url(provider: ProviderConfig) -> str {
+    models_url(provider.endpoint)
+}
+
+pub fn provider_chat_url(provider: ProviderConfig) -> str {
+    chat_url(provider.endpoint)
+}
+
+// ---------------------------------------------------------------------------
+// Key store: env -> Keychain -> 0600 files
+// ---------------------------------------------------------------------------
+
+pub fn keychain_account() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("USER") {
+        .Some(u) => {
+            let t = u.trim()
+            if t.len() == 0 { "recap" } else { t.clone() }
+        }
+        .None => "recap"
+    }
+}
+
+pub fn keychain_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(KEYCHAIN_DISABLE_ENV) {
+        .Some(v) => v.trim() == "1"
+        .None => false
+    }
+}
+
+pub fn keychain_available() -> bool needs { std.sys.Env } {
+    std.os.macos() && !keychain_disabled()
+}
+
+pub fn keychain_service(provider: ProviderConfig) -> str needs { std.sys.Env } {
+    if key_is_legacy(provider) {
+        OPENCODE_GO_KEYCHAIN_SERVICE.clone()
+    } else {
+        "recap-llm-${endpoint_host(provider.endpoint)}-${endpoint_hash8(provider.endpoint)}"
+    }
+}
+
+pub fn legacy_key_file_path() -> str needs { std.sys.Env } {
+    std.path.join(recap.config_dir(), LEGACY_KEY_FILE_NAME)
+}
+
+pub fn endpoint_key_file_path(endpoint: str) -> str needs { std.sys.Env } {
+    std.path.join(recap.config_dir(), "${LLM_KEYS_DIR_NAME}/${endpoint_slug(endpoint)}.key")
+}
+
+pub fn key_file_path(provider: ProviderConfig) -> str needs { std.sys.Env } {
+    if key_is_legacy(provider) {
+        legacy_key_file_path()
+    } else {
+        endpoint_key_file_path(provider.endpoint)
+    }
+}
+
+pub fn run_captured(
+    program: str,
+    args: [str],
+    timeout_ms: u64,
+) -> Result<ProcessResult, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_ms > 0 {
+        std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if out.timed_out {
+        return .Err(std.sys.io(.TimedOut, program))
+    }
+    .Ok(ProcessResult {
+        status: out.status
+        stdout: out.stdout
+        stderr: out.stderr
+        timed_out: false
+        elapsed_ms: out.elapsed_ms
+    })
+}
+
+pub fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+/// `security find-generic-password -s <service> -a <account> -w`. Never logs stdout/key.
+pub fn keychain_lookup(service: str, account: str) -> Option<str> needs { std.sys.Process } {
+    let res = match run_captured(
+        "security",
+        ["find-generic-password", "-s", service.clone(), "-a", account.clone(), "-w"],
+        5_000,
+    ) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    if !exit_ok(res.status) { return .None }
+    let key = res.stdout.trim()
+    if key.is_empty() { .None } else { .Some(key.clone()) }
+}
+
+pub fn keychain_store(service: str, account: str, key: str) -> bool needs { std.sys.Process } {
+    let res = match run_captured(
+        "security",
+        [
+            "add-generic-password", "-U", "-s", service.clone(), "-a", account.clone(),
+            "-w", key.clone(),
+        ],
+        5_000,
+    ) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    exit_ok(res.status)
+}
+
+pub fn keychain_delete(service: str, account: str) -> bool needs { std.sys.Process } {
+    let res = match run_captured(
+        "security",
+        ["delete-generic-password", "-s", service.clone(), "-a", account.clone()],
+        5_000,
+    ) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    exit_ok(res.status)
+}
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    let t = v.trim()
+    if t.len() == 0 { .None } else { .Some(t.clone()) }
+}
+
+/// Resolve API key for the configured provider: `RECAP_LLM_API_KEY`, then
+/// `api_key_env` / legacy `OPENCODE_API_KEY`, then Keychain, then 0600 file.
+pub fn resolve_api_key(cfg: Config) -> Option<KeyInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let provider = provider_from_config(cfg)
+    if env_nonempty(RECAP_LLM_API_KEY_ENV) is .Some(k) {
+        return .Some(KeyInfo { key: k, source: KeySource.Env { name: RECAP_LLM_API_KEY_ENV.clone() } })
+    }
+    if cfg.summarizer.api_key_env is .Some(name) {
+        let n = name.trim()
+        if n.len() > 0 {
+            if env_nonempty(n) is .Some(k) {
+                return .Some(KeyInfo { key: k, source: KeySource.Env { name: n.clone() } })
+            }
+        }
+    }
+    if key_is_legacy(provider) {
+        if env_nonempty(OPENCODE_GO_DEFAULT_ENV) is .Some(k) {
+            return .Some(KeyInfo { key: k, source: KeySource.Env { name: OPENCODE_GO_DEFAULT_ENV.clone() } })
+        }
+    }
+    if keychain_available() {
+        let service = keychain_service(provider)
+        if keychain_lookup(service, keychain_account()) is .Some(k) {
+            return .Some(KeyInfo { key: k, source: KeySource.Keychain { service } })
+        }
+    }
+    let path = key_file_path(provider)
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if exists {
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        let key = text.trim()
+        if key.len() > 0 {
+            return .Some(KeyInfo { key: key.clone(), source: KeySource.KeyFile { path } })
+        }
+    }
+    .None
+}
+
+priv fn llm_chmod_path(path: str, mode: str) -> bool needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(std.sys.argv_command(["chmod", mode.clone(), path.clone()])) catch { _ => return false }
+    exit_ok(out.status)
+}
+
+/// Store an API key for the provider: Keychain when available, else 0600 file.
+pub fn store_api_key(provider: ProviderConfig, key: str) -> KeySource needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LlmError } {
+    let trimmed = key.trim()
+    if trimmed.len() == 0 { fail LlmError { message: "API key must not be empty" } }
+    if keychain_available() {
+        let service = keychain_service(provider)
+        if keychain_store(service.clone(), keychain_account(), trimmed) {
+            return KeySource.Keychain { service }
+        }
+    }
+    let path = key_file_path(provider)
+    let .Ok(parent) = try std.path.parent(path) else {
+        fail LlmError { message: "failed to resolve key file directory" }
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail LlmError { message: "failed to create key directory: $e" }
+    }
+    std.sys.write_text(path, trimmed) catch {
+        e => fail LlmError { message: "failed to write key file $path: $e" }
+    }
+    if !llm_chmod_path(path, "600") {
+        fail LlmError { message: "failed to set permissions on key file $path" }
+    }
+    KeySource.KeyFile { path }
+}
+
+/// Delete the stored key (Keychain when available + key file). Returns whether anything was removed.
+pub fn delete_api_key(provider: ProviderConfig) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LlmError } {
+    let removed = false
+    if keychain_available() {
+        let service = keychain_service(provider)
+        if keychain_delete(service, keychain_account()) { removed = true }
+    }
+    let path = key_file_path(provider)
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if exists {
+        let out = std.sys.Process.run_status(std.sys.argv_command(["rm", "-f", path.clone()])) catch {
+            _ => fail LlmError { message: "failed to remove key file $path" }
+        }
+        if !exit_ok(out.status) { fail LlmError { message: "failed to remove key file $path" } }
+        removed = true
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// HTTP request building / execution
+// ---------------------------------------------------------------------------
+
+/// Connect 5s / headers 30s / total 30s / idle 30s.
+pub fn api_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5_000
+        headers_ms: 30_000
+        total_ms: 30_000
+        idle_ms: 30_000
+    }
+}
+
+pub fn local_mock_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+pub fn daily_session_id() -> str needs { std.sys.Clock } {
+    let day = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
+    let digest = recap.sha256_hex("recap|$day")
+    "ses_recap_${digest[0..16]}"
+}
+
+pub fn build_models_request(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+    session_id: str,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.get(models_url(provider.endpoint))
+        .with_timeout(api_timeout())
+        .with_max_response_bytes(2 * 1024 * 1024)
+        .with_header("User-Agent", USER_AGENT)?
+    let r2 = if provider.is_go && session_id.len() > 0 {
+        r.with_header("x-opencode-session", session_id)?
+    } else {
+        r
+    }
+    match api_key {
+        .Some(key) => r2.with_bearer(key)?
+        .None => r2
+    }
+}
+
+pub fn build_chat_request(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+    session_id: str,
+    body: str,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(chat_url(provider.endpoint))
+        .with_timeout(api_timeout())
+        .with_max_response_bytes(2 * 1024 * 1024)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Content-Type", "application/json")?
+        .with_json_body(body)
+    let r2 = if provider.is_go && session_id.len() > 0 {
+        r.with_header("x-opencode-session", session_id)?
+    } else {
+        r
+    }
+    match api_key {
+        .Some(key) => r2.with_bearer(key)?
+        .None => r2
+    }
+}
+
+pub fn map_client_error(move err: http.ClientError) -> ApiError {
+    match move err {
+        .Request { kind, .. } => match kind {
+            .Timeout { phase } => ApiError.Transport { detail: "timeout ($phase)" }
+            .Tls { kind, detail } => ApiError.Transport { detail: "tls ($kind): $detail" }
+            .Dns { host, detail } => ApiError.Transport { detail: "dns $host: $detail" }
+            .Connect { detail } => ApiError.Transport { detail: "connect: $detail" }
+            .Insecure => ApiError.Transport { detail: "cleartext http is disabled" }
+            .PrivateAddress { host, .. } => ApiError.Transport { detail: "private address for $host" }
+            .Cancelled => ApiError.Transport { detail: "cancelled" }
+            .InvalidUrl { detail } => ApiError.Transport { detail: "invalid url: $detail" }
+            .InvalidHeader { .. } => ApiError.Transport { detail: "invalid header" }
+            .Transport { detail } => ApiError.Transport { detail }
+            _ => ApiError.Transport { detail: "request failed" }
+        },
+        .Response { status, kind, .. } => ApiError.Http { status, detail: "$kind" }
+    }
+}
+
+priv fn extract_error_message(body: str) -> str {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => return recap.one_line(recap.redact_secrets(body.trim()))
+    }
+    if root.get_view("error") is .Some(err) {
+        if err.is_object() {
+            if err.get_view("message") is .Some(msg) && msg.as_str() is .Some(s) {
+                let t = s.trim()
+                if t.len() > 0 { return recap.one_line(recap.redact_secrets(t)) }
+            }
+        }
+        if err.as_str() is .Some(s) {
+            let t = s.trim()
+            if t.len() > 0 { return recap.one_line(recap.redact_secrets(t)) }
+        }
+    }
+    if root.get_view("message") is .Some(msg) && msg.as_str() is .Some(s) {
+        let t = s.trim()
+        if t.len() > 0 { return recap.one_line(recap.redact_secrets(t)) }
+    }
+    recap.one_line(recap.redact_secrets(body.trim()))
+}
+
+pub fn clean_error_detail(body: str) -> str {
+    let cleaned = extract_error_message(body)
+    recap.truncate_chars(cleaned, 200)
+}
+
+pub fn execute_text(move req: http.ClientRequest) -> Result<str, ApiError> needs { http.Client } {
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(map_client_error(move e))
+    }
+    let status = resp.status
+    let text = match try resp.text() {
+        .Ok(t) => t
+        .Err(e) => return .Err(map_client_error(move e))
+    }
+    if status >= 200 && status < 300 {
+        .Ok(text)
+    } else {
+        .Err(ApiError.Http { status, detail: clean_error_detail(text) })
+    }
+}
+
+pub fn api_error_message(err: ApiError, endpoint: str) -> str {
+    match err {
+        .Transport { detail } => "request failed: $detail"
+        .Http { status, detail } => {
+            let host = endpoint_host(endpoint)
+            if status == 401 || status == 403 {
+                "invalid API key for $host (HTTP $status: $detail)"
+            } else if status == 404 {
+                "wrong endpoint path for $host (HTTP $status: $detail)"
+            } else {
+                "HTTP $status: $detail"
+            }
+        }
+        .Decode { detail } => "invalid response: $detail"
+        .MissingContent { finish_reason } => {
+            if finish_reason.len() > 0 && finish_reason != "stop" {
+                "response missing choices[0].message.content (finish_reason=$finish_reason)"
+            } else {
+                "response missing choices[0].message.content"
+            }
+        }
+        .MissingModelsList => "models response missing data list"
+    }
+}
+
+pub fn api_error_is_auth(err: ApiError) -> bool {
+    match err {
+        .Http { status, .. } => status == 401 || status == 403
+        _ => false
+    }
+}
+
+pub fn api_error_is_not_found(err: ApiError) -> bool {
+    match err {
+        .Http { status, .. } => status == 404
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model discovery
+// ---------------------------------------------------------------------------
+
+priv fn parse_model_array(arr: view std.json.Value, require_id: bool) -> Vec<ModelInfo> {
+    let out = Vec.new<ModelInfo>()
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let id_opt: Option<str> = if item.get_view("id") is .Some(v) && v.as_str() is .Some(s) {
+            let t = s.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        } else {
+            .None
+        }
+        let id = if id_opt is .Some(x) {
+            x
+        } else if !require_id && item.get_view("name") is .Some(v) && v.as_str() is .Some(s) {
+            let t = s.trim()
+            if t.len() > 0 { t.clone() } else { continue }
+        } else {
+            continue
+        }
+        let name = if item.get_view("name") is .Some(v) && v.as_str() is .Some(s) && s.trim().len() > 0 {
+            s.trim().clone()
+        } else {
+            id.clone()
+        }
+        let kind = if item.get_view("type") is .Some(v) && v.as_str() is .Some(s) {
+            s.clone()
+        } else {
+            ""
+        }
+        let zdr: Option<bool> = .None
+        let training: Option<bool> = .None
+        if item.get_view("go") is .Some(go) && go.is_object() {
+            if go.get_view("zdr") is .Some(v) && v.as_bool() is .Some(b) { zdr = .Some(b) }
+            if go.get_view("training") is .Some(v) && v.as_bool() is .Some(b) { training = .Some(b) }
+        }
+        out.push(ModelInfo { id, name, kind, zdr, training })
+    }
+    out
+}
+
+pub fn parse_models(text: str) -> Result<Vec<ModelInfo>, ApiError> {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
+    }
+    if root.get_view("data") is .Some(data) {
+        if !data.is_array() { return .Err(ApiError.MissingModelsList) }
+        return .Ok(parse_model_array(data, true))
+    }
+    if root.get_view("models") is .Some(models) {
+        if !models.is_array() { return .Err(ApiError.MissingModelsList) }
+        return .Ok(parse_model_array(models, false))
+    }
+    .Err(ApiError.MissingModelsList)
+}
+
+pub fn fetch_models(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+) -> Result<Vec<ModelInfo>, ApiError> needs { http.Client, std.sys.Clock } {
+    let session_id = if provider.is_go { daily_session_id() } else { "" }
+    let req = match try build_models_request(provider, api_key, session_id) {
+        .Ok(r) => r
+        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+    }
+    let text = execute_text(req)?
+    parse_models(text)
+}
+
+// ---------------------------------------------------------------------------
+// Chat completions
+// ---------------------------------------------------------------------------
+
+priv fn value_u64(v: Option<view std.json.Value>) -> Option<u64> {
+    let .Some(x) = v else { return .None }
+    if x.as_u64() is .Some(n) { return .Some(n) }
+    let .Some(f) = x.as_f64() else { return .None }
+    if std.f64.is_finite(f) && f >= 0.0 {
+        .Some(std.f64.round(f).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn value_f64(v: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    let .Some(f) = x.as_f64() else { return .None }
+    if std.f64.is_finite(f) { .Some(f) } else { .None }
+}
+
+priv fn value_str(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn nested_u64(usage: view std.json.Value, outer: str, inner: str) -> Option<u64> {
+    let .Some(obj) = usage.get_view(outer) else { return .None }
+    value_u64(obj.get_view(inner))
+}
+
+priv fn nested_f64(usage: view std.json.Value, outer: str, inner: str) -> Option<f64> {
+    let .Some(obj) = usage.get_view(outer) else { return .None }
+    value_f64(obj.get_view(inner))
+}
+
+priv fn nested_str(usage: view std.json.Value, outer: str, inner: str) -> Option<str> {
+    let .Some(obj) = usage.get_view(outer) else { return .None }
+    value_str(obj.get_view(inner))
+}
+
+priv fn parse_usage_from_root(root: view std.json.Value) -> Option<ChatUsage> {
+    let .Some(usage) = root.get_view("usage") else { return .None }
+    if !usage.is_object() { return .None }
+    let prompt = value_u64(usage.get_view("prompt_tokens"))
+    let completion = value_u64(usage.get_view("completion_tokens"))
+    if prompt.is_none() && completion.is_none() { return .None }
+    .Some(ChatUsage {
+        prompt_tokens: prompt ?? 0
+        completion_tokens: completion ?? 0
+        total_tokens: value_u64(usage.get_view("total_tokens"))
+        cached_tokens: nested_u64(usage, "prompt_tokens_details", "cached_tokens")
+        reasoning_tokens: nested_u64(usage, "completion_tokens_details", "reasoning_tokens")
+        cost_usd: value_f64(usage.get_view("cost"))
+        list_cost_usd: nested_f64(usage, "opencode", "list_cost")
+        allowance_usd: nested_f64(usage, "opencode", "allowance")
+        billing_source: nested_str(usage, "opencode", "billing_source")
+    })
+}
+
+/// Parse usage from a Chat Completions response body (integer or float tokens,
+/// cached/reasoning details, cost + Go `opencode.{list_cost,allowance,billing_source}`).
+pub fn parse_chat_usage(text: str) -> Result<Option<ChatUsage>, ApiError> {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
+    }
+    .Ok(parse_usage_from_root(root))
+}
+
+priv fn content_from_value(content: view std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.trim().clone() }
+    let out = ""
+    if content.is_array() {
+        for i in 0..content.len() {
+            let .Some(part) = content.at_view(i) else { continue }
+            if part.as_str() is .Some(s) {
+                out.push(s)
+            } else if part.is_object() && part.get_view("text") is .Some(tv) && tv.as_str() is .Some(ts) {
+                out.push(ts)
+            }
+        }
+    }
+    out.trim().clone()
+}
+
+pub fn parse_chat_response(text: str) -> Result<ChatResult, ApiError> {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
+    }
+    let .Some(choices) = root.get_view("choices") else {
+        return .Err(ApiError.MissingContent { finish_reason: "" })
+    }
+    if !choices.is_array() || choices.len() == 0 {
+        return .Err(ApiError.MissingContent { finish_reason: "" })
+    }
+    let .Some(choice) = choices.at_view(0) else {
+        return .Err(ApiError.MissingContent { finish_reason: "" })
+    }
+    let finish: Option<str> = if choice.get_view("finish_reason") is .Some(v) && v.as_str() is .Some(s) {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+    let content: str = if choice.get_view("message") is .Some(msg) && msg.get_view("content") is .Some(cv) {
+        content_from_value(cv)
+    } else {
+        ""
+    }
+    if content.len() == 0 {
+        let fr = finish ?? ""
+        return .Err(ApiError.MissingContent { finish_reason: fr.clone() })
+    }
+    .Ok(ChatResult { content, finish_reason: finish, usage: parse_usage_from_root(root) })
+}
+
+pub fn fmt_thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// One-line human summary of call usage matching Rust `format_token_usage`.
+pub fn format_token_usage(u: ChatUsage) -> str {
+    let out = "${fmt_thousands(u.prompt_tokens)} in · ${fmt_thousands(u.completion_tokens)} out"
+    let cached = u.cached_tokens ?? 0
+    let reasoning = u.reasoning_tokens ?? 0
+    if cached > 0 || reasoning > 0 {
+        out.push(" (cached ${fmt_thousands(cached)}, reasoning ${fmt_thousands(reasoning)})")
+    }
+    if u.cost_usd is .Some(cost) {
+        out.push(" · cost $")
+        out.push(std.text.fmt_f64_fixed(cost, 6))
+    }
+    if u.allowance_usd is .Some(allowance) {
+        out.push(" · Go allowance $")
+        out.push(std.text.fmt_f64_fixed(allowance, 6))
+    }
+    if u.list_cost_usd is .Some(list) {
+        let dup = match u.allowance_usd {
+            .Some(a) => {
+                let d = a - list
+                let ad = if d < 0.0 { -d } else { d }
+                ad <= 1e-9
+            }
+            .None => false
+        }
+        if !dup {
+            out.push(" · list $")
+            out.push(std.text.fmt_f64_fixed(list, 6))
+        }
+    }
+    if u.billing_source is .Some(src) {
+        out.push(" · billing $src")
+    }
+    out
+}
+
+pub fn build_chat_body(
+    provider: ProviderConfig,
+    messages: Vec<ChatMessageIn>,
+    max_tokens: u64,
+    reasoning_effort: Option<str>,
+) -> str {
+    if provider.is_go {
+        let req = ChatRequest {
+            model: provider.model.clone()
+            messages: messages.clone()
+            temperature: 0.2
+            max_tokens
+            stream: false
+            reasoning_effort: reasoning_effort.clone()
+        }
+        std.json.encode(req)
+    } else {
+        let req = PortableChatRequest {
+            model: provider.model.clone()
+            messages: messages.clone()
+            max_tokens
+        }
+        std.json.encode(req)
+    }
+}
+
+pub fn build_max_completion_body(
+    provider: ProviderConfig,
+    messages: Vec<ChatMessageIn>,
+    max_tokens: u64,
+) -> str {
+    let req = MaxCompletionChatRequest {
+        model: provider.model.clone()
+        messages: messages.clone()
+        max_completion_tokens: max_tokens
+    }
+    std.json.encode(req)
+}
+
+pub fn chat(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+    messages: Vec<ChatMessageIn>,
+    max_tokens: u64,
+) -> Result<ChatResult, ApiError> needs { http.Client, std.sys.Clock } {
+    let session_id = if provider.is_go { daily_session_id() } else { "" }
+    let effort: Option<str> = if provider.is_go { .Some("none") } else { .None }
+    let body = build_chat_body(provider, messages.clone(), max_tokens, effort)
+    let req = match try build_chat_request(provider, api_key, session_id.clone(), body) {
+        .Ok(r) => r
+        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+    }
+    let first = execute_text(req)
+    let text = match first {
+        .Ok(t) => t
+        .Err(e) => {
+            let status = match e { .Http { status, .. } => status, _ => 0 }
+            let detail = match e { .Http { detail, .. } => detail.clone(), _ => "" }
+            let lower = std.text.ascii_lower_str(detail)
+            if status == 400 && lower.contains("max_tokens") {
+                let body2 = build_max_completion_body(provider, messages.clone(), max_tokens)
+                let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
+                    .Ok(r) => r
+                    .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+                }
+                execute_text(req2)?
+            } else if status == 400 && provider.is_go && lower.contains("reasoning") {
+                let body2 = build_chat_body(provider, messages.clone(), max_tokens, .None)
+                let req2 = match try build_chat_request(provider, api_key, session_id.clone(), body2) {
+                    .Ok(r) => r
+                    .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+                }
+                execute_text(req2)?
+            } else {
+                return .Err(e)
+            }
+        }
+    }
+    parse_chat_response(text)
+}
+
+pub fn chat_once(
+    provider: ProviderConfig,
+    api_key: Option<str>,
+    prompt: str,
+    max_tokens: u64,
+) -> Result<ChatResult, ApiError> needs { http.Client, std.sys.Clock } {
+    let msgs = Vec.new<ChatMessageIn>()
+    msgs.push(ChatMessageIn { role: "user", content: prompt.clone() })
+    chat(provider, api_key, msgs, max_tokens)
+}
+
+// ---------------------------------------------------------------------------
+// Usage endpoint (OpenCode Go status)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct UsageMeter {
+    pub status: str
+    pub percent: u64
+    pub resets_at: str
+}
+
+@derive(Eq, Show)
+pub struct UsageInfo {
+    pub rolling: UsageMeter
+    pub weekly: UsageMeter
+    pub monthly: UsageMeter
+}
+
+priv fn parse_meter(v: view std.json.Value) -> Option<UsageMeter> {
+    if !v.is_object() { return .None }
+    let status = if v.get_view("status") is .Some(sv) && sv.as_str() is .Some(s) { s.clone() } else { "" }
+    let percent: u64 = if v.get_view("percent") is .Some(pv) && pv.as_f64() is .Some(f) && std.f64.is_finite(f) && f >= 0.0 {
+        std.f64.round(f).to_u64()
+    } else { 0 }
+    let resets_at = if v.get_view("resetsAt") is .Some(rv) && rv.as_str() is .Some(s) { s.clone() } else { "" }
+    .Some(UsageMeter { status, percent, resets_at })
+}
+
+pub fn fetch_usage(base: str, api_key: str) -> Result<UsageInfo, ApiError> needs { http.Client } {
+    let base_req = match try http.ClientRequest.get(usage_url(base))
+        .with_timeout(api_timeout())
+        .with_max_response_bytes(2 * 1024 * 1024)
+        .with_header("User-Agent", USER_AGENT) {
+        .Ok(r) => r
+        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+    }
+    let r = match try base_req.with_bearer(api_key) {
+        .Ok(r) => r
+        .Err(_) => return .Err(ApiError.Transport { detail: "invalid request header" })
+    }
+    let text = execute_text(r)?
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(b) => return .Err(ApiError.Decode { detail: std.json.Bad.format(b) })
+    }
+    let .Some(usage) = root.get_view("usage") else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(rolling_v) = usage.get_view("rolling") else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(weekly_v) = usage.get_view("weekly") else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(monthly_v) = usage.get_view("monthly") else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(rolling) = parse_meter(rolling_v) else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(weekly) = parse_meter(weekly_v) else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    let .Some(monthly) = parse_meter(monthly_v) else {
+        return .Err(ApiError.Decode { detail: "usage response missing rolling/weekly/monthly" })
+    }
+    .Ok(UsageInfo { rolling, weekly, monthly })
+}

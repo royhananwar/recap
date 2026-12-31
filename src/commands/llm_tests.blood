@@ -1,0 +1,892 @@
+namespace recap
+
+// ---------------------------------------------------------------------------
+// Loopback mock server (same pattern as spikes/spike_http.blood)
+// ---------------------------------------------------------------------------
+
+pub const CMD_MOCK_KEY: str = "test-key"
+
+pub fn cmd_http_response_json(status: u16, body: str) -> str {
+    let reason = if status == 200 { "OK" } else { "Error" }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn cmd_find_head_end(s: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), "\r\n\r\n")
+}
+
+priv fn cmd_header_value(request: str, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    let lower = std.text.ascii_lower_str(request)
+    for line in lower.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("${want}:") {
+            let rest = line[want.len() + 1..].trim()
+            if !rest.is_empty() { return .Some(rest.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cmd_content_length(request: str) -> u64 {
+    let head = match cmd_find_head_end(request) {
+        .Some(i) => request[0..i]
+        .None => request
+    }
+    for line in head.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let rest = line[15..].trim()
+            return std.num.parse_u64(rest) ?? 0
+        }
+    }
+    0
+}
+
+priv fn cmd_read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let .Some(head_end) = cmd_find_head_end(text) else {
+            if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+            continue
+        }
+        let need = head_end + 4 + cmd_content_length(text)
+        if text.len() >= need { return text }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "<mock>") }
+    }
+}
+
+priv fn cmd_parse_body(body: str) -> Option<std.json.Value> {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    .Some(root)
+}
+
+priv fn cmd_body_has(root: view std.json.Value, key: str) -> bool {
+    root.get_view(key) is .Some(_)
+}
+
+priv fn cmd_body_str(root: view std.json.Value, key: str) -> str {
+    if root.get_view(key) is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn cmd_body_u64(root: view std.json.Value, key: str) -> Option<u64> {
+    if root.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn cmd_auth_ok(request: str) -> bool {
+    cmd_header_value(request, "authorization") == .Some("bearer ${CMD_MOCK_KEY}")
+}
+
+priv fn cmd_ua_ok(request: str) -> bool {
+    cmd_header_value(request, "user-agent") == .Some("recap/0.1.0")
+}
+
+priv fn cmd_session_ok(request: str) -> bool {
+    match cmd_header_value(request, "x-opencode-session") {
+        .Some(v) => v.starts_with("ses_recap_") && v.len() > "ses_recap_".len()
+        .None => false
+    }
+}
+
+pub fn cmd_mock_response_for(mode: str, index: u64, request: str) -> str {
+    let .Some(head_end) = cmd_find_head_end(request) else {
+        return cmd_http_response_json(400, r#"{"error":{"message":"incomplete request"}}"#)
+    }
+    let head = request[0..head_end]
+    let body = request[head_end + 4..]
+    let lines = head.lines()
+    if lines.is_empty() { return cmd_http_response_json(400, r#"{"error":{"message":"empty request"}}"#) }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return cmd_http_response_json(400, r#"{"error":{"message":"bad request line"}}"#) }
+    let method = parts[0]
+    let path = parts[1]
+    if !cmd_ua_ok(request) {
+        return cmd_http_response_json(400, r#"{"error":{"message":"missing user-agent"}}"#)
+    }
+    if mode == "connect_401" {
+        if method == "GET" && path.ends_with("/models") {
+            return cmd_http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)
+        }
+        return cmd_http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+    }
+    if !cmd_auth_ok(request) {
+        return cmd_http_response_json(401, r#"{"error":{"message":"missing or wrong authorization"}}"#)
+    }
+    if method == "GET" && path.ends_with("/models") {
+        if mode == "connect_multi" || mode == "connect_picker_skip" {
+            return cmd_http_response_json(200, r#"{"object":"list","data":[{"id":"alpha","type":"chat"},{"id":"beta","type":"chat"}]}"#)
+        }
+        if mode == "connect_single" || mode == "connect_validate_fail" {
+            return cmd_http_response_json(200, r#"{"object":"list","data":[{"id":"solo-model","type":"chat"}]}"#)
+        }
+        if mode == "connect_404" {
+            return cmd_http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+        }
+        if mode == "connect_go" {
+            return cmd_http_response_json(200, r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","type":"chat"},{"id":"other-model","type":"chat"}]}"#)
+        }
+        return cmd_http_response_json(200, r#"{"object":"list","data":[{"id":"solo-model","type":"chat"}]}"#)
+    }
+    if method == "POST" && path.ends_with("/chat/completions") {
+        let parsed = cmd_parse_body(body)
+        let .Some(root) = parsed else {
+            return cmd_http_response_json(400, r#"{"error":{"message":"invalid json body"}}"#)
+        }
+        if mode == "connect_go" {
+            let effort = cmd_body_str(root, "reasoning_effort")
+            let model = cmd_body_str(root, "model")
+            if effort == "none" && model == "deepseek-v4.1-flash" && cmd_body_u64(root, "max_tokens") is .Some(_) && cmd_session_ok(request) {
+                return cmd_http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return cmd_http_response_json(400, r#"{"error":{"message":"go body shape mismatch"}}"#)
+        }
+        if mode == "connect_validate_fail" {
+            return cmd_http_response_json(400, r#"{"error":{"message":"model does not exist"}}"#)
+        }
+        if mode == "connect_multi" || mode == "connect_picker_skip" {
+            if cmd_body_str(root, "model") == "beta" && cmd_body_u64(root, "max_tokens") is .Some(16) {
+                return cmd_http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return cmd_http_response_json(400, r#"{"error":{"message":"connect multi model mismatch"}}"#)
+        }
+        if mode == "connect_single" {
+            if cmd_body_str(root, "model") == "solo-model" {
+                return cmd_http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return cmd_http_response_json(400, r#"{"error":{"message":"connect single model mismatch"}}"#)
+        }
+        if mode == "connect_404" {
+            if cmd_body_str(root, "model") == "custom-model" {
+                return cmd_http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            }
+            return cmd_http_response_json(400, r#"{"error":{"message":"connect custom model mismatch"}}"#)
+        }
+        return cmd_http_response_json(200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+    }
+    cmd_http_response_json(404, r#"{"error":{"message":"not found"}}"#)
+}
+
+priv fn cmd_handle_conn(move client: std.os.Fd, mode: str, index: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let request = cmd_read_http_request(client)?
+    let response = cmd_mock_response_for(mode, index, request)
+    std.sys.Net.send(client, std.bytes.of_str(response))?
+}
+
+priv fn cmd_serve_mock(listener: std.os.Fd, mode: str, expected: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..expected {
+        let client = std.sys.Net.accept(listener)?
+        cmd_handle_conn(move client, mode, i)?
+    }
+}
+
+priv fn run_connect_case(
+    mode: str,
+    expected: u64,
+    suffix: str,
+    cfg_path: str,
+    model: Option<str>,
+    stdin_text: str,
+    key_stdin: bool,
+) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Tty,
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let endpoint = "http://127.0.0.1:${port}${suffix}"
+    std.sys.Stdio.Capture.feed_text(stdin_text)
+    let cfg = recap.Config.new()
+    scope {
+        let task = fork { try cmd_serve_mock(listener, mode, expected) }
+        let res: Option<str> = try { recap.llm_connect(cfg, cfg_path, model, .Some(endpoint), key_stdin)?; .None } catch {
+            AppError { message } => .Some(message)
+        }
+        let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+        match joined {
+            .Ok(.Ok(())) => {}
+            .Ok(.Err(e)) => fail e
+            .Err(_) => {}
+        }
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers / config patcher
+// ---------------------------------------------------------------------------
+
+test "first line secret takes first non empty trimmed line" {
+    assert recap.first_line_secret("oc_sk_abc\nsecond\n") == "oc_sk_abc"
+    assert recap.first_line_secret("\n  \n  oc_sk_trim  \n") == "oc_sk_trim"
+    assert recap.first_line_secret("   \n\t\n") == ""
+    assert recap.first_line_secret("") == ""
+    assert recap.rest_after_first_secret("key\n2\n") == "2"
+    assert recap.rest_after_first_secret("\nkey\n\n3\n") == "\n3"
+}
+
+test "validate key rejects empty and whitespace" {
+    let empty_bad = try { recap.validate_api_key("")?; false } catch { AppError { .. } => true }
+    assert empty_bad
+    let space_bad = try { recap.validate_api_key("oc_sk_has space")?; false } catch { AppError { .. } => true }
+    assert space_bad
+    assert recap.validate_api_key("oc_sk_ok")? == "oc_sk_ok"
+}
+
+test "patch summarizer replaces keys and preserves comments" {
+    let input = "# top comment\n[general]\nsession_gap_minutes = 25\n\n[summarizer]\n# keep this comment\nprovider = \"deterministic\"\nendpoint = \"https://old.example/v1\"\nmodel = \"old-model\"\nfallback = \"deterministic\"\n\n# collectors comment\n[collectors.git]\nenabled = true\n"
+    let updates: Vec<(str, str)> = [
+        ("provider", "opencode-go".clone()),
+        ("endpoint", "https://opencode.ai/inference/go/openai/v1".clone()),
+        ("model", "deepseek-v4.1-flash".clone()),
+        ("fallback", "deterministic".clone()),
+    ]
+    let out = recap.patch_summarizer_text(input, updates)
+    let expected = "# top comment\n[general]\nsession_gap_minutes = 25\n\n[summarizer]\n# keep this comment\nprovider = \"opencode-go\"\nendpoint = \"https://opencode.ai/inference/go/openai/v1\"\nmodel = \"deepseek-v4.1-flash\"\nfallback = \"deterministic\"\n\n# collectors comment\n[collectors.git]\nenabled = true\n"
+    assert out == expected
+}
+
+test "patch summarizer inserts missing keys after last content line" {
+    let input = "[summarizer]\nprovider = \"deterministic\"\n\n[general]\ntimezone = \"Asia/Jakarta\"\n"
+    let updates: Vec<(str, str)> = [("model", "deepseek-v4.1-flash".clone()), ("fallback", "deterministic".clone())]
+    let out = recap.patch_summarizer_text(input, updates)
+    let expected = "[summarizer]\nprovider = \"deterministic\"\nmodel = \"deepseek-v4.1-flash\"\nfallback = \"deterministic\"\n\n[general]\ntimezone = \"Asia/Jakarta\"\n"
+    assert out == expected
+}
+
+test "patch summarizer creates section when absent" {
+    let input = "# cfg\n[general]\ntimezone = \"UTC\"\n"
+    let updates: Vec<(str, str)> = [("provider", "opencode-go".clone()), ("model", "m".clone())]
+    let out = recap.patch_summarizer_text(input, updates)
+    let expected = "# cfg\n[general]\ntimezone = \"UTC\"\n\n[summarizer]\nprovider = \"opencode-go\"\nmodel = \"m\"\n"
+    assert out == expected
+    let empty_out = recap.patch_summarizer_text("", [("provider", "local".clone())])
+    assert empty_out == "[summarizer]\nprovider = \"local\"\n"
+}
+
+test "patch summarizer is idempotent and leaves other sections untouched" {
+    let input = "[general]\ntimezone = \"UTC\"\n\n[summarizer]\nprovider = \"deterministic\"\n"
+    let updates: Vec<(str, str)> = [
+        ("provider", "opencode-go".clone()),
+        ("endpoint", "https://opencode.ai/inference/go/openai/v1".clone()),
+        ("model", "deepseek-v4.1-flash".clone()),
+        ("fallback", "deterministic".clone()),
+    ]
+    let once = recap.patch_summarizer_text(input, updates.clone())
+    let twice = recap.patch_summarizer_text(once.clone(), updates)
+    assert once == twice
+    assert once.starts_with("[general]\ntimezone = \"UTC\"\n\n[summarizer]\n")
+    assert once.contains("provider = \"opencode-go\"\n")
+}
+
+test "patch config file creates missing file and parents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-cfg-patch")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "nested/config.toml")
+        let updates: Vec<(str, str)> = [("provider", "opencode-go".clone()), ("model", "m".clone())]
+        recap.patch_config_file(path.clone(), updates.clone())?
+        assert std.sys.Fs.read_text(path.clone())? == "[summarizer]\nprovider = \"opencode-go\"\nmodel = \"m\"\n"
+        recap.patch_config_file(path.clone(), updates)?
+        assert std.sys.Fs.read_text(path)? == "[summarizer]\nprovider = \"opencode-go\"\nmodel = \"m\"\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// connect flow
+// ---------------------------------------------------------------------------
+
+test "connect multi-model picker over piped stdin saves config and key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-multi")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_multi", 2, "/v1", cfg_path.clone(), .None, "test-key\n2\n", false)?
+            assert err is .None
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let errtext = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("Connected to OpenAI-compatible endpoint")
+            assert out.contains("host:     127.0.0.1")
+            assert out.contains("model:    beta")
+            assert out.contains("key:      key file ")
+            assert !out.contains("test-key")
+            assert !errtext.contains("test-key")
+            assert errtext.contains("Available models:")
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("provider = \"local\"")
+            assert text.contains("model = \"beta\"")
+            assert text.contains("endpoint = \"http://127.0.0.1:")
+            assert text.contains("fallback = \"deterministic\"")
+            assert !text.contains("test-key")
+            let parsed = recap.parse_toml(text)?
+            assert parsed.summarizer.provider == "local"
+            assert parsed.summarizer.model is .Some(m) && m == "beta"
+            let endpoint = parsed.summarizer.endpoint ?? ""
+            let provider = ProviderConfig { provider: "local", endpoint: recap.endpoint_base(endpoint), model: "beta", is_go: false }
+            let key_path = recap.key_file_path(provider)
+            assert std.sys.Fs.exists(key_path.clone())?
+            assert std.sys.Fs.read_text(key_path.clone())? == "test-key"
+            let mode = std.sys.Fs.lstat(key_path)?.mode.to_u64() & 0o777
+            assert mode == 0o600
+        }
+    }
+}
+
+test "connect sole model auto selects with key stdin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-single")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_single", 2, "/v1", cfg_path.clone(), .None, "test-key\n", true)?
+            assert err is .None
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("model:    solo-model")
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("model = \"solo-model\"")
+            assert !text.contains("test-key")
+        }
+    }
+}
+
+test "connect model flag skips multiple model picker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-skip")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_picker_skip", 2, "/v1", cfg_path.clone(), .Some("beta".clone()), "test-key\n", true)?
+            assert err is .None
+            let errtext = std.sys.Stdio.Capture.stderr_text()?
+            assert !errtext.contains("Available models:")
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("model = \"beta\"")
+        }
+    }
+}
+
+test "connect 404 models endpoint requires or accepts model flag" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-404")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_404", 2, "/v1", cfg_path.clone(), .Some("custom-model".clone()), "test-key\n", true)?
+            assert err is .None
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("model:    custom-model")
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("model = \"custom-model\"")
+        }
+    }
+}
+
+test "connect unsupported models and non interactive fails without model flag" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-unsupported")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_404", 1, "/v1", cfg_path.clone(), .None, "test-key\n", true)?
+            match err {
+                .Some(msg) => {
+                    assert msg.contains("could not list models")
+                    assert msg.contains("--model")
+                }
+                .None => assert false
+            }
+            assert !std.sys.Fs.exists(cfg_path.clone())?
+            let provider = ProviderConfig { provider: "local", endpoint: "https://none.test/v1", model: "m", is_go: false }
+            let key_path = recap.key_file_path(provider)
+            assert !std.sys.Fs.exists(key_path)?
+        }
+    }
+}
+
+test "connect rejects 401 and does not store key or config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-401")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_401", 1, "/v1", cfg_path.clone(), .None, "test-key\n", true)?
+            match err {
+                .Some(msg) => {
+                    assert msg.contains("invalid API key")
+                    assert !msg.contains("test-key")
+                }
+                .None => assert false
+            }
+            assert !std.sys.Fs.exists(cfg_path.clone())?
+            let provider = ProviderConfig { provider: "local", endpoint: "https://none.test/v1", model: "m", is_go: false }
+            assert !std.sys.Fs.exists(recap.key_file_path(provider))?
+        }
+    }
+}
+
+test "connect validates chat before storing key and config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-invalid")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            let err = run_connect_case("connect_validate_fail", 2, "/v1", cfg_path.clone(), .None, "test-key\n", true)?
+            match err {
+                .Some(msg) => {
+                    assert msg.contains("model validation failed")
+                    assert msg.contains("model does not exist")
+                }
+                .None => assert false
+            }
+            assert !std.sys.Fs.exists(cfg_path.clone())?
+            let provider = ProviderConfig { provider: "local", endpoint: "https://none.test/v1", model: "m", is_go: false }
+            assert !std.sys.Fs.exists(recap.key_file_path(provider))?
+        }
+    }
+}
+
+test "connect opencode go preset defaults endpoint model and legacy key file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-connect-go")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let go_base = "http://127.0.0.1:${port}/openai/v1"
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_OPENCODE_GO_BASE", go_base.clone())?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Net.Live,
+            std.sys.Unix.Live,
+            std.sys.Dns.Live,
+            std.sys.Poll.Live,
+            std.sys.Signals.Live,
+            std.sys.Clock.Live,
+            std.sys.Stdio.Capture,
+            std.sys.Tty.Live,
+            std.sys.Random.Live,
+            std.sys.TlsRoots.Live,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            http.ClientFetch(recap.local_mock_fetch_config()),
+        } {
+            std.sys.Stdio.Capture.feed_text("test-key\n")
+            let cfg = recap.Config.new()
+            let err = scope {
+                let task = fork { try cmd_serve_mock(listener, "connect_go", 2) }
+                let res: Option<str> = try { recap.llm_connect(cfg, cfg_path.clone(), .None, .None, false)?; .None } catch {
+                    AppError { message } => .Some(message)
+                }
+                let joined = std.tasks.Task.join<Result<(), std.sys.IoError>, std.tasks.NoError>(move task)
+                match joined {
+                    .Ok(.Ok(())) => {}
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => {}
+                }
+                res
+            }
+            assert err is .None
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Connected to OpenCode Go")
+            assert out.contains("host:     127.0.0.1")
+            assert out.contains("model:    deepseek-v4.1-flash")
+            assert out.contains("key:      key file ")
+            assert !out.contains("test-key")
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("provider = \"opencode-go\"")
+            assert text.contains("endpoint = \"${go_base}\"")
+            assert text.contains("model = \"deepseek-v4.1-flash\"")
+            assert !text.contains("test-key")
+            let legacy = std.path.join(cfg_dir.clone(), "opencode-go.key")
+            assert std.sys.Fs.exists(legacy.clone())?
+            assert std.sys.Fs.read_text(legacy)? == "test-key"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// status / disconnect
+// ---------------------------------------------------------------------------
+
+test "status prints provider fields and never prints the key" {
+    provide { std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-status")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("RECAP_LLM_API_KEY", "sk-super-secret-status")?
+            .unset("OPENCODE_API_KEY")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-x\"\n")?
+            recap.llm_status(cfg)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("LLM phrasing")
+            assert out.contains("provider: local")
+            assert out.contains("model:    gpt-x")
+            assert out.contains("endpoint: https://api.example.com/v1")
+            assert out.contains("api key:  env RECAP_LLM_API_KEY")
+            assert out.contains("hint:")
+            assert !out.contains("sk-super-secret-status")
+        }
+    }
+}
+
+test "status shows key file source without printing key" {
+    provide { std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-status-file")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+        provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(patch), std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+            let provider = ProviderConfig { provider: "local", endpoint: "https://api.example.com/v1", model: "m", is_go: false }
+            recap.store_api_key(provider, "sk-file-secret")?
+            let cfg = recap.parse_toml("[summarizer]\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"m\"\n")?
+            recap.llm_status(cfg)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("api key:  key file ")
+            assert out.contains("llm-keys/")
+            assert !out.contains("sk-file-secret")
+        }
+    }
+}
+
+test "disconnect deletes stored key and keeps comments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-disconnect")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Clock.Fixed,
+            std.sys.Stdio.Capture,
+        } {
+            std.sys.Fs.make_dir_all(cfg_dir.clone())?
+            let initial = "# top comment\n[general]\ntimezone = \"UTC\"\n\n[summarizer]\n# keep me\nprovider = \"local\"\nendpoint = \"https://api.example.com/v1\"\nmodel = \"m\"\n"
+            std.sys.write_text(cfg_path.clone(), initial.clone())?
+            let cfg = recap.parse_toml(initial.clone())?
+            let provider = ProviderConfig { provider: "local", endpoint: "https://api.example.com/v1", model: "m", is_go: false }
+            recap.store_api_key(provider, "sk-delete-me")?
+            let key_path = recap.key_file_path(provider)
+            assert std.sys.Fs.exists(key_path.clone())?
+            recap.llm_disconnect(cfg.clone(), cfg_path.clone())?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Disconnected: removed the stored API key.")
+            assert !out.contains("sk-delete-me")
+            assert !std.sys.Fs.exists(key_path.clone())?
+            let text = std.sys.Fs.read_text(cfg_path.clone())?
+            assert text.contains("# top comment")
+            assert text.contains("# keep me")
+            assert text.contains("provider = \"deterministic\"")
+            assert text.contains("model = \"m\"")
+            assert !std.sys.Fs.exists(key_path)?
+
+            // Second disconnect does not fail when nothing is stored.
+            std.sys.Stdio.Capture.clear_stdout()
+            let cfg2 = recap.parse_toml(text)?
+            recap.llm_disconnect(cfg2, cfg_path.clone())?
+            let out2 = std.sys.Stdio.Capture.stdout_text()?
+            assert out2.contains("no stored key was found")
+        }
+    }
+}
+
+test "disconnect after go affects legacy key file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("llm-disconnect-go")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let cfg_path = std.path.join(cfg_dir.clone(), "config.toml")
+        let patch = std.sys.EnvPatch.new()
+            .set("HOME", root.clone())?
+            .set("RECAP_CONFIG_DIR", cfg_dir.clone())?
+            .set("RECAP_KEYCHAIN_DISABLE", "1")?
+            .set("USER", "recap-test")?
+            .unset("RECAP_LLM_API_KEY")
+            .unset("OPENCODE_API_KEY")
+            .unset("RECAP_OPENCODE_GO_BASE")
+        provide {
+            std.sys.SystemFs,
+            std.sys.Env.Snapshot,
+            std.sys.Env.Overlay(patch),
+            std.sys.SystemProcess,
+            std.sys.Clock.Fixed,
+            std.sys.Stdio.Capture,
+        } {
+            std.sys.Fs.make_dir_all(cfg_dir.clone())?
+            let legacy = std.path.join(cfg_dir.clone(), "opencode-go.key")
+            std.sys.write_text(legacy.clone(), "oc_sk_legacy")?
+            let initial = "[summarizer]\nprovider = \"opencode-go\"\nendpoint = \"https://opencode.ai/inference/go/openai/v1\"\nmodel = \"deepseek-v4.1-flash\"\n"
+            std.sys.write_text(cfg_path.clone(), initial.clone())?
+            let cfg = recap.parse_toml(initial)?
+            recap.llm_disconnect(cfg, cfg_path.clone())?
+            assert !std.sys.Fs.exists(legacy)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("removed the stored API key")
+        }
+    }
+}
