@@ -1,0 +1,644 @@
+namespace recap
+
+// SQLite storage: schema migration, events, projects, sessions, summaries,
+// collector state, and purge. Callers open the connection with
+// `provide { sql.sqlite.Open(path, .{}) } { ... }` and call these free functions.
+
+/// Forward-only v1 migration DDL (identical to `src/db.rs` `MIGRATIONS[0]`).
+pub const V1_MIGRATION_SQL: str = """
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    project_id TEXT,
+    title TEXT,
+    payload_json TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    project_id TEXT,
+    summary_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_events (
+    session_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS summaries (
+    id TEXT PRIMARY KEY,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    model TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collector_state (
+    source TEXT PRIMARY KEY,
+    last_cursor TEXT,
+    last_run_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_started_at ON events(started_at);
+CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_session_events_event ON session_events(event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_root ON projects(root_path) WHERE root_path IS NOT NULL;
+"""
+
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Domain failure from database helpers (newer schema, alias/name conflicts,
+/// missing projects).
+@derive(Eq, Show)
+pub struct DbError {
+    pub message: str
+}
+
+/// Rows removed by [`db_purge_before`].
+@derive(std.Json, Eq, Show, Default)
+pub struct PurgeCounts {
+    pub events: u64
+    pub sessions: u64
+    pub summaries: u64
+    pub session_events: u64
+}
+
+// ---------------------------------------------------------------------------
+// Row structs (local to this module; mapped to recap models)
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct EventRow {
+    pub id: str
+    pub source: str
+    pub kind: str
+    pub started_at: str
+    pub ended_at: Option<str>
+    pub project_id: Option<str>
+    pub title: Option<str>
+    pub payload_json: str
+    pub confidence: f64
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub root_path: Option<str>
+    pub aliases_json: str
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    pub id: str
+    pub started_at: str
+    pub ended_at: str
+    pub project_id: Option<str>
+    pub summary_json: Option<str>
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct SessionEventIdRow {
+    pub event_id: str
+}
+
+@derive(sql.Row)
+priv struct SourceCountRow {
+    pub source: str
+    pub n: i64
+}
+
+@derive(sql.Row)
+priv struct CollectorStateRow {
+    pub source: str
+    pub last_cursor: Option<str>
+    pub last_run_at: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Row mapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+priv fn event_from_row(r: EventRow) -> Event {
+    Event {
+        id: r.id.clone(),
+        source: r.source.clone(),
+        kind: r.kind.clone(),
+        started_at: r.started_at.clone(),
+        ended_at: r.ended_at.clone(),
+        project_id: r.project_id.clone(),
+        title: r.title.clone(),
+        payload_json: r.payload_json.clone(),
+        confidence: r.confidence,
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn decode_aliases(aliases_json: str) -> Vec<str> {
+    let res = try std.json.decode<Vec<str>>(aliases_json)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn project_from_row(r: ProjectRow) -> Project {
+    Project {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        root_path: r.root_path.clone(),
+        aliases: decode_aliases(r.aliases_json),
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn decode_summary(summary_json: str) -> Option<SessionSummary> {
+    let res = try std.json.decode<SessionSummary>(summary_json)
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn session_from_row(r: SessionRow) -> Session {
+    let summary: Option<SessionSummary> = .None
+    if r.summary_json is .Some(j) {
+        summary = decode_summary(j)
+    }
+    Session {
+        id: r.id.clone(),
+        started_at: r.started_at.clone(),
+        ended_at: r.ended_at.clone(),
+        project_id: r.project_id.clone(),
+        summary: summary,
+        created_at: r.created_at.clone(),
+        event_ids: [],
+    }
+}
+
+priv fn event_ids_for_session(session_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT se.event_id AS event_id FROM session_events se LEFT JOIN events e ON e.id = se.event_id WHERE se.session_id = ${session_id} ORDER BY e.started_at ASC, se.event_id ASC".query_as<SessionEventIdRow>()?
+    let out: Vec<str> = []
+    for row in rows {
+        out.push(row.event_id.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Schema / migration
+// ---------------------------------------------------------------------------
+
+priv fn chmod_path(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.argv_command(["chmod", mode.clone(), path.clone()]))?
+}
+
+/// Prepare the database path the way Rust `Db::open` did: create the parent
+/// directory with 0700 permissions, and create/tighten the database file with
+/// 0600 permissions. Call before `sql.sqlite.Open(path, .{})`.
+/// (Blood 0.0.28 exposes no non-FFI chmod, so this uses the `chmod` CLI.)
+pub fn db_prepare_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+        chmod_path(parent, "700")?
+    }
+    if !std.sys.Fs.exists(path)? {
+        std.sys.write_text(path, "")?
+    }
+    chmod_path(path, "600")?
+}
+
+/// `PRAGMA user_version`.
+pub fn db_schema_version() -> i64 needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_i64("user_version")?
+}
+
+/// Migrate the open database to the current schema version. Forward-only;
+/// rejects databases newer than this build supports.
+pub fn db_migrate() -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, DbError } {
+    let current = sql.sqlite.Sqlite.pragma_i64("user_version")?
+    let target = SCHEMA_VERSION
+    if current > target {
+        fail DbError { message: "database schema version $current is newer than this build supports ($target); upgrade recap" }
+    }
+    if current < target {
+        // v1: PRD §8.2 core schema (idempotent DDL, then bump user_version).
+        sql.exec_script(V1_MIGRATION_SQL)?
+        sql.sqlite.Sqlite.pragma_exec("user_version = 1")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Insert or update one event by id (created_at is kept on conflict).
+pub fn db_upsert_event(ev: Event) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at) VALUES (${ev.id}, ${ev.source}, ${ev.kind}, ${ev.started_at}, ${opt_text(ev.ended_at)}, ${opt_text(ev.project_id)}, ${opt_text(ev.title)}, ${ev.payload_json}, ${ev.confidence}, ${ev.created_at}) ON CONFLICT(id) DO UPDATE SET source = excluded.source, kind = excluded.kind, started_at = excluded.started_at, ended_at = excluded.ended_at, project_id = excluded.project_id, title = excluded.title, payload_json = excluded.payload_json, confidence = excluded.confidence".exec()?
+}
+
+/// Insert or update events in one transaction; returns the number of inputs.
+pub fn db_upsert_events(events: [Event]) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for ev in events {
+            let _ = tx.exec(
+                sql"INSERT INTO events (id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at) VALUES (${ev.id}, ${ev.source}, ${ev.kind}, ${ev.started_at}, ${opt_text(ev.ended_at)}, ${opt_text(ev.project_id)}, ${opt_text(ev.title)}, ${ev.payload_json}, ${ev.confidence}, ${ev.created_at}) ON CONFLICT(id) DO UPDATE SET source = excluded.source, kind = excluded.kind, started_at = excluded.started_at, ended_at = excluded.ended_at, project_id = excluded.project_id, title = excluded.title, payload_json = excluded.payload_json, confidence = excluded.confidence",
+            )?
+        }
+    })?
+    events.len()
+}
+
+/// Events with `started_at` in `[start, end)`, ordered chronologically.
+pub fn db_events_between(start: str, end: str) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at FROM events WHERE started_at >= ${start} AND started_at < ${end} ORDER BY started_at ASC, id ASC".query_as<EventRow>()?
+    let out: Vec<Event> = []
+    for r in rows {
+        out.push(event_from_row(r))
+    }
+    out
+}
+
+pub fn db_get_event(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, source, kind, started_at, ended_at, project_id, title, payload_json, confidence, created_at FROM events WHERE id = ${id}".query_opt<EventRow>()?
+    match row {
+        .Some(r) => .Some(event_from_row(r)),
+        .None => .None,
+    }
+}
+
+pub fn db_update_event_project(event_id: str, project_id: Option<str>, confidence: f64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE events SET project_id = ${opt_text(project_id)}, confidence = ${confidence} WHERE id = ${event_id}".exec()?
+}
+
+pub fn db_count_events_between(start: str, end: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM events WHERE started_at >= ${start} AND started_at < ${end}".scalar<i64>()?
+}
+
+pub fn db_count_events_by_source() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT source, COUNT(*) AS n FROM events GROUP BY source ORDER BY source".query_as<SourceCountRow>()?
+    let out: Vec<(str, i64)> = []
+    for r in rows {
+        out.push((r.source.clone(), r.n))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+pub fn db_list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, root_path, aliases_json, created_at FROM projects ORDER BY name COLLATE NOCASE, id".query_as<ProjectRow>()?
+    let out: Vec<Project> = []
+    for r in rows {
+        out.push(project_from_row(r))
+    }
+    out
+}
+
+/// Find a project by root path. Beyond exact string matches, existing paths
+/// are compared via path resolution so case-insensitive filesystems or
+/// symlinked paths resolve to the same project.
+pub fn db_find_project_by_root(root: str) -> Option<Project> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let exact = sql"SELECT id, name, root_path, aliases_json, created_at FROM projects WHERE root_path = ${root}".query_opt<ProjectRow>()?
+    if exact is .Some(r) {
+        return .Some(project_from_row(r))
+    }
+    let want_res = try std.path.resolve(root)
+    let want = match want_res {
+        .Ok(w) => w,
+        .Err(_) => return .None,
+    }
+    let projects = db_list_projects()?
+    for p in projects {
+        if p.root_path is .Some(existing) {
+            let c_res = try std.path.resolve(existing)
+            match c_res {
+                .Ok(c) => {
+                    if c == want {
+                        return .Some(p.clone())
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Find a project by exact id, name (case-insensitive) or alias
+/// (case-insensitive, or equal after slugify).
+pub fn db_find_project(project_ref: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    let wanted = project_ref.trim()
+    if wanted.len() == 0 {
+        return .None
+    }
+    let projects = db_list_projects()?
+    for p in projects {
+        if p.id == wanted {
+            return .Some(p.clone())
+        }
+    }
+    for p in projects {
+        if std.text.eq_ignore_ascii_case(p.name, wanted) {
+            return .Some(p.clone())
+        }
+    }
+    let wanted_slug = slugify(wanted)
+    for p in projects {
+        for a in p.aliases {
+            if std.text.eq_ignore_ascii_case(a, wanted) || slugify(a) == wanted_slug {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn project_name_taken(others: [Project], id: str, candidate: str) -> bool {
+    for p in others {
+        if p.id == id {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(p.name, candidate) {
+            return true
+        }
+        for a in p.aliases {
+            if std.text.eq_ignore_ascii_case(a, candidate) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return the project for `root`, inserting it (with basename name + alias)
+/// when absent.
+pub fn db_upsert_project_by_root(root: str, name: str) -> Project needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let found = db_find_project_by_root(root)?
+    if found is .Some(existing) {
+        return existing
+    }
+    let root_hash = sha256_hex(root)
+    let id = "proj_${root_hash[..12]}"
+    // Seeded names are the folder basename, which can collide (e.g.
+    // ~/work/api and ~/personal/api). Disambiguate with the parent folder
+    // and never steal a name or alias already used by another project.
+    let others = db_list_projects()?
+    let final_name = own_text(name)
+    if project_name_taken(others, id, final_name) {
+        let parent = ""
+        let parent_res = try std.path.parent(root)
+        if parent_res is .Ok(p) {
+            let fname_res = try std.path.file_name(p)
+            if fname_res is .Ok(f) {
+                parent = own_text(f)
+            }
+        }
+        let with_parent = if parent.len() == 0 {
+            "${name}-${root_hash[..4]}"
+        } else {
+            "${parent}-${name}"
+        }
+        final_name = if project_name_taken(others, id, with_parent) {
+            "${with_parent}-${root_hash[..4]}"
+        } else {
+            with_parent
+        }
+    }
+    let alias = basename(root)
+    let aliases: Vec<str> = []
+    if alias.len() > 0 && alias != final_name && !project_name_taken(others, id, alias) {
+        aliases.push(alias.clone())
+    }
+    let now = now_rfc3339()
+    let aliases_json = std.json.encode(aliases)
+    let _ = sql"INSERT INTO projects (id, name, root_path, aliases_json, created_at) VALUES (${id}, ${final_name}, ${root}, ${aliases_json}, ${now}) ON CONFLICT(id) DO NOTHING".exec()?
+    Project {
+        id: id.clone(),
+        name: final_name.clone(),
+        root_path: .Some(own_text(root)),
+        aliases: aliases,
+        created_at: now,
+    }
+}
+
+pub fn db_add_alias(project_ref: str, alias: str) -> Project needs { sql.Db } fails { sql.Error, DbError } {
+    let trimmed = alias.trim()
+    if trimmed.len() == 0 {
+        fail DbError { message: "alias must not be empty" }
+    }
+    let found = db_find_project(project_ref)?
+    let .Some(project) = found else {
+        fail DbError { message: "project '$project_ref' not found (try `recap projects`)" }
+    }
+    let already = std.text.eq_ignore_ascii_case(project.name, trimmed)
+    if !already {
+        for a in project.aliases {
+            if std.text.eq_ignore_ascii_case(a, trimmed) {
+                already = true
+            }
+        }
+    }
+    if already {
+        return project
+    }
+    let others = db_list_projects()?
+    for other in others {
+        if other.id == project.id {
+            continue
+        }
+        let clash = std.text.eq_ignore_ascii_case(other.name, trimmed)
+        if !clash {
+            for a in other.aliases {
+                if std.text.eq_ignore_ascii_case(a, trimmed) {
+                    clash = true
+                }
+            }
+        }
+        if clash {
+            fail DbError { message: "alias '$trimmed' is already used by project '${other.name}' (${other.id})" }
+        }
+    }
+    project.aliases.push(trimmed.clone())
+    let aliases_json = std.json.encode(project.aliases)
+    let _ = sql"UPDATE projects SET aliases_json = ${aliases_json} WHERE id = ${project.id}".exec()?
+    project
+}
+
+pub fn db_rename_project(project_ref: str, new_name: str) -> Project needs { sql.Db } fails { sql.Error, DbError } {
+    let trimmed = new_name.trim()
+    if trimmed.len() == 0 {
+        fail DbError { message: "project name must not be empty" }
+    }
+    let found = db_find_project(project_ref)?
+    let .Some(project) = found else {
+        fail DbError { message: "project '$project_ref' not found (try `recap projects`)" }
+    }
+    if project.name == trimmed {
+        return project
+    }
+    let others = db_list_projects()?
+    for other in others {
+        if other.id != project.id && std.text.eq_ignore_ascii_case(other.name, trimmed) {
+            fail DbError { message: "project name '$trimmed' is already used by ${other.id}" }
+        }
+    }
+    let old_name = project.name.clone()
+    project.name = own_text(trimmed)
+    // Keep the old name resolvable as an alias.
+    if old_name.len() > 0 {
+        let has_old = false
+        for a in project.aliases {
+            if std.text.eq_ignore_ascii_case(a, old_name) {
+                has_old = true
+            }
+        }
+        if !has_old {
+            project.aliases.push(old_name.clone())
+        }
+    }
+    let aliases_json = std.json.encode(project.aliases)
+    let _ = sql"UPDATE projects SET name = ${project.name}, aliases_json = ${aliases_json} WHERE id = ${project.id}".exec()?
+    project
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+/// Replace all sessions overlapping `[start, end)` with `sessions` (atomic).
+pub fn db_replace_sessions_for_range(start: str, end: str, sessions: [Session]) -> () needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM sessions WHERE ended_at >= ${start} AND started_at < ${end}")?
+        let _ = tx.exec(sql"DELETE FROM session_events WHERE session_id NOT IN (SELECT id FROM sessions)")?
+        for s in sessions {
+            let summary_json: Option<str> = .None
+            if s.summary is .Some(sum) {
+                summary_json = .Some(std.json.encode(sum))
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO sessions (id, started_at, ended_at, project_id, summary_json, created_at) VALUES (${s.id}, ${s.started_at}, ${s.ended_at}, ${opt_text(s.project_id)}, ${opt_text(summary_json)}, ${s.created_at}) ON CONFLICT(id) DO UPDATE SET started_at = excluded.started_at, ended_at = excluded.ended_at, project_id = excluded.project_id, summary_json = excluded.summary_json",
+            )?
+            for ev_id in s.event_ids {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO session_events (session_id, event_id) VALUES (${s.id}, ${ev_id})")?
+            }
+        }
+    })?
+}
+
+/// Sessions with `started_at` in `[start, end)`, chronologically, with event
+/// ids attached in event-time order.
+pub fn db_sessions_between(start: str, end: str) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, started_at, ended_at, project_id, summary_json, created_at FROM sessions WHERE started_at >= ${start} AND started_at < ${end} ORDER BY started_at ASC, id ASC".query_as<SessionRow>()?
+    let out: Vec<Session> = []
+    for r in rows {
+        let s = session_from_row(r)
+        s.event_ids = event_ids_for_session(s.id)?
+        out.push(s)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Purge
+// ---------------------------------------------------------------------------
+
+/// Delete events with `started_at < cutoff`, their `session_events` rows,
+/// any sessions left with no events after that (or that ended before the
+/// cutoff), their orphaned `session_events`, and summaries with
+/// `period_end <= cutoff`. Runs as one transaction.
+pub fn db_purge_before(cutoff: str) -> PurgeCounts needs { sql.Db } fails { sql.Error } {
+    let counts = sql.tx_write(|mut tx: sql.Tx| -> PurgeCounts {
+        // 1. Links pointing at events that are about to be deleted. Must happen
+        //    before step 3 so sessions whose events are all old look empty.
+        let se_for_events = tx.exec(
+            sql"DELETE FROM session_events WHERE event_id IN (SELECT id FROM events WHERE started_at < ${cutoff})",
+        )?
+        // 2. The old events themselves.
+        let events = tx.exec(sql"DELETE FROM events WHERE started_at < ${cutoff}")?
+        // 3. Sessions that ended before the cutoff, or have no events left.
+        let sessions = tx.exec(
+            sql"DELETE FROM sessions WHERE ended_at < ${cutoff} OR NOT EXISTS (SELECT 1 FROM session_events se WHERE se.session_id = sessions.id)",
+        )?
+        // 4. Links belonging to the sessions deleted in step 3.
+        let se_for_sessions = tx.exec(
+            sql"DELETE FROM session_events WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_events.session_id)",
+        )?
+        // 5. Summaries whose reporting period ended at or before the cutoff.
+        let summaries = tx.exec(sql"DELETE FROM summaries WHERE period_end <= ${cutoff}")?
+        PurgeCounts {
+            events: events.to_u64(),
+            sessions: sessions.to_u64(),
+            summaries: summaries.to_u64(),
+            session_events: (se_for_events + se_for_sessions).to_u64(),
+        }
+    })?
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// Summaries
+// ---------------------------------------------------------------------------
+
+pub fn db_upsert_summary(id: str, kind: str, period_start: str, period_end: str, markdown: str, model: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_rfc3339()
+    let _ = sql"INSERT INTO summaries (id, period_start, period_end, kind, markdown, model, created_at) VALUES (${id}, ${period_start}, ${period_end}, ${kind}, ${markdown}, ${opt_text(model)}, ${now}) ON CONFLICT(id) DO UPDATE SET period_start = excluded.period_start, period_end = excluded.period_end, kind = excluded.kind, markdown = excluded.markdown, model = excluded.model, created_at = excluded.created_at".exec()?
+}
+
+@derive(sql.Row)
+priv struct SummaryRow {
+    pub markdown: str
+}
+
+pub fn db_get_summary(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT markdown FROM summaries WHERE id = ${id}".query_opt<SummaryRow>()?
+    match row {
+        .Some(r) => .Some(r.markdown),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collector state
+// ---------------------------------------------------------------------------
+
+pub fn db_set_collector_state(source: str, cursor: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_rfc3339()
+    let _ = sql"INSERT INTO collector_state (source, last_cursor, last_run_at) VALUES (${source}, ${opt_text(cursor)}, ${now}) ON CONFLICT(source) DO UPDATE SET last_cursor = excluded.last_cursor, last_run_at = excluded.last_run_at".exec()?
+}
+
+pub fn db_collector_states() -> Vec<(str, Option<str>, Option<str>)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT source, last_cursor, last_run_at FROM collector_state ORDER BY source".query_as<CollectorStateRow>()?
+    let out: Vec<(str, Option<str>, Option<str>)> = []
+    for r in rows {
+        out.push((r.source.clone(), r.last_cursor.clone(), r.last_run_at.clone()))
+    }
+    out
+}
