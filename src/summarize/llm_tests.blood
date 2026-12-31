@@ -86,7 +86,7 @@ priv fn auth_ok(request: str) -> bool {
 }
 
 priv fn ua_ok(request: str) -> bool {
-    header_value(request, "user-agent") == .Some("recap/0.1.0")
+    header_value(request, "user-agent") == .Some("recap/0.2.0")
 }
 
 pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
@@ -102,7 +102,7 @@ pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
     let method = parts[0]
     let path = parts[1]
     if !ua_ok(request) {
-        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.1.0"}}"#)
+        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.2.0"}}"#)
     }
     if mode == "chat_401" {
         return http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)

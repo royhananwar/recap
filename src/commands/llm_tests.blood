@@ -80,7 +80,7 @@ priv fn cmd_auth_ok(request: str) -> bool {
 }
 
 priv fn cmd_ua_ok(request: str) -> bool {
-    cmd_header_value(request, "user-agent") == .Some("recap/0.1.0")
+    cmd_header_value(request, "user-agent") == .Some("recap/0.2.0")
 }
 
 pub fn cmd_mock_response_for(mode: str, index: u64, request: str) -> str {
