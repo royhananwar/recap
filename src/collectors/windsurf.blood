@@ -1,0 +1,663 @@
+namespace recap
+
+//! Windsurf IDE collector.
+//!
+//! Reads `state.vscdb` ItemTable JSON blobs from `globalStorage` and
+//! `workspaceStorage/*` (Cascade / chat panel data), plus `workspace.json`
+//! folder mapping. Each SQLite database is snapshot-copied to a temp directory
+//! before opening; originals are never modified.
+//!
+//! Newer Windsurf builds may keep Cascade trajectories in opaque protobuf
+//! files under `~/.codeium/windsurf/cascade/*.pb`; those are not parsed here.
+
+priv const WS_TITLE_MAX: u64 = 200
+priv const WS_TEXT_MAX: u64 = 2000
+
+priv struct WsAcc {
+    start_ns: i64
+    end_ns: i64
+    created_at: str
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    db_count: u64
+    conv_count: u64
+}
+
+priv struct WsMsg {
+    id: str
+    role: str
+    text: str
+    ts_ms: Option<i64>
+    block_idx: u64
+}
+
+pub fn collect_windsurf(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    let explicit = cfg.path is .Some(_)
+    let root: str = if cfg.path is .Some(p) { recap.expand_tilde(p) } else { ws_default_root() }
+    if explicit {
+        if !ws_is_dir(root) && !ws_is_regular_file(root) {
+            tr.line("windsurf", "store not found ($root)")
+            return empty_outcome()
+        }
+    } else {
+        if !ws_is_dir(root) {
+            tr.line("windsurf", "store not found ($root)")
+            return empty_outcome()
+        }
+    }
+
+    let acc = WsAcc {
+        start_ns: req.start.ns
+        end_ns: req.end.ns
+        created_at: recap.now_rfc3339()
+        events: Vec.new<Event>()
+        seen: Set.new<str>()
+        warnings: Vec.new<str>()
+        db_count: 0
+        conv_count: 0
+    }
+
+    if ws_is_regular_file(root) {
+        ws_scan_db(root, "", "", req, mut acc)
+    } else {
+        let user_dir = ws_user_dir(root)
+        let global_db = std.path.join(user_dir, "globalStorage/state.vscdb")
+        if ws_is_regular_file(global_db) {
+            ws_scan_db(global_db, "", "", req, mut acc)
+        }
+        let ws_root = std.path.join(user_dir, "workspaceStorage")
+        if ws_is_dir(ws_root) {
+            let listing = try std.sys.Fs.list(ws_root)
+            let .Ok(entries) = listing else { return ws_finish(acc, root, tr) }
+            for e in entries {
+                if e.kind != .Dir { continue }
+                let ws_dir = std.path.join(ws_root, e.name)
+                let folder = ws_read_workspace_folder(std.path.join(ws_dir, "workspace.json"))
+                let db_path = std.path.join(ws_dir, "state.vscdb")
+                if ws_is_regular_file(db_path) {
+                    ws_scan_db(db_path, e.name.clone(), folder, req, mut acc)
+                }
+            }
+        }
+    }
+    ws_finish(acc, root, tr)
+}
+
+priv fn ws_finish(acc: WsAcc, root: str, tr: Trace) -> CollectOutcome needs { std.sys.Stdio } {
+    if acc.db_count == 0 {
+        tr.line("windsurf", "no sessions found ($root)")
+        return empty_outcome()
+    }
+    let mut_events = acc.events.clone()
+    ws_sort_events(mut mut_events)
+    let out_warnings = acc.warnings.clone()
+    let cursor: Option<str> = if mut_events.len() > 0 {
+        .Some(mut_events[mut_events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let ndb = acc.db_count
+    let nconv = acc.conv_count
+    let nevents = mut_events.len()
+    tr.line("windsurf", "$root: ${ndb} db(s), ${nconv} session(s), ${nevents} event(s) in window")
+    CollectOutcome { events: mut_events, cursor: cursor, warnings: out_warnings }
+}
+
+priv fn ws_default_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = recap.home_dir()
+    let mac = std.path.join(home, "Library/Application Support/Windsurf/User")
+    if ws_is_dir(mac) { return mac }
+    let linux = std.path.join(home, ".config/Windsurf/User")
+    if ws_is_dir(linux) { return linux }
+    mac
+}
+
+priv fn ws_user_dir(root: str) -> str needs { std.sys.Fs } {
+    if ws_is_dir(std.path.join(root, "globalStorage")) || ws_is_dir(std.path.join(root, "workspaceStorage")) {
+        root.clone()
+    } else {
+        let child = std.path.join(root, "User")
+        if ws_is_dir(child) { child } else { root.clone() }
+    }
+}
+
+priv fn ws_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.lstat(path)
+    match res {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn ws_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn ws_copy_db_snapshot(path: str, dest_dir: str, leaf: str) -> Option<str> needs { std.sys.Fs } {
+    let dest = std.path.join(dest_dir, leaf)
+    let res = try std.sys.Fs.copy_file(path, dest)
+    match res {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let suffixes: [str] = ["-wal", "-shm"]
+    for suffix in suffixes {
+        let src = "$path$suffix"
+        if ws_is_regular_file(src) {
+            let dst = "$dest$suffix"
+            let r = try std.sys.Fs.copy_file(src, dst)
+            match r {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    .Some(dest)
+}
+
+priv fn ws_ts_ms(ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ms * 1_000_000i64 }
+}
+
+priv fn ws_ms_rfc(ms: i64) -> str {
+    recap.format_rfc3339(ws_ts_ms(ms))
+}
+
+priv fn ws_num_ts_ms(n: i64) -> i64 {
+    if n > 100_000_000_000i64 {
+        n
+    } else if n > 1_000_000_000i64 {
+        n * 1000i64
+    } else {
+        n
+    }
+}
+
+priv fn ws_parse_i64_loose(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == '-' { neg = true; i = 1 }
+    if i >= t.len() { return .None }
+    let acc: i64 = 0
+    let digits: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { break }
+        acc = acc * 10i64 + (c - '0').to_i64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    if neg { .Some(-acc) } else { .Some(acc) }
+}
+
+priv fn ws_json_ts_ms(v: view std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(ws_num_ts_ms(n)) }
+    if v.as_f64() is .Some(f) { return .Some(ws_num_ts_ms(f.to_i64())) }
+    if v.as_str() is .Some(s) {
+        if recap.parse_rfc3339(s) is .Some(t) { return .Some(t.ns / 1_000_000i64) }
+        if ws_parse_i64_loose(s) is .Some(n) { return .Some(ws_num_ts_ms(n)) }
+    }
+    .None
+}
+
+priv fn ws_jstr(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn ws_jstr_ne(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = ws_jstr(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn ws_jbool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.as_bool() ?? false
+    }
+    false
+}
+
+priv fn ws_obj_ts(v: view std.json.Value, keys: [str]) -> Option<i64> {
+    for key in keys {
+        if v.get_view(key) is .Some(x) {
+            if ws_json_ts_ms(x) is .Some(ts) { return .Some(ts) }
+        }
+    }
+    .None
+}
+
+priv fn ws_value_ts_field(v: view std.json.Value) -> Option<i64> {
+    if ws_obj_ts(v, ["timestamp", "createdAt", "created_at", "timestampMs", "time", "ts", "startedAt"]) is .Some(x) {
+        return .Some(x)
+    }
+    if v.get_view("timingInfo") is .Some(ti) {
+        if ws_obj_ts(ti, ["clientStartTime", "clientRpcSendTime", "clientEndTime", "clientSettleTime"]) is .Some(x) {
+            return .Some(x)
+        }
+    }
+    if v.get_view("metadata") is .Some(md) {
+        if ws_obj_ts(md, ["timestamp", "createdAt", "time"]) is .Some(x) {
+            return .Some(x)
+        }
+        if md.get_view("timestamp") is .Some(t) {
+            if ws_json_ts_ms(t) is .Some(x) { return .Some(x) }
+        }
+    }
+    ws_obj_ts(v, ["clientStartTime", "clientRpcSendTime", "clientEndTime", "clientSettleTime"])
+}
+
+priv fn ws_object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let n = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+            for i in 0..n {
+                out.push((ks[i].clone(), vs[i].clone()))
+            }
+        }
+        .Null => {}
+        .Bool { .. } => {}
+        .Number { .. } => {}
+        .Str { .. } => {}
+        .List { .. } => {}
+    }
+    out
+}
+
+priv fn ws_extract_text(v: view std.json.Value, depth: u64) -> str {
+    if depth > 6 { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_array() {
+        let out = ""
+        let n = v.len()
+        for i in 0..n {
+            let .Some(item) = v.at_view(i) else { continue }
+            let part = ws_extract_text(item, depth + 1)
+            if part.trim().len() == 0 { continue }
+            if out.len() > 0 { out.push("\n") }
+            out.push(part)
+        }
+        return out
+    }
+    if v.is_object() {
+        let keys: [str] = ["text", "content", "message", "response", "prompt", "body", "value", "parts"]
+        for key in keys {
+            if v.get_view(key) is .Some(x) {
+                let out = ws_extract_text(x, depth + 1)
+                if out.trim().len() > 0 { return out }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ws_message_role(msg: view std.json.Value) -> str {
+    let fields: [str] = ["role", "type", "author", "sender"]
+    for field in fields {
+        if msg.get_view(field) is .Some(x) {
+            if x.as_i64() is .Some(n) {
+                if n == 1i64 { return "user" }
+                if n == 2i64 { return "assistant" }
+            }
+            if x.as_str() is .Some(s) {
+                let low = std.text.ascii_lower_str(s.trim())
+                if low == "user" || low == "human" || low == "prompt" || low == "1" { return "user" }
+                if low == "assistant" || low == "ai" || low == "model" || low == "cascade" || low == "bot" || low == "2" { return "assistant" }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ws_message_id(msg: view std.json.Value, idx: u64) -> str {
+    ws_jstr_ne(msg, "id") ?? ws_jstr_ne(msg, "messageId") ?? ws_jstr_ne(msg, "bubbleId") ?? ws_jstr_ne(msg, "uuid") ?? ws_jstr_ne(msg, "stepId") ?? "m$idx"
+}
+
+priv fn ws_message_text(msg: view std.json.Value) -> str {
+    if ws_jstr(msg, "text") is .Some(s) {
+        if s.trim().len() > 0 { return s }
+    }
+    let fields: [str] = ["content", "message", "response", "prompt", "body"]
+    for field in fields {
+        if msg.get_view(field) is .Some(x) {
+            let out = ws_extract_text(x, 0)
+            if out.trim().len() > 0 { return out }
+        }
+    }
+    ""
+}
+
+priv fn ws_messages_view(conv: view std.json.Value) -> Option<view std.json.Value> {
+    let keys: [str] = ["messages", "bubbles", "conversation", "turns", "steps"]
+    for key in keys {
+        if conv.get_view(key) is .Some(x) {
+            if x.is_array() { return .Some(x) }
+        }
+    }
+    .None
+}
+
+priv fn ws_is_conversation(conv: view std.json.Value) -> bool {
+    if !conv.is_object() { return false }
+    ws_messages_view(conv).is_some()
+}
+
+priv fn ws_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn ws_push_event(
+    mut acc: WsAcc,
+    session_id: str,
+    item_key: str,
+    block_idx: u64,
+    kind: str,
+    started_at: str,
+    title: str,
+    payload_json: str,
+) {
+    let id_source = "windsurf|${session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    if acc.seen.contains(id) { return }
+    let _ = acc.seen.insert(id.clone())
+    let t = if title.trim().len() == 0 { recap.clean_title(kind, WS_TITLE_MAX) } else { title.clone() }
+    acc.events.push(Event {
+        id: id
+        source: "windsurf"
+        kind: recap.own_text(kind)
+        started_at: started_at.clone()
+        ended_at: .None
+        project_id: .None
+        title: .Some(t)
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: acc.created_at.clone()
+    })
+}
+
+priv fn ws_payload_message(
+    session_id: str,
+    item_key: str,
+    text: str,
+    folder: str,
+    wsid: str,
+    conv_title: str,
+    store_key: str,
+) -> str {
+    let b = std.json.object()
+    if folder.trim().len() > 0 {
+        let f = recap.redact_secrets(folder.trim())
+        b.push("cwd", ws_vstr(f.clone()))
+        b.push("project_dir", ws_vstr(f))
+    }
+    b.push("message_id", ws_vstr(item_key))
+    b.push("native_kind", ws_vstr("cascade"))
+    b.push("session_id", ws_vstr(session_id))
+    b.push("store_key", ws_vstr(recap.truncate_chars(recap.redact_secrets(store_key), 200)))
+    b.push("text", ws_vstr(recap.truncate_chars(recap.redact_secrets(text), WS_TEXT_MAX)))
+    if conv_title.trim().len() > 0 {
+        b.push("conversation_title", ws_vstr(recap.clean_title(conv_title, 160)))
+    }
+    if wsid.trim().len() > 0 {
+        b.push("workspace_id", ws_vstr(wsid.trim()))
+    }
+    b.finish().encode()
+}
+
+priv fn ws_emit_message(
+    mut acc: WsAcc,
+    session_id: str,
+    item_key: str,
+    block_idx: u64,
+    role: str,
+    ts_ms: i64,
+    text: str,
+    folder: str,
+    wsid: str,
+    conv_title: str,
+    store_key: str,
+) {
+    if ts_ms * 1_000_000i64 < acc.start_ns || ts_ms * 1_000_000i64 >= acc.end_ns { return }
+    if text.trim().len() == 0 { return }
+    let kind = if role == "user" { "prompt" } else { "assistant_text" }
+    let title = recap.clean_title(text, WS_TITLE_MAX)
+    let payload = ws_payload_message(session_id, item_key, text, folder, wsid, conv_title, store_key)
+    ws_push_event(mut acc, session_id, item_key, block_idx, kind, ws_ms_rfc(ts_ms), title, payload)
+}
+
+priv fn ws_read_workspace_folder(path: str) -> str needs { std.sys.Fs } {
+    if !ws_is_regular_file(path) { return "" }
+    let res = try std.sys.Fs.read(path)
+    let .Ok(bytes) = res else { return "" }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text)? }
+    let .Ok(v) = parsed else { return "" }
+    let .Some(f) = ws_jstr(v, "folder") else { return "" }
+    ws_decode_file_uri(f)
+}
+
+priv fn ws_decode_file_uri(raw: str) -> str {
+    let s = raw.trim()
+    let body = if s.starts_with("file://") { s[7..].clone() } else { s.clone() }
+    if body.contains("%20") { return body.replace("%20", " ") }
+    body
+}
+
+priv fn ws_table_exists(mut db: bsqlite.Database, want: str) -> bool needs { std.sys.Fs } {
+    let res = try db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+    let .Ok(rs) = res else { return false }
+    for i in 0..rs.len() {
+        let .Some(cell) = rs.cell(i, 0) else { continue }
+        if cell.is_null() { continue }
+        if cell.as_str() is .Some(s) {
+            if s == want { return true }
+        }
+    }
+    false
+}
+
+priv fn ws_cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rs.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_str()
+}
+
+priv fn ws_scan_db(db_path: str, wsid: str, folder: str, req: CollectRequest, mut acc: WsAcc) needs { std.sys.Env, std.sys.Fs } {
+    let tmp_r = try std.r#test.TempDir.with_prefix("recap-windsurf-")
+    let tmp = match tmp_r {
+        .Ok(t) => t
+        .Err(_) => return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let .Some(snap) = ws_copy_db_snapshot(db_path, dir, "state.vscdb") else { return }
+    let open_r = try bsqlite.Database.open(snap)
+    let db = match open_r {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    acc.db_count += 1
+    if !ws_table_exists(mut db, "ItemTable") { return }
+    let sql = "SELECT key, value FROM ItemTable WHERE key LIKE '%chat%' OR key LIKE '%cascade%' OR key LIKE '%conversation%' OR key LIKE '%codeium%' OR key LIKE '%windsurf%' ORDER BY key ASC"
+    let res = try db.query(sql)
+    let .Ok(rs) = res else { return }
+    for i in 0..rs.len() {
+        let .Some(key) = ws_cell_text(rs, i, 0) else { continue }
+        let .Some(raw) = ws_cell_text(rs, i, 1) else { continue }
+        let low = std.text.ascii_lower_str(key)
+        if low.contains("auth") || low.contains("configuration") || low.contains("education") || low.contains("settings") || low.contains("changelog") {
+            continue
+        }
+        let parsed = try { std.json.Value.parse(raw)? }
+        let .Ok(data) = parsed else { continue }
+        ws_process_node(key.clone(), data, "", wsid, folder, key, 0, req, mut acc)
+    }
+}
+
+priv fn ws_process_node(
+    key: str,
+    node: std.json.Value,
+    fallback_id: str,
+    wsid: str,
+    folder: str,
+    origin_key: str,
+    depth: u64,
+    req: CollectRequest,
+    mut acc: WsAcc,
+) {
+    if depth > 6 { return }
+    if node.is_array() {
+        let n = node.len()
+        for i in 0..n {
+            let .Some(item) = node.at_view(i) else { continue }
+            ws_process_node("${key}#${i}", item.to_owned(), "", wsid, folder, origin_key.clone(), depth + 1, req, mut acc)
+        }
+        return
+    }
+    if !node.is_object() { return }
+    if ws_is_conversation(node) {
+        ws_process_conversation(key, node, fallback_id, wsid, folder, origin_key.clone(), req, mut acc)
+        return
+    }
+
+    let entries = ws_object_entries(node)
+    for entry in entries {
+        let k = entry.0
+        let v = entry.1
+        if k == "tabs" || k == "conversations" || k == "sessions" || k == "chats" || k == "threads" {
+            if v.is_array() {
+                let n = v.len()
+                for i in 0..n {
+                    let .Some(item) = v.at_view(i) else { continue }
+                    ws_process_node("${key}.${k}#${i}", item.to_owned(), "", wsid, folder, origin_key.clone(), depth + 1, req, mut acc)
+                }
+            } else if v.is_object() {
+                let sub_entries = ws_object_entries(v)
+                for sub in sub_entries {
+                    let sub_id = sub.0
+                    let sub_val = sub.1
+                    if ws_is_conversation(sub_val) || sub_val.is_array() {
+                        ws_process_node("${key}.${k}.${sub_id}", sub_val, sub_id.clone(), wsid, folder, origin_key.clone(), depth + 1, req, mut acc)
+                    } else if sub_val.is_object() {
+                        ws_process_conversation("${key}.${k}.${sub_id}", sub_val, sub_id.clone(), wsid, folder, origin_key.clone(), req, mut acc)
+                    }
+                }
+            }
+        } else if k == "data" || k == "state" || k == "cascade" || k == "chat" || k == "history" || k == "result" {
+            if v.is_object() || v.is_array() {
+                ws_process_node("${key}.${k}", v, fallback_id.clone(), wsid, folder, origin_key.clone(), depth + 1, req, mut acc)
+            }
+        } else if v.is_object() || v.is_array() {
+            if ws_is_conversation(v) {
+                ws_process_conversation("${key}.${k}", v, k.clone(), wsid, folder, origin_key.clone(), req, mut acc)
+            } else if k == "conversation" {
+                ws_process_node("${key}.${k}", v, fallback_id.clone(), wsid, folder, origin_key.clone(), depth + 1, req, mut acc)
+            }
+        }
+    }
+}
+
+priv fn ws_process_conversation(
+    key: str,
+    conv: std.json.Value,
+    fallback_id: str,
+    wsid: str,
+    folder: str,
+    origin_key: str,
+    req: CollectRequest,
+    mut acc: WsAcc,
+) {
+    let mut_id = ws_conv_id(conv)
+    if mut_id.len() == 0 { mut_id = fallback_id.trim().clone() }
+    if mut_id.len() == 0 { mut_id = key.clone() }
+    if mut_id.len() == 0 { return }
+    let title = ws_jstr_ne(conv, "title") ?? ws_jstr_ne(conv, "name") ?? ""
+    let created_ms = ws_obj_ts(conv, ["createdAt", "created_at", "timestamp", "startedAt", "created"])
+    let updated_ms = ws_obj_ts(conv, ["updatedAt", "lastUpdatedAt", "updated_at"])
+    let .Some(msgs) = ws_messages_view(conv) else { return }
+    if msgs.len() == 0 { return }
+    acc.conv_count += 1
+
+    let list: Vec<WsMsg> = Vec.new<WsMsg>()
+    let n = msgs.len()
+    for idx in 0..n {
+        let .Some(m) = msgs.at_view(idx) else { continue }
+        let role = ws_message_role(m)
+        if role.len() == 0 { continue }
+        let text = ws_message_text(m)
+        if text.trim().len() == 0 { continue }
+        let mid = ws_message_id(m, idx)
+        let ts = ws_value_ts_field(m)
+        list.push(WsMsg { id: mid, role: role, text: text, ts_ms: ts, block_idx: idx })
+    }
+    let last_opt: Option<i64> = created_ms
+    for i in 0..list.len() {
+        let m = list[i]
+        let ts_opt: Option<i64> = match m.ts_ms {
+            .Some(x) => .Some(x)
+            .None => {
+                if last_opt is .Some(l) {
+                    .Some(l)
+                } else {
+                    let next_opt: Option<i64> = .None
+                    let j = i + 1
+                    while j < list.len() {
+                        if list[j].ts_ms is .Some(x) { next_opt = .Some(x); break }
+                        j += 1
+                    }
+                    if next_opt is .Some(nx) { .Some(nx) } else if updated_ms is .Some(u) { .Some(u) } else { .None }
+                }
+            }
+        }
+        let .Some(ts_ms) = ts_opt else { continue }
+        last_opt = .Some(ts_ms)
+        ws_emit_message(mut acc, mut_id, m.id, m.block_idx, m.role, ts_ms, m.text, folder, wsid, title, origin_key.clone())
+    }
+}
+
+priv fn ws_conv_id(conv: view std.json.Value) -> str {
+    if ws_jstr_ne(conv, "id") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "conversationId") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "sessionId") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "cascadeId") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "tabId") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "threadId") is .Some(s) { return s }
+    if ws_jstr_ne(conv, "chatId") is .Some(s) { return s }
+    ""
+}
+
+priv fn ws_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            let id_cmp = std.text.cmp(events[j - 1].id, events[j].id)
+            let swap = if cmp is .Greater { true } else if cmp is .Less { false } else { id_cmp is .Greater }
+            if !swap { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}

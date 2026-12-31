@@ -1,0 +1,842 @@
+namespace recap
+
+//! Cursor IDE/CLI collector.
+//!
+//! Reads (all read-only, via snapshot copies for SQLite):
+//!   - `~/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes` file edits)
+//!   - `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`
+//!     (`cursorDiskKV` `composerData:<composerId>` JSON conversations)
+//!   - `~/Library/Application Support/Cursor/User/workspaceStorage/*/state.vscdb`
+//!     + `workspace.json` (composer -> workspace folder mapping)
+//!   - `~/.cursor/projects/**/*.jsonl` (best-effort JSONL agent transcripts;
+//!     absent on many installs)
+//!
+//! Newer Cursor builds that keep messages in encrypted/opaque stores are skipped.
+
+priv const CUR_TITLE_MAX: u64 = 200
+priv const CUR_TEXT_MAX: u64 = 2000
+priv const CUR_PATH_MAX: u64 = 120
+priv const CUR_STORE: str = "state.vscdb"
+
+priv struct CurAcc {
+    start_ns: i64
+    end_ns: i64
+    created_at: str
+    events: Vec<Event>
+    seen: Set<str>
+    warnings: Vec<str>
+    db_count: u64
+    transcript_count: u64
+}
+
+priv struct CurMapEntry {
+    composer_id: str
+    folder: str
+    wsid: str
+}
+
+priv struct CurIdx {
+    entries: Vec<CurMapEntry>
+    folders: Vec<(str, str)>
+}
+
+priv struct CurBubble {
+    id: str
+    role: str
+    text: str
+    ts_ms: Option<i64>
+    block_idx: u64
+}
+
+pub fn collect_cursor(
+    cfg: AgentConfig,
+    req: CollectRequest,
+    tr: Trace,
+) -> CollectOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CollectorError } {
+    let explicit = cfg.path is .Some(_)
+    let home = recap.home_dir()
+    let cursor_home: str = if cfg.path is .Some(p) { recap.expand_tilde(p) } else { std.path.join(home, ".cursor") }
+    if explicit && !cur_is_dir(cursor_home) {
+        tr.line("cursor", "store not found ($cursor_home)")
+        return empty_outcome()
+    }
+    let user_dir: str = if explicit {
+        let u = std.path.join(cursor_home, "User")
+        if cur_is_dir(u) {
+            u
+        } else if cur_is_dir(std.path.join(cursor_home, "globalStorage")) || cur_is_dir(std.path.join(cursor_home, "workspaceStorage")) {
+            cursor_home.clone()
+        } else {
+            ""
+        }
+    } else {
+        let mac_user = std.path.join(home, "Library/Application Support/Cursor/User")
+        let linux_user = std.path.join(home, ".config/Cursor/User")
+        if cur_is_dir(mac_user) { mac_user } else if cur_is_dir(linux_user) { linux_user } else { "" }
+    }
+    let projects_dir: str = if cur_is_dir(std.path.join(cursor_home, "projects")) {
+        std.path.join(cursor_home, "projects")
+    } else if !explicit && cur_is_dir(std.path.join(home, ".cursor/projects")) {
+        std.path.join(home, ".cursor/projects")
+    } else {
+        ""
+    }
+    let ai_db: str = if cur_is_regular_file(std.path.join(cursor_home, "ai-tracking/ai-code-tracking.db")) {
+        std.path.join(cursor_home, "ai-tracking/ai-code-tracking.db")
+    } else if cur_is_regular_file(std.path.join(cursor_home, "ai-code-tracking.db")) {
+        std.path.join(cursor_home, "ai-code-tracking.db")
+    } else if !explicit && cur_is_regular_file(std.path.join(home, ".cursor/ai-tracking/ai-code-tracking.db")) {
+        std.path.join(home, ".cursor/ai-tracking/ai-code-tracking.db")
+    } else {
+        ""
+    }
+    if !explicit && !cur_is_dir(cursor_home) && user_dir.len() == 0 {
+        tr.line("cursor", "store not found ($cursor_home)")
+        return empty_outcome()
+    }
+    if ai_db.len() == 0 && user_dir.len() == 0 && projects_dir.len() == 0 {
+        tr.line("cursor", "no sessions found ($cursor_home)")
+        return empty_outcome()
+    }
+
+    let acc = CurAcc {
+        start_ns: req.start.ns
+        end_ns: req.end.ns
+        created_at: recap.now_rfc3339()
+        events: Vec.new<Event>()
+        seen: Set.new<str>()
+        warnings: Vec.new<str>()
+        db_count: 0
+        transcript_count: 0
+    }
+    let idx = CurIdx { entries: Vec.new<CurMapEntry>(), folders: Vec.new<(str, str)>() }
+
+    if user_dir.len() > 0 {
+        cur_scan_workspace_storage(user_dir, mut idx, mut acc)
+        let global_db = std.path.join(user_dir, "globalStorage/state.vscdb")
+        if cur_is_regular_file(global_db) {
+            cur_scan_global_state_db(global_db, req, mut idx, mut acc)
+        }
+    }
+    if ai_db.len() > 0 {
+        cur_scan_ai_tracking(ai_db, req, mut acc)
+    }
+    if projects_dir.len() > 0 {
+        cur_scan_projects(projects_dir, req, mut acc)
+    }
+
+    if acc.db_count == 0 && acc.transcript_count == 0 {
+        tr.line("cursor", "no sessions found ($cursor_home)")
+        return empty_outcome()
+    }
+    cur_sort_events(mut acc.events)
+    let out_events = acc.events.clone()
+    let out_warnings = acc.warnings.clone()
+    let cursor: Option<str> = if out_events.len() > 0 {
+        .Some(out_events[out_events.len() - 1].started_at.clone())
+    } else {
+        .None
+    }
+    let nevents = out_events.len()
+    let ndb = acc.db_count
+    let nfiles = acc.transcript_count
+    tr.line("cursor", "$cursor_home: ${ndb} db(s), ${nfiles} transcript file(s), ${nevents} event(s) in window")
+    CollectOutcome { events: out_events, cursor: cursor, warnings: out_warnings }
+}
+
+priv fn cur_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.lstat(path)
+    match res {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn cur_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn cur_copy_db_snapshot(path: str, dest_dir: str, leaf: str) -> Option<str> needs { std.sys.Fs } {
+    let dest = std.path.join(dest_dir, leaf)
+    let res = try std.sys.Fs.copy_file(path, dest)
+    match res {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let suffixes: [str] = ["-wal", "-shm"]
+    for suffix in suffixes {
+        let src = "$path$suffix"
+        if cur_is_regular_file(src) {
+            let dst = "$dest$suffix"
+            let r = try std.sys.Fs.copy_file(src, dst)
+            match r {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    .Some(dest)
+}
+
+priv fn cur_ts_ms(ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ms * 1_000_000i64 }
+}
+
+priv fn cur_ms_rfc(ms: i64) -> str {
+    recap.format_rfc3339(cur_ts_ms(ms))
+}
+
+priv fn cur_num_ts_ms(n: i64) -> i64 {
+    if n > 100_000_000_000i64 {
+        n
+    } else if n > 1_000_000_000i64 {
+        n * 1000i64
+    } else {
+        n
+    }
+}
+
+priv fn cur_parse_i64_loose(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == '-' { neg = true; i = 1 }
+    if i >= t.len() { return .None }
+    let acc: i64 = 0
+    let digits: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { break }
+        acc = acc * 10i64 + (c - '0').to_i64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    if neg { .Some(-acc) } else { .Some(acc) }
+}
+
+priv fn cur_json_ts_ms(v: view std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(cur_num_ts_ms(n)) }
+    if v.as_f64() is .Some(f) {
+        let n = f.to_i64()
+        return .Some(cur_num_ts_ms(n))
+    }
+    if v.as_str() is .Some(s) {
+        if recap.parse_rfc3339(s) is .Some(t) { return .Some(t.ns / 1_000_000i64) }
+        if cur_parse_i64_loose(s) is .Some(n) { return .Some(cur_num_ts_ms(n)) }
+    }
+    .None
+}
+
+priv fn cur_jstr(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn cur_jstr_ne(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = cur_jstr(v, key) else { return .None }
+    if s.trim().len() == 0 { return .None }
+    .Some(s)
+}
+
+priv fn cur_jbool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        return x.as_bool() ?? false
+    }
+    false
+}
+
+priv fn cur_obj_ts(v: view std.json.Value, keys: [str]) -> Option<i64> {
+    for key in keys {
+        if v.get_view(key) is .Some(x) {
+            if cur_json_ts_ms(x) is .Some(ts) { return .Some(ts) }
+        }
+    }
+    .None
+}
+
+priv fn cur_value_ts_field(v: view std.json.Value) -> Option<i64> {
+    if cur_obj_ts(v, ["timestamp", "createdAt", "created_at", "timestampMs", "time", "ts", "startedAt"]) is .Some(x) {
+        return .Some(x)
+    }
+    if v.get_view("timingInfo") is .Some(ti) {
+        if cur_obj_ts(ti, ["clientStartTime", "clientRpcSendTime", "clientEndTime", "clientSettleTime"]) is .Some(x) {
+            return .Some(x)
+        }
+    }
+    cur_obj_ts(v, ["clientStartTime", "clientRpcSendTime", "clientEndTime", "clientSettleTime"])
+}
+
+priv fn cur_jplain(v: view std.json.Value, depth: u64) -> str {
+    if depth > 8 { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_array() {
+        let out = ""
+        let n = v.len()
+        for i in 0..n {
+            let .Some(item) = v.at_view(i) else { continue }
+            let part = cur_jplain(item, depth + 1)
+            if part.len() == 0 { continue }
+            if out.len() > 0 { out.push("\n") }
+            out.push(part)
+        }
+        return out
+    }
+    if v.is_object() {
+        let keys: [str] = ["text", "children", "root", "content", "value"]
+        for key in keys {
+            if v.get_view(key) is .Some(x) {
+                let out = cur_jplain(x, depth + 1)
+                if out.len() > 0 { return out }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cur_bubble_role(b: view std.json.Value) -> str {
+    let raw = ""
+    if b.get_view("type") is .Some(t) {
+        if t.as_i64() is .Some(n) {
+            if n == 1i64 { return "user" }
+            if n == 2i64 { return "assistant" }
+        }
+        if t.as_str() is .Some(s) { raw = s.clone() }
+    }
+    if raw.len() == 0 {
+        if cur_jstr(b, "role") is .Some(s) { raw = s }
+    }
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "user" || low == "human" || low == "prompt" || low == "1" { return "user" }
+    if low == "assistant" || low == "ai" || low == "model" || low == "cascade" || low == "2" { return "assistant" }
+    ""
+}
+
+priv fn cur_bubble_text(b: view std.json.Value) -> str {
+    if cur_jstr(b, "text") is .Some(s) {
+        if s.trim().len() > 0 { return s }
+    }
+    if b.get_view("richText") is .Some(rt) {
+        if rt.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if trimmed.starts_with("{") || trimmed.starts_with("[") {
+                let parsed = try { std.json.Value.parse(trimmed)? }
+                if parsed is .Ok(pv) {
+                    let txt = cur_jplain(pv, 0)
+                    if txt.trim().len() > 0 { return txt }
+                }
+            }
+        } else {
+            let txt = cur_jplain(rt, 0)
+            if txt.trim().len() > 0 { return txt }
+        }
+    }
+    if cur_jstr(b, "content") is .Some(s) { return s }
+    ""
+}
+
+priv fn cur_vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn cur_vopt(o: Option<str>) -> std.json.Value {
+    if o is .Some(s) { std.json.Value.Str { value: s.clone() } } else { std.json.Value.Null }
+}
+
+priv fn cur_push_event(
+    mut acc: CurAcc,
+    session_id: str,
+    item_key: str,
+    block_idx: u64,
+    kind: str,
+    started_at: str,
+    title: str,
+    payload_json: str,
+) {
+    let id_source = "cursor|${session_id}|${item_key}|${block_idx}"
+    let hash = recap.sha256_hex(id_source)
+    let id = "evt_${hash[..16].clone()}"
+    if acc.seen.contains(id) { return }
+    let _ = acc.seen.insert(id.clone())
+    let t = if title.trim().len() == 0 { recap.clean_title(kind, CUR_TITLE_MAX) } else { title.clone() }
+    acc.events.push(Event {
+        id: id
+        source: "cursor"
+        kind: recap.own_text(kind)
+        started_at: started_at.clone()
+        ended_at: .None
+        project_id: .None
+        title: .Some(t)
+        payload_json: payload_json.clone()
+        confidence: 0.0
+        created_at: acc.created_at.clone()
+    })
+}
+
+priv fn cur_payload_message(
+    session_id: str,
+    item_key: str,
+    text: str,
+    folder: str,
+    wsid: str,
+    conv_title: str,
+    native_kind: str,
+    store: str,
+) -> str {
+    let b = std.json.object()
+    if folder.trim().len() > 0 {
+        let f = recap.redact_secrets(folder.trim())
+        b.push("cwd", cur_vstr(f.clone()))
+        b.push("project_dir", cur_vstr(f))
+    }
+    b.push("message_id", cur_vstr(item_key))
+    b.push("native_kind", cur_vstr(native_kind))
+    b.push("session_id", cur_vstr(session_id))
+    b.push("store", cur_vstr(store))
+    b.push("text", cur_vstr(recap.truncate_chars(recap.redact_secrets(text), CUR_TEXT_MAX)))
+    if conv_title.trim().len() > 0 {
+        b.push("conversation_title", cur_vstr(recap.clean_title(conv_title, 160)))
+    }
+    if wsid.trim().len() > 0 {
+        b.push("workspace_id", cur_vstr(wsid.trim()))
+    }
+    b.finish().encode()
+}
+
+priv fn cur_emit_message(
+    mut acc: CurAcc,
+    session_id: str,
+    item_key: str,
+    block_idx: u64,
+    role: str,
+    ts_ms: i64,
+    text: str,
+    folder: str,
+    wsid: str,
+    conv_title: str,
+    store: str,
+) {
+    if ts_ms * 1_000_000i64 < acc.start_ns || ts_ms * 1_000_000i64 >= acc.end_ns { return }
+    if text.trim().len() == 0 { return }
+    let kind = if role == "user" { "prompt" } else { "assistant_text" }
+    let title = recap.clean_title(text, CUR_TITLE_MAX)
+    let payload = cur_payload_message(session_id, item_key, text, folder, wsid, conv_title, "composer", store)
+    cur_push_event(mut acc, session_id, item_key, block_idx, kind, cur_ms_rfc(ts_ms), title, payload)
+}
+
+priv fn cur_lookup_entry(idx: CurIdx, cid: str) -> CurMapEntry {
+    for e in idx.entries {
+        if e.composer_id == cid {
+            if e.folder.len() > 0 || e.wsid.len() > 0 { return e.clone() }
+        }
+    }
+    for e in idx.entries {
+        if e.composer_id == cid { return e.clone() }
+    }
+    CurMapEntry { composer_id: "", folder: "", wsid: "" }
+}
+
+priv fn cur_lookup_folder(idx: CurIdx, wsid: str) -> str {
+    for f in idx.folders {
+        if f.0 == wsid { return f.1.clone() }
+    }
+    ""
+}
+
+priv fn cur_idx_has_entry(idx: CurIdx, cid: str) -> bool {
+    for e in idx.entries {
+        if e.composer_id == cid { return true }
+    }
+    false
+}
+
+priv fn cur_scan_workspace_storage(user_dir: str, mut idx: CurIdx, mut acc: CurAcc) needs { std.sys.Fs, std.sys.Env } {
+    let ws_root = std.path.join(user_dir, "workspaceStorage")
+    if !cur_is_dir(ws_root) { return }
+    let listing = try std.sys.Fs.list(ws_root)
+    let .Ok(entries) = listing else { return }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let wsid = e.name.clone()
+        let ws_dir = std.path.join(ws_root, e.name)
+        let folder = cur_read_workspace_folder(std.path.join(ws_dir, "workspace.json"))
+        if folder.len() > 0 {
+            idx.folders.push((wsid.clone(), folder.clone()))
+        }
+        let db_path = std.path.join(ws_dir, "state.vscdb")
+        if cur_is_regular_file(db_path) {
+            cur_scan_workspace_state_db(db_path, wsid, folder, mut idx, mut acc)
+        }
+    }
+}
+
+priv fn cur_read_workspace_folder(path: str) -> str needs { std.sys.Fs } {
+    if !cur_is_regular_file(path) { return "" }
+    let res = try std.sys.Fs.read(path)
+    let .Ok(bytes) = res else { return "" }
+    let text = std.text.from_utf8_lossy(bytes)
+    let parsed = try { std.json.Value.parse(text)? }
+    let .Ok(v) = parsed else { return "" }
+    let .Some(f) = cur_jstr(v, "folder") else { return "" }
+    cur_decode_file_uri(f)
+}
+
+priv fn cur_decode_file_uri(raw: str) -> str {
+    let s = raw.trim()
+    let body = if s.starts_with("file://") { s[7..].clone() } else { s.clone() }
+    if body.contains("%20") {
+        return body.replace("%20", " ")
+    }
+    body
+}
+
+priv fn cur_table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let res = try db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+    let .Ok(rs) = res else { return out }
+    for i in 0..rs.len() {
+        if cur_cell_text(rs, i, 0) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn cur_cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rs.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_str()
+}
+
+priv fn cur_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(cell) = rs.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_i64()
+}
+
+priv fn cur_scan_workspace_state_db(db_path: str, wsid: str, folder: str, mut idx: CurIdx, mut acc: CurAcc) needs { std.sys.Env, std.sys.Fs } {
+    let tmp_r = try std.r#test.TempDir.with_prefix("recap-cursor-ws-")
+    let tmp = match tmp_r {
+        .Ok(t) => t
+        .Err(_) => return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let .Some(snap) = cur_copy_db_snapshot(db_path, dir, "state.vscdb") else { return }
+    let open_r = try bsqlite.Database.open(snap)
+    let db = match open_r {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    cur_table_names(mut db)
+    acc.db_count += 1
+    let res = try db.query_params("SELECT value FROM ItemTable WHERE key = ?1", [bsqlite.OwnedVal.text("composer.composerData")])
+    let .Ok(rs) = res else { return }
+    if rs.len() == 0 { return }
+    let .Some(raw) = cur_cell_text(rs, 0, 0) else { return }
+    let parsed = try { std.json.Value.parse(raw)? }
+    let .Ok(data) = parsed else { return }
+    if data.get_view("allComposers") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0..n {
+                let .Some(c) = arr.at_view(i) else { continue }
+                let .Some(cid) = cur_jstr_ne(c, "composerId") else { continue }
+                if !cur_idx_has_entry(idx, cid) {
+                    idx.entries.push(CurMapEntry { composer_id: cid, folder: folder.clone(), wsid: wsid.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn cur_scan_global_state_db(db_path: str, req: CollectRequest, mut idx: CurIdx, mut acc: CurAcc) needs { std.sys.Env, std.sys.Fs } {
+    let tmp_r = try std.r#test.TempDir.with_prefix("recap-cursor-global-")
+    let tmp = match tmp_r {
+        .Ok(t) => t
+        .Err(_) => return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let .Some(snap) = cur_copy_db_snapshot(db_path, dir, "state.vscdb") else { return }
+    let open_r = try bsqlite.Database.open(snap)
+    let db = match open_r {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let tables = cur_table_names(mut db)
+    acc.db_count += 1
+
+    if tables.contains("composerHeaders") {
+        let r = try db.query("SELECT composerId, workspaceId FROM composerHeaders ORDER BY composerId ASC")
+        let .Ok(rs) = r else { return }
+        for i in 0..rs.len() {
+            let .Some(cid) = cur_cell_text(rs, i, 0) else { continue }
+            let wsid = cur_cell_text(rs, i, 1) ?? ""
+            if cur_idx_has_entry(idx, cid) { continue }
+            let folder = cur_lookup_folder(idx, wsid)
+            idx.entries.push(CurMapEntry { composer_id: cid, folder: folder, wsid: wsid })
+        }
+    }
+
+    if !tables.contains("cursorDiskKV") { return }
+    let r2 = try db.query("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' ORDER BY key ASC")
+    let .Ok(rs2) = r2 else { return }
+    for i in 0..rs2.len() {
+        let .Some(key) = cur_cell_text(rs2, i, 0) else { continue }
+        let .Some(raw) = cur_cell_text(rs2, i, 1) else { continue }
+        if key.len() <= 13 { continue }
+        let cid = key[13..].clone()
+        let parsed = try { std.json.Value.parse(raw)? }
+        let .Ok(data) = parsed else { continue }
+        let info = cur_lookup_entry(idx, cid)
+        cur_process_composer(cid, data, info.folder, info.wsid, req, mut acc)
+    }
+}
+
+priv fn cur_process_composer(
+    composer_id: str,
+    data: std.json.Value,
+    folder: str,
+    wsid_in: str,
+    req: CollectRequest,
+    mut acc: CurAcc,
+) {
+    if !data.is_object() { return }
+    let title = cur_jstr(data, "name") ?? ""
+    let created_ms = cur_obj_ts(data, ["createdAt", "created_at", "timestamp"])
+    let updated_ms = cur_obj_ts(data, ["lastUpdatedAt", "updatedAt", "updated_at"])
+    let mut_wsid = wsid_in.clone()
+    if mut_wsid.len() == 0 {
+        if data.get_view("workspaceIdentifier") is .Some(wi) {
+            if cur_jstr(wi, "id") is .Some(id) { mut_wsid = id }
+        }
+    }
+    if data.get_view("conversation") is .Some(conv) {
+        if conv.is_array() {
+            cur_process_bubbles(composer_id, title, folder, mut_wsid, created_ms, updated_ms, conv, req, mut acc)
+        }
+    }
+}
+
+priv fn cur_process_bubbles(
+    composer_id: str,
+    title: str,
+    folder: str,
+    wsid: str,
+    created_ms: Option<i64>,
+    updated_ms: Option<i64>,
+    conv: view std.json.Value,
+    req: CollectRequest,
+    mut acc: CurAcc,
+) {
+    let bubbles: Vec<CurBubble> = Vec.new<CurBubble>()
+    let n = conv.len()
+    for idx in 0..n {
+        let .Some(b) = conv.at_view(idx) else { continue }
+        if cur_jbool(b, "isThought") { continue }
+        if cur_jbool(b, "isCapabilityIteration") { continue }
+        let role = cur_bubble_role(b)
+        if role.len() == 0 { continue }
+        let text = cur_bubble_text(b)
+        if text.trim().len() == 0 { continue }
+        let bid = cur_jstr_ne(b, "bubbleId") ?? cur_jstr_ne(b, "id") ?? "bubble-$idx"
+        let ts = cur_value_ts_field(b)
+        bubbles.push(CurBubble { id: bid, role: role, text: text, ts_ms: ts, block_idx: idx })
+    }
+    let last_opt: Option<i64> = created_ms
+    for i in 0..bubbles.len() {
+        let b = bubbles[i]
+        let ts_opt: Option<i64> = match b.ts_ms {
+            .Some(x) => .Some(x)
+            .None => {
+                if last_opt is .Some(l) {
+                    .Some(l)
+                } else {
+                    let next_opt: Option<i64> = .None
+                    let j = i + 1
+                    while j < bubbles.len() {
+                        if bubbles[j].ts_ms is .Some(x) { next_opt = .Some(x); break }
+                        j += 1
+                    }
+                    if next_opt is .Some(nx) { .Some(nx) } else if updated_ms is .Some(u) { .Some(u) } else { .None }
+                }
+            }
+        }
+        let .Some(ms) = ts_opt else { continue }
+        if b.ts_ms is .Some(_) || last_opt is .None {
+            last_opt = .Some(ms)
+        } else {
+            last_opt = .Some(ms)
+        }
+        cur_emit_message(mut acc, composer_id, b.id, b.block_idx, b.role, ms, b.text, folder, wsid, title, CUR_STORE)
+    }
+}
+
+priv fn cur_scan_ai_tracking(db_path: str, req: CollectRequest, mut acc: CurAcc) needs { std.sys.Env, std.sys.Fs } {
+    let tmp_r = try std.r#test.TempDir.with_prefix("recap-cursor-ai-")
+    let tmp = match tmp_r {
+        .Ok(t) => t
+        .Err(_) => return
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let .Some(snap) = cur_copy_db_snapshot(db_path, dir, "ai-code-tracking.db") else { return }
+    let open_r = try bsqlite.Database.open(snap)
+    let db = match open_r {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let tables = cur_table_names(mut db)
+    acc.db_count += 1
+    if !tables.contains("ai_code_hashes") { return }
+    let start_ms = req.start.ns / 1_000_000i64
+    let end_ms = req.end.ns / 1_000_000i64
+    let sql = "SELECT conversationId, timestamp, fileName, COALESCE(MAX(source), ''), COALESCE(MAX(fileExtension), ''), COALESCE(MAX(requestId), ''), COALESCE(MAX(model), ''), count(*) FROM ai_code_hashes WHERE timestamp >= ?1 AND timestamp < ?2 AND fileName IS NOT NULL AND fileName != '' GROUP BY conversationId, timestamp, fileName ORDER BY timestamp ASC, conversationId ASC, fileName ASC"
+    let res = try db.query_params(sql, [bsqlite.OwnedVal.Int(start_ms), bsqlite.OwnedVal.Int(end_ms)])
+    let .Ok(rs) = res else { return }
+    for i in 0..rs.len() {
+        let conv = cur_cell_text(rs, i, 0) ?? ""
+        let .Some(ts_ms) = cur_cell_i64(rs, i, 1) else { continue }
+        let .Some(file_name) = cur_cell_text(rs, i, 2) else { continue }
+        let source = cur_cell_text(rs, i, 3) ?? ""
+        let ext = cur_cell_text(rs, i, 4) ?? ""
+        let req_id = cur_cell_text(rs, i, 5) ?? ""
+        let model = cur_cell_text(rs, i, 6) ?? ""
+        let hash_count = cur_cell_i64(rs, i, 7) ?? 1i64
+        let session_id: str = if conv.trim().len() > 0 {
+            conv.clone()
+        } else if req_id.trim().len() > 0 {
+            req_id.clone()
+        } else {
+            "ai-tracking"
+        }
+        let item_key = "edit:${ts_ms}:${file_name}"
+        let b = std.json.object()
+        b.push("file_extension", cur_vstr(ext))
+        b.push("file_path", cur_vstr(recap.redact_secrets(file_name)))
+        b.push("hash_count", std.json.Value.from_u64(hash_count.to_u64()))
+        b.push("model", cur_vstr(model))
+        b.push("native_kind", cur_vstr("ai_code_hash"))
+        b.push("request_id", cur_vstr(req_id))
+        b.push("session_id", cur_vstr(session_id))
+        b.push("source", cur_vstr(source))
+        b.push("tool", cur_vstr("cursor_ai_tracking"))
+        let payload = b.finish().encode()
+        let title = recap.clean_title(file_name, CUR_PATH_MAX)
+        cur_push_event(mut acc, session_id, item_key, 0u64, "file_write", cur_ms_rfc(ts_ms), title, payload)
+    }
+}
+
+priv fn cur_walk_jsonl(dir: str, mut files: Vec<str>) needs { std.sys.Fs } {
+    let listing = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listing else { return }
+    for e in entries {
+        if e.kind == .File {
+            if e.name.ends_with(".jsonl") && e.name.len() > 6 {
+                files.push(std.path.join(dir, e.name))
+            }
+        } else if e.kind == .Dir {
+            cur_walk_jsonl(std.path.join(dir, e.name), mut files)
+        }
+    }
+}
+
+priv fn cur_scan_projects(projects_dir: str, req: CollectRequest, mut acc: CurAcc) needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new<str>()
+    cur_walk_jsonl(std.path.join(projects_dir, ""), mut files)
+    if files.len() == 0 { return }
+    for path in files {
+        let res = try std.sys.Fs.read(path)
+        let .Ok(bytes) = res else { continue }
+        acc.transcript_count += 1
+        let text = std.text.from_utf8_lossy(bytes)
+        let lines = text.lines()
+        let stem = cur_stem(path)
+        for line_idx in 0..lines.len() {
+            let trimmed = lines[line_idx].trim()
+            if trimmed.len() == 0 { continue }
+            let parsed = try { std.json.Value.parse(trimmed)? }
+            let .Ok(value) = parsed else { continue }
+            cur_process_transcript_line(value, line_idx, stem, path, req, mut acc)
+        }
+    }
+}
+
+priv fn cur_stem(path: str) -> str {
+    let name = recap.basename(path)
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+    }
+    if dot is .Some(d) && d > 0 { return name[..d].clone() }
+    name
+}
+
+priv fn cur_process_transcript_line(
+    value: std.json.Value,
+    line_idx: u64,
+    stem: str,
+    path: str,
+    req: CollectRequest,
+    mut acc: CurAcc,
+) {
+    if !value.is_object() { return }
+    let typ = (cur_jstr(value, "type") ?? cur_jstr(value, "role") ?? "").trim().clone()
+    let low = std.text.ascii_lower_str(typ)
+    let role = if low == "user" || low == "human" || low == "1" {
+        "user"
+    } else if low == "assistant" || low == "ai" || low == "2" {
+        "assistant"
+    } else {
+        return
+    }
+    let .Some(ts_ms) = cur_value_ts_field(value) else { return }
+    if ts_ms * 1_000_000i64 < acc.start_ns || ts_ms * 1_000_000i64 >= acc.end_ns { return }
+    let session_id = cur_jstr_ne(value, "sessionId") ?? cur_jstr_ne(value, "session_id") ?? cur_jstr_ne(value, "conversationId") ?? cur_jstr_ne(value, "composerId") ?? cur_jstr_ne(value, "chatId") ?? stem
+    let key = cur_jstr_ne(value, "uuid") ?? cur_jstr_ne(value, "id") ?? "line:${line_idx}"
+    let folder = cur_jstr(value, "cwd") ?? cur_jstr(value, "directory") ?? ""
+    let content = if value.get_view("content") is .Some(c) { c.to_owned() } else if cur_jstr(value, "text") is .Some(t) { cur_vstr(t) } else { std.json.Value.Null }
+    if content.is_str() {
+        let txt = content.as_str() ?? ""
+        cur_emit_message(mut acc, session_id, key, 0u64, role, ts_ms, txt, folder, "", "", "projects")
+        return
+    }
+    if content.is_array() {
+        let n = content.len()
+        for idx in 0..n {
+            let .Some(block) = content.at_view(idx) else { continue }
+            if cur_jstr(block, "type") is .Some(bt) && bt == "text" {
+                let txt = cur_jstr(block, "text") ?? ""
+                cur_emit_message(mut acc, session_id, key, idx, role, ts_ms, txt, folder, "", "", "projects")
+            }
+        }
+    }
+}
+
+priv fn cur_sort_events(mut events: Vec<Event>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let j = i
+        while j > 0 {
+            let cmp = std.text.cmp(events[j - 1].started_at, events[j].started_at)
+            let id_cmp = std.text.cmp(events[j - 1].id, events[j].id)
+            let swap = if cmp is .Greater { true } else if cmp is .Less { false } else { id_cmp is .Greater }
+            if !swap { break }
+            events.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}

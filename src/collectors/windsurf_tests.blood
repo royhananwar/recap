@@ -1,0 +1,220 @@
+namespace recap
+
+priv fn ws_t_cfg(root: str) -> AgentConfig {
+    AgentConfig { enabled: true, path: .Some(root.clone()) }
+}
+
+priv fn ws_t_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-12-30T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-12-31T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn ws_t_old_window() -> CollectRequest {
+    let start = recap.parse_rfc3339("2026-01-01T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    let end = recap.parse_rfc3339("2026-01-02T00:00:00Z") ?? std.time.Timestamp { ns: 0i64 }
+    CollectRequest { start: start, end: end }
+}
+
+priv fn ws_t_fixture_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    let rel = "tests/fixtures/agents/windsurf/root"
+    let ok = try std.sys.Fs.exists(rel)
+    match ok {
+        .Ok(true) => return rel.clone()
+        _ => {}
+    }
+    if std.sys.Env.var("PWD") is .Some(p) {
+        if p.len() > 0 { return std.path.join(p, rel) }
+    }
+    rel
+}
+
+priv fn ws_t_payload(ev: Event) -> std.json.Value {
+    std.json.Value.parse(ev.payload_json) ?? std.json.Value.Null
+}
+
+priv fn ws_t_pstr(ev: Event, key: str) -> str {
+    let p = ws_t_payload(ev)
+    if p.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn ws_t_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new<Event>()
+    for e in events {
+        if e.kind == kind { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn ws_t_find_title(events: Vec<Event>, title: str) -> Option<Event> {
+    for e in events {
+        if e.title is .Some(t) && t == title { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn ws_t_find_session(events: Vec<Event>, sid: str) -> Option<Event> {
+    for e in events {
+        if ws_t_pstr(e, "session_id") == sid { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn ws_t_has_text(events: Vec<Event>, needle: str) -> bool {
+    for e in events {
+        if e.payload_json.contains(needle) { return true }
+        if e.title is .Some(t) && t.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn ws_t_size(path: str) -> i64 needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => st.len.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+test "windsurf fixture parses cascade conversations across global and workspace state" {
+    provide { std.sys.Host } {
+        let root = ws_t_fixture_root()
+        let global_before = ws_t_size(std.path.join(root, "globalStorage/state.vscdb"))
+        let ws_before = ws_t_size(std.path.join(root, "workspaceStorage/ws-workspace-1/state.vscdb"))
+        let out = recap.collect_windsurf(ws_t_cfg(root), ws_t_window(), recap.Trace.off())?
+        assert out.warnings.len() == 0
+        assert out.events.len() == 4
+        assert out.cursor is .Some("2026-12-30T11:00:15Z")
+
+        let prompts = ws_t_kind(out.events, "prompt")
+        let replies = ws_t_kind(out.events, "assistant_text")
+        assert prompts.len() == 2
+        assert replies.len() == 2
+
+        for e in out.events {
+            assert e.source == "windsurf"
+            assert e.id.starts_with("evt_")
+            assert e.id.len() == 20
+            assert e.ended_at is .None
+            assert e.project_id is .None
+            assert e.confidence == 0.0
+            assert e.created_at.len() > 0
+            assert e.title is .Some
+            assert e.started_at >= "2026-12-30T00:00:00Z"
+            assert e.started_at < "2026-12-31T00:00:00Z"
+        }
+
+        // Global storage conversation.
+        let .Some(gprompt) = ws_t_find_title(out.events, "Fix the cascade parser bug in parser.go") else { assert false; return }
+        assert gprompt.kind == "prompt"
+        assert gprompt.started_at == "2026-12-30T10:00:00Z"
+        assert ws_t_pstr(gprompt, "session_id") == "ws-conv-1"
+        assert ws_t_pstr(gprompt, "native_kind") == "cascade"
+        assert ws_t_pstr(gprompt, "store_key") == "cascade.chatdata"
+        let .Some(greply) = ws_t_find_title(out.events, "I fixed parser.go and added a unit test.") else { assert false; return }
+        assert greply.kind == "assistant_text"
+        assert greply.started_at == "2026-12-30T10:00:20Z"
+        assert ws_t_pstr(greply, "session_id") == "ws-conv-1"
+
+        // Workspace storage tab with workspace folder mapping and redaction.
+        let .Some(wprompt) = ws_t_find_title(out.events, "Add tests for empty input") else { assert false; return }
+        assert wprompt.kind == "prompt"
+        assert wprompt.started_at == "2026-12-30T11:00:00Z"
+        assert ws_t_pstr(wprompt, "session_id") == "ws-tab-1"
+        assert ws_t_pstr(wprompt, "cwd") == "/Users/demo/windsurf-app"
+        assert ws_t_pstr(wprompt, "workspace_id") == "ws-workspace-1"
+        assert ws_t_pstr(wprompt, "store_key") == "workbench.panel.aichat.view.aichat.chatdata"
+
+        assert !ws_t_has_text(out.events, "sk-abcdefghijklmnopqrstuvwx123456")
+        assert !ws_t_has_text(out.events, "fake-auth-key-do-not-emit")
+        let .Some(wreply) = ws_t_find_title(out.events, "Added empty-input tests with token [REDACTED] redacted.") else { assert false; return }
+        assert wreply.kind == "assistant_text"
+        assert wreply.started_at == "2026-12-30T11:00:15Z"
+        assert ws_t_pstr(wreply, "session_id") == "ws-tab-1"
+        assert ws_t_pstr(wreply, "cwd") == "/Users/demo/windsurf-app"
+        assert ws_t_pstr(wreply, "text").contains("[REDACTED]")
+
+        // Out-of-window conversation and empty chatPanelView are ignored.
+        assert ws_t_has_text(out.events, "Old prompt") == false
+        assert ws_t_has_text(out.events, "Old reply") == false
+        assert ws_t_find_session(out.events, "ws-conv-old") is .None
+
+        // Deterministic rerun.
+        let again = recap.collect_windsurf(ws_t_cfg(root), ws_t_window(), recap.Trace.off())?
+        assert again.events.len() == out.events.len()
+        for i in 0..out.events.len() {
+            assert out.events[i].id == again.events[i].id
+            assert out.events[i].payload_json == again.events[i].payload_json
+            assert out.events[i].started_at == again.events[i].started_at
+            assert out.events[i].title == again.events[i].title
+        }
+
+        // Source SQLite stores were only read.
+        assert ws_t_size(std.path.join(root, "globalStorage/state.vscdb")) == global_before
+        assert ws_t_size(std.path.join(root, "workspaceStorage/ws-workspace-1/state.vscdb")) == ws_before
+    }
+}
+
+test "windsurf window filtering excludes old conversations" {
+    provide { std.sys.Host } {
+        let root = ws_t_fixture_root()
+        let out = recap.collect_windsurf(ws_t_cfg(root), ws_t_old_window(), recap.Trace.off())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert !ws_t_has_text(out.events, "Old prompt")
+        assert !ws_t_has_text(out.events, "Old reply")
+    }
+}
+
+test "windsurf missing store is a quiet skip with trace line" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("recap-windsurf-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let missing = std.path.join(root, "missing-windsurf")
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_windsurf(ws_t_cfg(missing), ws_t_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert out.cursor is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "windsurf: store not found ($missing)\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_windsurf(ws_t_cfg(missing), ws_t_window(), recap.Trace.off())?
+        assert out2.events.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "windsurf existing root without databases reports no sessions found" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("recap-windsurf-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_windsurf(ws_t_cfg(root), ws_t_window(), recap.Trace.on())?
+        assert out.events.len() == 0
+        assert out.warnings.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "windsurf: no sessions found ($root)\n"
+    }
+}
+
+test "windsurf trace line reports db, session, and event counts" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let root = ws_t_fixture_root()
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = recap.collect_windsurf(ws_t_cfg(root), ws_t_window(), recap.Trace.on())?
+        assert out.events.len() == 4
+        let expected = "windsurf: ${root}: 2 db(s), 3 session(s), 4 event(s) in window\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out2 = recap.collect_windsurf(ws_t_cfg(root), ws_t_window(), recap.Trace.off())?
+        assert out2.events.len() == 4
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
