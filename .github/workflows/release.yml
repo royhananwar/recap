@@ -55,7 +55,7 @@ jobs:
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
-            apt-get install -y -qq curl ca-certificates tar xz-utils git sqlite3 gnupg wget >/dev/null
+            apt-get install -y -qq curl ca-certificates tar xz-utils git sqlite3 tzdata gnupg wget >/dev/null
             # Ubuntu 22.04 ships Clang 14; Blood 0.0.30 needs Clang 16+ (18+ on arm64).
             wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
             . /etc/os-release

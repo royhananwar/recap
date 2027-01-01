@@ -21,7 +21,7 @@ export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefau
 - Use the typed `sql` + `sql.sqlite` layer for the database, `http.ClientFetch` for HTTPS in main, and avoid `regex.Matcher` in native code paths (hand-parse instead).
 - `priv` is file-scoped: functions in another file can only call `pub` items, even though every file shares namespace `recap`.
 - `std.sys.Stdio.is_tty(0)` works for terminal detection; there is no visible-prompt helper in `std.sys.Tty` (only `prompt_no_echo` for secrets). For normal question prompts read stdin byte-by-byte while it is a TTY (see `read_visible_line`).
-- `time.load_system("UTC")` fails on minimal Linux containers without tzdata; `parse_tz` special-cases UTC/GMT so it never needs a zoneinfo file.
+- `time.load_system("UTC")` fails on minimal Linux containers without tzdata; `parse_tz` special-cases UTC/GMT so it never needs a zoneinfo file. Named zones (Asia/Jakarta, …) still need the `tzdata` package: install it before running `blood test` in a bare container (otherwise 8 timezone tests fail; Ubuntu 24.04 runners/images include it, minimal Ubuntu 22.04 does not).
 
 ## Verification: test the real thing, not the mock
 
