@@ -159,7 +159,7 @@ install_from_source() {
   if [ -z "$blood_bin" ] && [ -x "$HOME/.blood/bin/blood" ]; then
     blood_bin="$HOME/.blood/bin/blood"
   fi
-  [ -n "$blood_bin" ] || die "Blood toolchain not found. Install it: curl -fsSL https://blood-lang.org/install.sh | sh"
+  [ -n "$blood_bin" ] || die "Blood toolchain not found. Install it: curl -fsSL https://blood-lang.org/install.sh | bash -s -- --version 0.0.28"
 
   if [ -z "${BLOOD_CC:-}" ]; then
     if [ "$(uname -s)" = "Darwin" ]; then

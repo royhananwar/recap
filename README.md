@@ -103,7 +103,7 @@ fallback = "deterministic"
 For contributors and unsupported platforms. You need git, the [Blood](https://blood-lang.org) 0.0.28 toolchain, and Clang 16+ — on macOS use Xcode's Clang 17+ (Apple's Command Line Tools clang 16 fails to link Blood 0.0.28).
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/royhananwar/recap.git && cd recap
 make install          # builds with Blood and installs to ~/.local/bin/recap

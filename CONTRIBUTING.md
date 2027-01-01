@@ -14,7 +14,7 @@ A few ground rules:
 You'll need macOS 15+ on Apple Silicon (Xcode's Clang 17+ links Blood 0.0.28) or Linux x86_64/arm64 (Clang 16+, e.g. `apt-get install clang sqlite3`), plus the Blood toolchain:
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 # macOS only: the Makefile picks Xcode's clang automatically, or:
 # export BLOOD_CC=$(xcrun --find clang)

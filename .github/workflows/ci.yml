@@ -20,7 +20,7 @@ jobs:
       - name: Install Blood 0.0.28
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-          bash /tmp/install-blood.sh
+          bash /tmp/install-blood.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -60,7 +60,7 @@ jobs:
       - name: Install Blood 0.0.28
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-          bash /tmp/install-blood.sh
+          bash /tmp/install-blood.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
