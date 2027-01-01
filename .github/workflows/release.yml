@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.30"
+
 jobs:
   build:
     name: Build ${{ matrix.target }}
@@ -24,16 +31,17 @@ jobs:
           - target: linux-aarch64
             runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+
+      - name: Setup Blood (macOS)
+        if: matrix.target == 'darwin-arm64'
+        uses: ./.github/actions/setup-blood
+        with:
+          blood-version: ${{ env.BLOOD_VERSION }}
 
       - name: Build (macOS)
         if: matrix.target == 'darwin-arm64'
         run: |
-          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-          bash /tmp/install-blood.sh --version 0.0.30
-          export PATH="$HOME/.blood/bin:$PATH"
-          sudo xcode-select -s /Applications/Xcode.app
-          export BLOOD_CC="$(xcrun --find clang)"
           blood check
           blood build recap.main -o dist/recap
           codesign --force --sign - dist/recap
@@ -43,12 +51,12 @@ jobs:
         if: startsWith(matrix.target, 'linux-')
         run: |
           mkdir -p dist
-          docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 bash -c '
+          docker run --rm -e BLOOD_VERSION="$BLOOD_VERSION" -v "$PWD:/src" -w /src ubuntu:22.04 bash -c '
             set -euo pipefail
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq curl ca-certificates tar xz-utils git sqlite3 gnupg wget >/dev/null
-            # Ubuntu 22.04 ships Clang 14; Blood needs Clang 16+.
+            # Ubuntu 22.04 ships Clang 14; Blood 0.0.30 needs Clang 16+ (18+ on arm64).
             wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
             . /etc/os-release
             echo "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-18 main" > /etc/apt/sources.list.d/llvm.list
@@ -57,7 +65,7 @@ jobs:
             clang-18 --version | head -1
             export BLOOD_CC=/usr/bin/clang-18
             curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-            bash /tmp/install-blood.sh --version 0.0.30
+            bash /tmp/install-blood.sh --version "$BLOOD_VERSION"
             export PATH="$HOME/.blood/bin:$PATH"
             blood check
             blood build recap.main -o dist/recap
@@ -80,7 +88,7 @@ jobs:
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
           shasum -a 256 "$ASSET" 2>/dev/null || sha256sum "$ASSET"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
@@ -94,7 +102,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

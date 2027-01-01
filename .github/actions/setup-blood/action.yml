@@ -1,0 +1,31 @@
+name: Setup Blood
+description: Install the pinned Blood toolchain and select a Clang that can link it.
+
+inputs:
+  blood-version:
+    description: Blood version to install (pinned in the calling workflow via BLOOD_VERSION).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood ${{ inputs.blood-version }}
+      shell: bash
+      run: |
+        curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+        bash /tmp/install-blood.sh --version "${{ inputs.blood-version }}"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+
+    - name: Select Xcode Clang 17+ (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        sudo xcode-select -s /Applications/Xcode.app
+        echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+        xcrun clang --version | head -1
+
+    - name: Show Linux compiler
+      if: runner.os == 'Linux'
+      shell: bash
+      run: clang --version | head -1
