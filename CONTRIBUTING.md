@@ -11,10 +11,10 @@ A few ground rules:
 
 ## Setting up
 
-You'll need macOS 15+ on Apple Silicon (Xcode's Clang 17+ links Blood 0.0.28) or Linux x86_64/arm64 (Clang 16+, e.g. `apt-get install clang sqlite3`), plus the Blood toolchain:
+You'll need macOS 15+ on Apple Silicon (Xcode's Clang 17+ links Blood 0.0.30) or Linux x86_64/arm64 (Clang 16+ on x86_64, Clang 18+ on arm64; `apt-get install clang sqlite3` on Ubuntu 24.04), plus the Blood toolchain:
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 # macOS only: the Makefile picks Xcode's clang automatically, or:
 # export BLOOD_CC=$(xcrun --find clang)
@@ -28,7 +28,7 @@ make build
 
 CI runs the same checks on macOS 15 and Ubuntu 24.04. `./install.sh --from-source` builds and installs from your checkout.
 
-`AGENTS.md` has the short list of Blood 0.0.28 quirks we hit while building this (no `let mut`, names are package-wide, how to talk to SQLite/HTTP).
+`AGENTS.md` has the short list of Blood 0.0.30 quirks we hit while building this (no `let mut`, names are package-wide, how to talk to SQLite/HTTP).
 
 ## Making a change
 

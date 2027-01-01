@@ -297,7 +297,7 @@ priv fn cpt_base_request_ok(root: view std.json.Value, request: str, max_tokens:
     if cpt_body_str(root, "model") != "test-model" { return "model mismatch" }
     let actual_max = cpt_body_u64(root, "max_tokens") ?? 0
     if actual_max != max_tokens { return "max_tokens mismatch ${actual_max}" }
-    if cpt_header_value(request, "user-agent") != .Some("recap/0.2.1") { return "user-agent mismatch" }
+    if cpt_header_value(request, "user-agent") != .Some("recap/0.2.2") { return "user-agent mismatch" }
     if cpt_header_value(request, "authorization") != .Some("bearer test-key") { return "authorization mismatch" }
     "ok"
 }

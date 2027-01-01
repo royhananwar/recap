@@ -220,7 +220,7 @@ priv fn chmod_path(path: str, mode: str) needs { std.sys.Process } fails { std.s
 /// Prepare the database path: create the parent directory with 0700
 /// permissions, and create/tighten the database file with 0600 permissions.
 /// Call before `sql.sqlite.Open(path, .{})`.
-/// (Blood 0.0.28 exposes no non-FFI chmod, so this uses the `chmod` CLI.)
+/// (Blood exposes no non-FFI chmod, so this uses the `chmod` CLI.)
 pub fn db_prepare_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let parent_res = try std.path.parent(path)
     if parent_res is .Ok(parent) {

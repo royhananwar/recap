@@ -135,7 +135,7 @@ priv fn git_status_text(status: std.sys.Exit) -> str {
 
 /// Run `git -C <root> <args...>` via `env -u` so ambient repository variables
 /// cannot override `-C` (std.sys.Command exposes no env-mutation helper in
-/// Blood 0.0.28). Returns stdout on success or a short error text.
+/// Blood). Returns stdout on success or a short error text.
 fn git_run(root: str, args: [str]) -> Result<str, GitRunError> needs { std.sys.Process } {
     let sub = if args.len() > 0 { args[0].clone() } else { "command" }
     let cmd = std.sys.command("env")

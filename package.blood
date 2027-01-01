@@ -1,9 +1,9 @@
 Package {
     name: "recap"
-    version: "0.2.1"
+    version: "0.2.2"
     src: "src"
     entry: "recap.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

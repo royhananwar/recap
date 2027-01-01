@@ -159,7 +159,7 @@ install_from_source() {
   if [ -z "$blood_bin" ] && [ -x "$HOME/.blood/bin/blood" ]; then
     blood_bin="$HOME/.blood/bin/blood"
   fi
-  [ -n "$blood_bin" ] || die "Blood toolchain not found. Install it: curl -fsSL https://blood-lang.org/install.sh | bash -s -- --version 0.0.28"
+  [ -n "$blood_bin" ] || die "Blood toolchain not found. Install it: curl -fsSL https://blood-lang.org/install.sh | bash -s -- --version 0.0.30"
 
   if [ -z "${BLOOD_CC:-}" ]; then
     if [ "$(uname -s)" = "Darwin" ]; then
@@ -172,13 +172,13 @@ install_from_source() {
     elif command -v clang >/dev/null 2>&1; then
       export BLOOD_CC="$(command -v clang)"
     else
-      die "clang 16+ not found. Install it first (e.g. 'sudo apt-get install clang' or 'sudo dnf install clang')."
+      die "clang not found or too old. Install Clang 16+ (18+ on arm64), e.g. 'sudo apt-get install clang', then retry."
     fi
   fi
 
-  echo "Building recap from source (Blood 0.0.28)..."
+  echo "Building recap from source (Blood 0.0.30)..."
   ( cd "$REPO_DIR" && "$blood_bin" build recap.main -o "$REPO_DIR/target/recap" ) || \
-    die "build failed (Linux needs Clang 16+; macOS needs Xcode clang 17+)"
+    die "build failed (Linux needs Clang 18+ on arm64 / 16+ on x86_64; macOS needs Xcode clang 17+)"
   [ -x "$REPO_DIR/target/recap" ] || die "build finished but target/recap was not found"
   mkdir -p "$INSTALL_DIR"
   install -m 0755 "$REPO_DIR/target/recap" "$INSTALL_DIR/recap"

@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/royhananwar/recap/main/install.sh |
 The installer downloads the right prebuilt binary for your system, verifies its checksum, installs it to `~/.local/bin/recap`, and offers to run `recap setup`.
 
 - Install elsewhere: `curl … | bash -s -- --prefix /usr/local/bin`
-- Pin a version: `--version 0.2.1`; skip the setup prompt: `--no-setup`
+- Pin a version: `--version 0.2.2`; skip the setup prompt: `--no-setup`
 - Linux binaries need glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and a modern x86-64 CPU (Haswell 2013+ / AMD Zen+) or arm64.
 - No prebuilt for your platform, or you want to hack on Recap? See [Build from source](#build-from-source).
 - Remove it later with `uninstall.sh` (in this repo); add `--purge` to delete your config and database.
@@ -100,16 +100,16 @@ fallback = "deterministic"
 
 ## Build from source
 
-For contributors and unsupported platforms. You need git, the [Blood](https://blood-lang.org) 0.0.28 toolchain, and Clang 16+ — on macOS use Xcode's Clang 17+ (Apple's Command Line Tools clang 16 fails to link Blood 0.0.28).
+For contributors and unsupported platforms. You need git, the [Blood](https://blood-lang.org) 0.0.30 toolchain, and Clang 16+ (Clang 18+ on arm64) — on macOS use Xcode's Clang 17+ (Apple's Command Line Tools clang 16 fails to link).
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh && bash /tmp/install-blood.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/royhananwar/recap.git && cd recap
 make install          # builds with Blood and installs to ~/.local/bin/recap
 ```
 
-On macOS the Makefile picks Xcode's clang automatically, or set `BLOOD_CC=$(xcrun --find clang)`. On Linux it uses `clang` from `PATH`.
+On macOS the Makefile picks Xcode's clang automatically, or set `BLOOD_CC=$(xcrun --find clang)`. On Linux it uses `clang` from `PATH` (Clang 18+ on arm64; on Ubuntu 22.04 install `clang-18`/`lld-18` from apt.llvm.org and set `BLOOD_CC=/usr/bin/clang-18`).
 
 ```bash
 make check     # blood check

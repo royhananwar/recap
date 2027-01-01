@@ -4,7 +4,7 @@
 namespace recap
 
 pub const RECAP_LLM_API_KEY_ENV: str = "RECAP_LLM_API_KEY"
-pub const USER_AGENT: str = "recap/0.2.1"
+pub const USER_AGENT: str = "recap/0.2.2"
 pub const KEYCHAIN_DISABLE_ENV: str = "RECAP_KEYCHAIN_DISABLE"
 pub const LLM_KEYS_DIR_NAME: str = "llm-keys"
 

@@ -1,10 +1,10 @@
 # Notes for coding agents
 
-This is a Blood package (`package.blood`, pinned to Blood 0.0.28). Run `blood check`, `blood test` and `blood lint` after edits; build with `blood build recap.main -o target/recap`.
+This is a Blood package (`package.blood`, pinned to Blood 0.0.30). Run `blood check`, `blood test` and `blood lint` after edits; build with `blood build recap.main -o target/recap`.
 
 ## Build environment (required)
 
-Apple clang 16 from CommandLineTools fails native links with `_inline-asm` on large functions, regex and bsqlite. On macOS always use Xcode's Clang 17+; on Linux use the system Clang 16+ (`sudo apt-get install -y clang sqlite3`):
+Apple clang 16 from CommandLineTools fails native links with `_inline-asm` on large functions, regex and bsqlite. On macOS always use Xcode's Clang 17+; on Linux use the system Clang 16+ (Clang 18+ on arm64; `sudo apt-get install -y clang sqlite3` on Ubuntu 24.04; Ubuntu 22.04 needs `clang-18`/`lld-18` from apt.llvm.org):
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -14,7 +14,7 @@ export BLOOD_CC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefau
 # export BLOOD_CC=$(command -v clang)
 ```
 
-## Blood 0.0.28 notes
+## Blood 0.0.30 notes
 
 - No `let mut` (locals are mutable until borrowed); no `+` on `str`; no `if let` (use `is .Some(x)` or `let .Some(x) = v else { ... }`).
 - All files share namespace `recap`, so every top-level function/type name must be unique across the package — prefix private helpers.

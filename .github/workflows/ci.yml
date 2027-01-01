@@ -17,14 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-          bash /tmp/install-blood.sh --version 0.0.28
+          bash /tmp/install-blood.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Select Xcode Clang 17+ (required for linking on Blood 0.0.28)
+      - name: Select Xcode Clang 17+ (required for linking on Blood 0.0.30)
         run: |
           sudo xcode-select -s /Applications/Xcode.app
           echo "BLOOD_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
@@ -57,10 +57,10 @@ jobs:
           sudo apt-get install -y clang sqlite3
           clang --version | head -1
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
-          bash /tmp/install-blood.sh --version 0.0.28
+          bash /tmp/install-blood.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
