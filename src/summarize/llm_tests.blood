@@ -86,7 +86,14 @@ priv fn auth_ok(request: str) -> bool {
 }
 
 priv fn ua_ok(request: str) -> bool {
-    header_value(request, "user-agent") == .Some("recap/0.2.2")
+    header_value(request, "user-agent") == .Some("recap/0.2.3")
+}
+
+priv fn session_ok(request: str) -> bool {
+    match header_value(request, "x-opencode-session") {
+        .Some(v) => v.starts_with("ses_recap_") && v.len() > "ses_recap_".len()
+        .None => false
+    }
 }
 
 pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
@@ -102,7 +109,10 @@ pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
     let method = parts[0]
     let path = parts[1]
     if !ua_ok(request) {
-        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.2.2"}}"#)
+        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.2.3"}}"#)
+    }
+    if !session_ok(request) {
+        return http_response_json(400, r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}"#)
     }
     if mode == "chat_401" {
         return http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)
@@ -235,6 +245,14 @@ test "provider resolution for generic configs" {
     let np = recap.provider_from_config(none)
     assert np.endpoint == ""
     assert np.model == ""
+}
+
+test "daily session id has expected shape" {
+    provide { std.sys.Clock.Fixed } {
+        let sid = recap.daily_session_id()
+        assert sid.starts_with("ses_recap_")
+        assert sid.len() == "ses_recap_".len() + 16
+    }
 }
 
 test "chat body is the portable OpenAI-compatible request" {

@@ -4,7 +4,7 @@
 namespace recap
 
 pub const RECAP_LLM_API_KEY_ENV: str = "RECAP_LLM_API_KEY"
-pub const USER_AGENT: str = "recap/0.2.2"
+pub const USER_AGENT: str = "recap/0.2.3"
 pub const KEYCHAIN_DISABLE_ENV: str = "RECAP_KEYCHAIN_DISABLE"
 pub const LLM_KEYS_DIR_NAME: str = "llm-keys"
 
@@ -421,16 +421,24 @@ pub fn local_mock_fetch_config() -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 }
 
+/// Stable per-day session id for the OpenCode Go routing header.
+pub fn daily_session_id() -> str needs { std.sys.Clock } {
+    let day = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
+    let digest = recap.sha256_hex("recap|$day")
+    "ses_recap_${digest[0..16]}"
+}
+
 pub fn build_chat_request(
     provider: ProviderConfig,
     api_key: Option<str>,
     body: str,
-) -> http.ClientRequest fails { http.InvalidHeader } {
+) -> http.ClientRequest needs { std.sys.Clock } fails { http.InvalidHeader } {
     let r = http.ClientRequest.post(chat_url(provider.endpoint))
         .with_timeout(api_timeout())
         .with_max_response_bytes(2 * 1024 * 1024)
         .with_header("User-Agent", USER_AGENT)?
         .with_header("Content-Type", "application/json")?
+        .with_header("x-opencode-session", daily_session_id())?
         .with_json_body(body)
     match api_key {
         .Some(key) => r.with_bearer(key)?
