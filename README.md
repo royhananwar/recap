@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/royhananwar/recap/main/install.sh |
 The installer downloads the right prebuilt binary for your system, verifies its checksum, installs it to `~/.local/bin/recap`, and offers to run `recap setup`.
 
 - Install elsewhere: `curl … | bash -s -- --prefix /usr/local/bin`
-- Pin a version: `--version 0.2.3`; skip the setup prompt: `--no-setup`
+- Pin a version: `--version 0.2.4`; skip the setup prompt: `--no-setup`
 - Linux binaries need glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) and a modern x86-64 CPU (Haswell 2013+ / AMD Zen+) or arm64.
 - No prebuilt for your platform, or you want to hack on Recap? See [Build from source](#build-from-source).
 - Remove it later with `uninstall.sh` (in this repo); add `--purge` to delete your config and database.

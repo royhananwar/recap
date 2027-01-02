@@ -86,14 +86,7 @@ priv fn auth_ok(request: str) -> bool {
 }
 
 priv fn ua_ok(request: str) -> bool {
-    header_value(request, "user-agent") == .Some("recap/0.2.3")
-}
-
-priv fn session_ok(request: str) -> bool {
-    match header_value(request, "x-opencode-session") {
-        .Some(v) => v.starts_with("ses_recap_") && v.len() > "ses_recap_".len()
-        .None => false
-    }
+    header_value(request, "user-agent") == .Some("recap/0.2.4")
 }
 
 pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
@@ -109,10 +102,12 @@ pub fn mock_response_for(mode: str, index: u64, request: str) -> str {
     let method = parts[0]
     let path = parts[1]
     if !ua_ok(request) {
-        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.2.3"}}"#)
+        return http_response_json(400, r#"{"error":{"message":"missing user-agent recap/0.2.4"}}"#)
     }
-    if !session_ok(request) {
-        return http_response_json(400, r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently."}}"#)
+    if mode == "chat_forbid_session" {
+        if header_value(request, "x-opencode-session") is .Some(_) {
+            return http_response_json(400, r#"{"error":{"message":"unexpected x-opencode-session header for generic endpoint"}}"#)
+        }
     }
     if mode == "chat_401" {
         return http_response_json(401, r#"{"error":{"message":"invalid api key"}}"#)
@@ -245,6 +240,16 @@ test "provider resolution for generic configs" {
     let np = recap.provider_from_config(none)
     assert np.endpoint == ""
     assert np.model == ""
+}
+
+test "opencode go endpoint detection" {
+    assert recap.is_opencode_go_endpoint("https://opencode.ai/inference/go/openai/v1")
+    assert recap.is_opencode_go_endpoint("https://opencode.ai/inference/go/openai/v1/chat/completions")
+    assert recap.is_opencode_go_endpoint("https://opencode.ai/inference/go/")
+    assert !recap.is_opencode_go_endpoint("https://api.example.com/v1")
+    assert !recap.is_opencode_go_endpoint("https://opencode.ai/zen/v1")
+    assert !recap.is_opencode_go_endpoint("https://opencode.ai/inference/other/v1")
+    assert !recap.is_opencode_go_endpoint("https://notopencode.ai/inference/go/openai/v1")
 }
 
 test "daily session id has expected shape" {
@@ -437,6 +442,16 @@ test "chat parses content parts array and absent usage" {
                 assert r.content == "pong"
                 assert r.usage is .None
             }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "generic chat omits opencode session header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(recap.local_mock_fetch_config()) } {
+        let res = run_chat("chat_forbid_session", 1, "/v1", "openai-compatible", "gpt-x", .Some(MOCK_KEY), "hi", 16)?
+        match res {
+            .Ok(r) => assert r.content == "ok"
             .Err(_) => assert false
         }
     }

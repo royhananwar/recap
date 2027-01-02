@@ -4,7 +4,7 @@
 namespace recap
 
 pub const RECAP_LLM_API_KEY_ENV: str = "RECAP_LLM_API_KEY"
-pub const USER_AGENT: str = "recap/0.2.3"
+pub const USER_AGENT: str = "recap/0.2.4"
 pub const KEYCHAIN_DISABLE_ENV: str = "RECAP_KEYCHAIN_DISABLE"
 pub const LLM_KEYS_DIR_NAME: str = "llm-keys"
 
@@ -143,6 +143,23 @@ pub fn endpoint_host(raw: str) -> str {
         after_user
     }
     std.text.ascii_lower_str(host.trim())
+}
+
+/// True only for OpenCode Go inference endpoints (which require the
+/// x-opencode-session routing header).
+pub fn is_opencode_go_endpoint(raw: str) -> bool {
+    let base = endpoint_base(raw)
+    if endpoint_host(base) != "opencode.ai" { return false }
+    let after_scheme = if base.contains("://") {
+        let idx = base.find("://") ?? 0
+        own_text(base[idx + 3..])
+    } else {
+        own_text(base)
+    }
+    let slash_idx = after_scheme.find("/") ?? after_scheme.len()
+    if slash_idx >= after_scheme.len() { return false }
+    let path = own_text(after_scheme[slash_idx..])
+    path == "/inference/go" || path.starts_with("/inference/go/")
 }
 
 pub fn endpoint_hash8(raw: str) -> str {
@@ -433,16 +450,20 @@ pub fn build_chat_request(
     api_key: Option<str>,
     body: str,
 ) -> http.ClientRequest needs { std.sys.Clock } fails { http.InvalidHeader } {
-    let r = http.ClientRequest.post(chat_url(provider.endpoint))
+    let r0 = http.ClientRequest.post(chat_url(provider.endpoint))
         .with_timeout(api_timeout())
         .with_max_response_bytes(2 * 1024 * 1024)
         .with_header("User-Agent", USER_AGENT)?
         .with_header("Content-Type", "application/json")?
-        .with_header("x-opencode-session", daily_session_id())?
-        .with_json_body(body)
+    let r = if is_opencode_go_endpoint(provider.endpoint) {
+        r0.with_header("x-opencode-session", daily_session_id())?
+    } else {
+        r0
+    }
+    let r2 = r.with_json_body(body)
     match api_key {
-        .Some(key) => r.with_bearer(key)?
-        .None => r
+        .Some(key) => r2.with_bearer(key)?
+        .None => r2
     }
 }
 
